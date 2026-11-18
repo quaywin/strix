@@ -1,5 +1,3 @@
-import "dotenv/config";
-
 /**
  * Parses SUBTITLE_LANGUAGES ("vi,en" | "*") into a filter spec.
  * Empty/unset defaults to Vietnamese + English.

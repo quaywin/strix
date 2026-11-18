@@ -115,11 +115,11 @@ describe("rewriteM3u8Playlist", () => {
       p.set("url", absUrl);
       p.set("referer", "https://example.com/page");
       p.set("ua", "Mozilla/5.0 Custom");
-      return `https://proxy.quaywin.com/proxy-chunk?${p.toString()}`;
+      return `https://proxy.example.com/proxy-chunk?${p.toString()}`;
     };
 
     const rewritten = rewriteM3u8Playlist(playlist, baseUrl, { proxySegmentUrl });
-    expect(rewritten).toContain("https://proxy.quaywin.com/proxy-chunk?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Flive%2Fchunk-1.ts%3Ftoken%3Dxyz&referer=https%3A%2F%2Fexample.com%2Fpage&ua=Mozilla%2F5.0+Custom");
+    expect(rewritten).toContain("https://proxy.example.com/proxy-chunk?url=https%3A%2F%2Fcdn.example.com%2Fhls%2Flive%2Fchunk-1.ts%3Ftoken%3Dxyz&referer=https%3A%2F%2Fexample.com%2Fpage&ua=Mozilla%2F5.0+Custom");
   });
 });
 
@@ -248,12 +248,12 @@ describe("getRequestOrigin and getHeader", () => {
     const req = new Request("http://127.0.0.1:5005/scrape-stream", {
       headers: {
         "x-forwarded-proto": "https, http",
-        "x-forwarded-host": "proxy.quaywin.com, 10.0.0.1",
+        "x-forwarded-host": "proxy.example.com, 10.0.0.1",
         host: "localhost:5005",
       },
     });
 
-    expect(getRequestOrigin(req)).toBe("https://proxy.quaywin.com");
+    expect(getRequestOrigin(req)).toBe("https://proxy.example.com");
   });
 
   it("falls back to host header or request url", async () => {
@@ -297,15 +297,15 @@ describe("Content-based #EXTM3U stream detection and proxying", () => {
       const p = new URLSearchParams();
       p.set("url", absUrl);
       p.set("referer", "https://sportsbite.org/watch/channel/acc-network");
-      return `https://proxy.quaywin.com/proxy-chunk?${p.toString()}`;
+      return `https://proxy.example.com/proxy-chunk?${p.toString()}`;
     };
 
     const rewritten = rewriteM3u8Playlist(playlist, baseUrl, { proxySegmentUrl });
     expect(rewritten).toContain(
-      "https://proxy.quaywin.com/proxy-chunk?url=https%3A%2F%2Fsportsbite.org%2Fcv%2Fchunk-001.ts&referer=https%3A%2F%2Fsportsbite.org%2Fwatch%2Fchannel%2Facc-network",
+      "https://proxy.example.com/proxy-chunk?url=https%3A%2F%2Fsportsbite.org%2Fcv%2Fchunk-001.ts&referer=https%3A%2F%2Fsportsbite.org%2Fwatch%2Fchannel%2Facc-network",
     );
     expect(rewritten).toContain(
-      "https://proxy.quaywin.com/proxy-chunk?url=https%3A%2F%2Fsportsbite.org%2Fhls%2Fchunk-002.ts&referer=https%3A%2F%2Fsportsbite.org%2Fwatch%2Fchannel%2Facc-network",
+      "https://proxy.example.com/proxy-chunk?url=https%3A%2F%2Fsportsbite.org%2Fhls%2Fchunk-002.ts&referer=https%3A%2F%2Fsportsbite.org%2Fwatch%2Fchannel%2Facc-network",
     );
   });
 });

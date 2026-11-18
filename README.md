@@ -160,12 +160,19 @@ Many modern streaming providers disguise video segments as image files (`.png` /
 | :--- | :--- | :--- |
 | `PORT` | `5005` | HTTP server port. |
 | `MAX_CONCURRENT_SCRAPES` | `3` | Maximum concurrent browser tabs allowed at any given time. |
-| `SCRAPER_TIMEOUT` | `20000` | Browser scrape timeout in milliseconds. |
+| `SCRAPER_TIMEOUT` | `20000` | Browser scrape timeout in milliseconds for VOD streams. |
+| `SCRAPER_STREAM_TIMEOUT` | `30000` | Browser scrape timeout in milliseconds for live streams. |
 | `CACHE_MAX_ITEMS` | `1000` | Maximum number of stream URLs stored in memory cache. |
 | `VOD_CACHE_TTL_MS` | `21600000` (6 hrs) | Cache TTL in milliseconds for resolved VOD movie streams and playlists. |
 | `SUBTITLE_CACHE_TTL_MS` | `21600000` (6 hrs) | Cache TTL in milliseconds for converted WebVTT subtitles. |
-| `SUBTITLE_AUTO_SYNC` | `true` | Auto-align Wyzie subtitle tracks against an in-sync reference (embedded source rendition, else the vidnest caption cache) via cue-onset alignment; fixes constant offset and fps drift. `false` serves Wyzie tracks untouched. |
+| `STREAM_REVALIDATE_MS` | `45000` | Liveness check interval to refresh expiring signed CDN stream tokens. |
+| `SUBTITLE_LANGUAGES` | `vi,en` | Comma-separated language codes to probe and expose (`vi,en` or `*` for all). |
+| `WYZIE_API_KEY` | *empty* | Optional Wyzie subtitle fallback API key (L2). |
+| `SUBDL_API_KEY` | *empty* | Optional SubDL subtitle fallback API key (L3). |
+| `SUBTITLE_AUTO_SYNC` | `true` | Auto-align Wyzie subtitle tracks against an in-sync reference via cue-onset cross correlation. `false` serves tracks untouched. |
 | `SUBTITLE_SYNC_WINDOW_S` | `120` | Search window in seconds (each direction) for the subtitle alignment scan. |
+| `MAX_RESOLUTION_WIDTH` | `1920` | Maximum video horizontal resolution allowed in master playlist (e.g. 1920 to exclude 4K). |
+| `MAX_RESOLUTION_HEIGHT` | `1080` | Maximum video vertical resolution allowed in master playlist. |
 | `MAX_BROWSER_USES` | `30` | Number of scrapes before recycling the Chromium context. |
 | `PROXY_UPSTREAM_TIMEOUT_MS` | `30000` | Upstream proxy timeout in milliseconds. |
 | `HEADLESS` | `true` | Set to `false` to show browser UI (useful for debugging). |
@@ -194,8 +201,14 @@ On boot, Strix automatically registers cookies and local storage items matching 
 bun test
 
 # Run TypeScript type check
-bun run --bun tsc --noEmit
+bun run typecheck
 ```
+
+---
+
+## ⚠️ Disclaimer
+
+This software is developed for educational, interoperability, and research purposes only. The authors do not host, store, stream, or distribute copyrighted media content. Users are responsible for complying with the terms of service of the third-party providers they access.
 
 ---
 

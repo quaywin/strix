@@ -1,9 +1,19 @@
 node_modules/
 user_data/
 .env
+.env.*.local
 *.log
 .DS_Store
 .playwright-mcp/
+.claude/
+.vscode/
+.idea/
+coverage/
+
+# Alternative lockfiles (Bun is the canonical package manager)
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
 
 # Per-domain auth files (each file is a Playwright storageState with cookies/localStorage)
 auth/*.json
