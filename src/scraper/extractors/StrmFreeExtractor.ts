@@ -1,3 +1,5 @@
+import { DEFAULT_USER_AGENT } from "../../utils/http";
+
 export interface ExtractedStream {
   url: string;
   headers?: Record<string, string>;
@@ -18,8 +20,7 @@ export class StrmFreeExtractor {
     const parsedUrl = new URL(embedUrl);
     const origin = parsedUrl.origin;
 
-    const userAgent =
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+    const userAgent = DEFAULT_USER_AGENT;
 
     // 1. Fetch embed page HTML
     const pageRes = await fetch(embedUrl, {

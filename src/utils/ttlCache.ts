@@ -32,12 +32,17 @@ export class TtlCache<T> {
       this.cache.delete(key);
       return undefined;
     }
+    // Refresh LRU recency by moving accessed key to the end of Map insertion order
+    this.cache.delete(key);
+    this.cache.set(key, entry);
     return entry.value;
   }
 
   set(key: string, value: T, ttlMs: number = this.defaultTtlMs): void {
-    if (this.cache.size >= this.maxSize && !this.cache.has(key)) {
-      // Evict oldest entry (first key in Map insertion order) to cap memory usage
+    if (this.cache.has(key)) {
+      this.cache.delete(key);
+    } else if (this.cache.size >= this.maxSize) {
+      // Evict least-recently-used entry (first key in Map order) to cap memory usage
       const oldestKey = this.cache.keys().next().value;
       if (oldestKey !== undefined) {
         this.cache.delete(oldestKey);
@@ -65,6 +70,20 @@ export class TtlCache<T> {
       }
     }
     return deletedAny;
+  }
+
+  findByPrefix(prefix: string): T | undefined {
+    const now = Date.now();
+    for (const [key, entry] of this.cache.entries()) {
+      if (key.startsWith(prefix)) {
+        if (now > entry.expiresAt) {
+          this.cache.delete(key);
+          continue;
+        }
+        return entry.value;
+      }
+    }
+    return undefined;
   }
 
   private cleanup(): void {

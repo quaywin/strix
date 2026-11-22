@@ -337,7 +337,7 @@ describe("isEmbedPlayerUrl and stealth anti-embed bypass", () => {
     const { PlaywrightBrowserProvider } = await import(
       "../src/scraper/BrowserProvider"
     );
-    const provider = new PlaywrightBrowserProvider();
+    const provider = PlaywrightBrowserProvider.shared;
     const context = await provider.acquireContext();
     const page = await context.newPage();
 

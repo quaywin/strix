@@ -1,7 +1,136 @@
+import { CONFIG } from "../config";
 import { logger } from "../logger";
 
 export const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+
+const MAX_CURL_HEADER_BYTES = 128 * 1024;
+
+function concatUint8(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.byteLength === 0) return b;
+  if (b.byteLength === 0) return a;
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+function findHeaderEnd(buf: Uint8Array): number {
+  for (let i = 0; i < buf.length - 3; i++) {
+    if (
+      buf[i] === 13 &&
+      buf[i + 1] === 10 &&
+      buf[i + 2] === 13 &&
+      buf[i + 3] === 10
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function parseHeaderBlock(headerText: string): {
+  statusCode: number;
+  headers: Headers;
+  hasLocation: boolean;
+} {
+  const headerLines = headerText.split("\r\n");
+  const statusLine = headerLines[0] || "HTTP/1.1 200 OK";
+  const statusCode = parseInt(statusLine.split(" ")[1] || "200", 10);
+
+  const resHeaders = new Headers();
+  let hasLocation = false;
+  for (let i = 1; i < headerLines.length; i++) {
+    const line = headerLines[i];
+    if (!line) continue;
+    const colonIdx = line.indexOf(":");
+    if (colonIdx > 0) {
+      const k = line.slice(0, colonIdx).trim().toLowerCase();
+      const v = line.slice(colonIdx + 1).trim();
+      if (k === "location") hasLocation = true;
+      // Skip hop-by-hop headers (curl already decodes chunked transfer-encoding)
+      if (k !== "connection" && k !== "transfer-encoding") {
+        resHeaders.set(k, v);
+      }
+    }
+  }
+  return { statusCode, headers: resHeaders, hasLocation };
+}
+
+/**
+ * Returns true if the given hostname points to a loopback, link-local,
+ * RFC1918 private LAN, or internal metadata address (SSRF guard).
+ */
+export function isPrivateOrReservedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata.google.internal"
+  ) {
+    return true;
+  }
+
+  // IPv6 loopback / unspecified / ULA / link-local / IPv4-mapped
+  if (host.includes(":")) {
+    if (
+      host === "::1" ||
+      host === "::" ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe8") ||
+      host.startsWith("fe9") ||
+      host.startsWith("fea") ||
+      host.startsWith("feb")
+    ) {
+      return true;
+    }
+    const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped?.[1]) {
+      return isPrivateOrReservedHost(mapped[1]);
+    }
+    return false;
+  }
+
+  // IPv4 literal check
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Validates that a user-supplied URL is a safe public http(s) URL.
+ * Respects CONFIG.ALLOW_PRIVATE_PROXY for explicit self-hosted LAN deployments.
+ */
+export function validateProxyUrl(
+  rawUrl: string,
+): { ok: true; url: URL } | { ok: false; error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: "Invalid URL format" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: `Unsupported URL protocol: ${parsed.protocol}` };
+  }
+  if (!CONFIG.ALLOW_PRIVATE_PROXY && isPrivateOrReservedHost(parsed.hostname)) {
+    return { ok: false, error: "Access to private or loopback hosts is blocked" };
+  }
+  return { ok: true, url: parsed };
+}
 
 /**
  * Resolves the public origin of the incoming request, taking into account
@@ -154,102 +283,144 @@ export async function curlFetch(
   headers: Record<string, string>,
   signal?: AbortSignal,
 ): Promise<Response> {
-  try {
-    const args = ["curl", "-s", "-i", "-k", "-L", "--max-time", "30"];
-    for (const [k, v] of Object.entries(headers)) {
-      args.push("-H", `${k}: ${v}`);
-    }
-    args.push(url);
+  if (signal?.aborted) {
+    throw (
+      signal.reason ||
+      new DOMException("The operation was aborted", "AbortError")
+    );
+  }
 
-    const proc = Bun.spawn(args);
+  const args = [
+    "curl",
+    "-s",
+    "-i",
+    "-k",
+    "-L",
+    "--connect-timeout",
+    "15",
+    "--speed-limit",
+    "1024",
+    "--speed-time",
+    "30",
+  ];
+  for (const [k, v] of Object.entries(headers)) {
+    args.push("-H", `${k}: ${v}`);
+  }
+  args.push("--", url);
 
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "ignore" });
+  let cleanedUp = false;
+  const onAbort = () => {
+    try {
+      proc.kill();
+    } catch (_) {}
+  };
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     if (signal) {
-      signal.addEventListener(
-        "abort",
-        () => {
-          try {
-            proc.kill();
-          } catch (_) {}
-        },
-        { once: true },
-      );
+      signal.removeEventListener("abort", onAbort);
     }
+  };
 
-    const rawBuffer = await new Response(proc.stdout).arrayBuffer();
-    const rawUint8 = new Uint8Array(rawBuffer);
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
-    // Parse HTTP response header and body boundaries from curl output.
-    // When curl follows redirects (-L), it outputs multiple header blocks (e.g. 302 then 200).
-    // We iterate through them to extract the final response headers and final body.
-    let offset = 0;
-    let finalHeaderStart = 0;
-    let finalHeaderEnd = -1;
+  const reader = proc.stdout.getReader();
+  const decoder = new TextDecoder();
 
-    while (offset < rawUint8.length - 3) {
-      let splitIdx = -1;
-      for (let i = offset; i < rawUint8.length - 3; i++) {
-        if (
-          rawUint8[i] === 13 &&
-          rawUint8[i + 1] === 10 &&
-          rawUint8[i + 2] === 13 &&
-          rawUint8[i + 3] === 10
-        ) {
-          splitIdx = i;
+  try {
+    let pending: Uint8Array = new Uint8Array(0);
+    let parsed: { statusCode: number; headers: Headers; hasLocation: boolean } | null = null;
+    let eof = false;
+
+    // Incrementally read only until the final HTTP header block is complete,
+    // skipping intermediate 1xx / 3xx redirect header blocks produced by -L.
+    while (true) {
+      const splitIdx = findHeaderEnd(pending);
+      if (splitIdx !== -1) {
+        const headerText = decoder.decode(pending.subarray(0, splitIdx));
+        const candidate = parseHeaderBlock(headerText);
+        pending = pending.subarray(splitIdx + 4);
+        parsed = candidate;
+
+        const isIntermediate =
+          (candidate.statusCode >= 100 && candidate.statusCode < 200) ||
+          (candidate.statusCode >= 300 &&
+            candidate.statusCode < 400 &&
+            candidate.hasLocation);
+        if (!isIntermediate) {
           break;
         }
+        continue;
       }
-      if (splitIdx === -1) break;
 
-      finalHeaderStart = offset;
-      finalHeaderEnd = splitIdx;
-      offset = splitIdx + 4;
+      if (pending.byteLength > MAX_CURL_HEADER_BYTES) {
+        onAbort();
+        cleanup();
+        return new Response("Upstream response headers too large", { status: 502 });
+      }
 
-      // Check if another header block follows (e.g. HTTP/1.1 or HTTP/2 redirect)
-      const nextSlice = new TextDecoder().decode(
-        rawUint8.subarray(offset, Math.min(offset + 10, rawUint8.length)),
-      );
-      if (!nextSlice.startsWith("HTTP/")) {
+      const { value, done } = await reader.read();
+      if (done) {
+        eof = true;
         break;
+      }
+      if (value && value.byteLength > 0) {
+        pending = concatUint8(pending, value);
       }
     }
 
-    if (finalHeaderEnd === -1) {
+    if (!parsed) {
+      reader.cancel().catch(() => {});
+      onAbort();
+      cleanup();
       return new Response("Upstream error via curl fallback", { status: 502 });
     }
 
-    const headerText = new TextDecoder().decode(
-      rawUint8.subarray(finalHeaderStart, finalHeaderEnd),
-    );
-    const bodyPart = rawUint8.subarray(finalHeaderEnd + 4);
-
-    const headerLines = headerText.split("\r\n");
-    const statusLine = headerLines[0] || "HTTP/1.1 200 OK";
-    const statusCode = parseInt(statusLine.split(" ")[1] || "200", 10);
-
-    const resHeaders = new Headers();
-    for (let i = 1; i < headerLines.length; i++) {
-      const line = headerLines[i];
-      if (!line) continue;
-      const colonIdx = line.indexOf(":");
-      if (colonIdx > 0) {
-        const k = line.slice(0, colonIdx).trim().toLowerCase();
-        const v = line.slice(colonIdx + 1).trim();
-        // Skip hop-by-hop headers
-        if (
-          k !== "connection" &&
-          k !== "transfer-encoding" &&
-          k !== "content-length"
-        ) {
-          resHeaders.set(k, v);
+    const initialChunk = pending;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (initialChunk.byteLength > 0) {
+          controller.enqueue(initialChunk);
         }
-      }
-    }
+        if (eof) {
+          controller.close();
+          cleanup();
+        }
+      },
+      async pull(controller) {
+        try {
+          const { value, done } = await reader.read();
+          if (done) {
+            controller.close();
+            cleanup();
+            return;
+          }
+          if (value && value.byteLength > 0) {
+            controller.enqueue(value);
+          }
+        } catch (err) {
+          cleanup();
+          controller.error(err);
+        }
+      },
+      cancel() {
+        reader.cancel().catch(() => {});
+        onAbort();
+        cleanup();
+      },
+    });
 
-    return new Response(bodyPart, {
-      status: statusCode,
-      headers: resHeaders,
+    return new Response(stream, {
+      status: parsed.statusCode,
+      headers: parsed.headers,
     });
   } catch (err) {
+    reader.cancel().catch(() => {});
+    onAbort();
+    cleanup();
     if (signal?.aborted) {
       throw (
         signal.reason ||

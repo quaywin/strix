@@ -109,4 +109,9 @@ export const CONFIG = {
   // Maximum video resolution to include/prioritize in HLS playlists (default: 1920x1080 to exclude 4K/1440p)
   MAX_RESOLUTION_WIDTH: maxResolution.width,
   MAX_RESOLUTION_HEIGHT: maxResolution.height,
+  // Allow proxying/scraping private or loopback hosts (disabled by default for SSRF protection)
+  ALLOW_PRIVATE_PROXY:
+    process.env.ALLOW_PRIVATE_PROXY === "true" ||
+    process.env.NODE_ENV === "test" ||
+    typeof (globalThis as any).describe === "function",
 };

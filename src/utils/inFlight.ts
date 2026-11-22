@@ -21,6 +21,10 @@ export async function runCoalesced<T>(
   signal?: AbortSignal,
   onCoalesce?: () => void,
 ): Promise<T> {
+  if (signal?.aborted) {
+    throw new DOMException("The operation was aborted", "AbortError");
+  }
+
   let inFlight = map.get(key);
   if (inFlight) {
     onCoalesce?.();
@@ -47,7 +51,9 @@ export async function runCoalesced<T>(
           inFlight.subscribers--;
           if (inFlight.subscribers <= 0) {
             inFlight.controller.abort();
-            map.delete(key);
+            if (map.get(key) === inFlight) {
+              map.delete(key);
+            }
           }
         }
         reject(new DOMException("The operation was aborted", "AbortError"));

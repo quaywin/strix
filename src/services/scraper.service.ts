@@ -65,6 +65,27 @@ export class ScraperService {
   }
 
   /**
+   * Returns the cached Cookie header for a scraped source when the target chunk
+   * shares the same host/site as the extracted stream (avoids leaking cookies).
+   */
+  getCachedCookie(sourceUrl: string, targetUrl: string): string | undefined {
+    const cached = streamCache.findByPrefix(`extract:${sourceUrl}`);
+    const cookie = cached?.headers?.cookie;
+    if (!cookie || !cached?.url) return undefined;
+    try {
+      const streamHost = new URL(cached.url).hostname.toLowerCase();
+      const targetHost = new URL(targetUrl).hostname.toLowerCase();
+      if (targetHost === streamHost) return cookie;
+      const streamParts = streamHost.split(".");
+      const baseDomain = streamParts.length >= 2 ? streamParts.slice(-2).join(".") : streamHost;
+      if (targetHost === baseDomain || targetHost.endsWith(`.${baseDomain}`)) {
+        return cookie;
+      }
+    } catch (_) {}
+    return undefined;
+  }
+
+  /**
    * Eagerly warm up the browser context (launch Chromium + load auth) so the
    * first scrape request is fast. Call once at server startup; failures are
    * logged but non-fatal — the first request will retry creation.
@@ -427,6 +448,7 @@ export class ScraperService {
           "ScraperService",
         );
         streamUrl = resolved;
+        playlistBody = undefined;
       }
     }
 

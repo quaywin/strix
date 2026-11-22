@@ -4,6 +4,7 @@ import path from "node:path";
 import type { BrowserContext } from "patchright";
 import { chromium } from "patchright";
 import { CONFIG } from "../config";
+import { DEFAULT_USER_AGENT } from "../utils/http";
 
 /**
  * Anti-bot detection init script.
@@ -87,12 +88,6 @@ const STEALTH_INIT_SCRIPT = `
   } catch (e) {}
 `;
 
-// A realistic desktop Chrome UA — Playwright's default headless UA leaks
-// "HeadlessChrome" in the string itself, which is another common detection vector.
-const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
-
 export class PlaywrightBrowserProvider {
   // Shared singleton: launchPersistentContext takes an exclusive lock on its
   // profile dir (ProcessSingleton), so two provider instances in one process
@@ -103,10 +98,17 @@ export class PlaywrightBrowserProvider {
   // with the first request) await the SAME in-flight creation instead of
   // each spawning a separate browser context.
   private contextPromise: Promise<BrowserContext> | null = null;
+  // Serializes recycle/close so a new acquireContext() never launches Chromium
+  // on the same userDataDir before the previous context finishes closing.
+  private recyclePromise: Promise<void> | null = null;
   private activeCount = 0;
   private totalUses = 0;
 
   async acquireContext(): Promise<BrowserContext> {
+    if (this.recyclePromise) {
+      await this.recyclePromise;
+    }
+
     this.activeCount++;
     this.totalUses++;
 
@@ -116,11 +118,18 @@ export class PlaywrightBrowserProvider {
         // Clear the cached promise on failure so the next call can retry
         // creation instead of all future callers permanently rejecting.
         this.contextPromise = null;
-        this.activeCount = Math.max(0, this.activeCount - 1);
         throw err;
       });
     }
-    return this.contextPromise;
+
+    try {
+      return await this.contextPromise;
+    } catch (err) {
+      // Every concurrent caller decrements its own count on launch failure
+      // so activeCount never gets stuck > 0 and prevents future recycling.
+      this.activeCount = Math.max(0, this.activeCount - 1);
+      throw err;
+    }
   }
 
   async releaseContext(): Promise<void> {
@@ -137,10 +146,14 @@ export class PlaywrightBrowserProvider {
         // Sweep and close any leftover orphan tabs to keep Chromium at 0 open pages while idle
         try {
           const ctx = await this.contextPromise;
-          const pages = ctx.pages();
-          for (const p of pages) {
-            if (!p.isClosed()) {
-              await p.close().catch(() => {});
+          // Re-check activeCount after await so we never close a tab opened by a newly arrived caller
+          if (this.activeCount === 0) {
+            const pages = ctx.pages();
+            for (const p of pages) {
+              if (this.activeCount > 0) break;
+              if (!p.isClosed()) {
+                await p.close().catch(() => {});
+              }
             }
           }
         } catch (_) {}
@@ -154,22 +167,32 @@ export class PlaywrightBrowserProvider {
   }
 
   async recycle(): Promise<void> {
+    if (this.recyclePromise) {
+      return this.recyclePromise;
+    }
     const promise = this.contextPromise;
     this.contextPromise = null;
     this.totalUses = 0;
-    if (promise) {
-      try {
-        const ctx = await promise;
-        await ctx.close();
-        console.log("[BROWSER] Browser context recycled successfully.");
-      } catch (e) {
-        // Ignored
+
+    this.recyclePromise = (async () => {
+      if (promise) {
+        try {
+          const ctx = await promise;
+          await ctx.close();
+          console.log("[BROWSER] Browser context recycled successfully.");
+        } catch (e) {
+          // Ignored
+        }
       }
-    }
-    // Non-blocking GC in Bun to reclaim memory without freezing the event loop
-    if (typeof (Bun as any)?.gc === "function") {
-      (Bun as any).gc(false);
-    }
+      // Non-blocking GC in Bun to reclaim memory without freezing the event loop
+      if (typeof (Bun as any)?.gc === "function") {
+        (Bun as any).gc(false);
+      }
+    })().finally(() => {
+      this.recyclePromise = null;
+    });
+
+    return this.recyclePromise;
   }
 
   private async createContext(): Promise<BrowserContext> {
@@ -226,7 +249,7 @@ export class PlaywrightBrowserProvider {
 
     const launchOptions = {
       headless: CONFIG.HEADLESS,
-      userAgent: USER_AGENT,
+      userAgent: DEFAULT_USER_AGENT,
       ignoreHTTPSErrors: true,
       args,
     };

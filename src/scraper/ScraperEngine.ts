@@ -10,6 +10,7 @@ export interface RequestData {
   resource_type: string;
   post_data: string | null;
   body?: string;
+  hasServerMenu?: boolean;
 }
 
 /**
@@ -97,7 +98,8 @@ export function isM3u8StreamUrl(url: string): boolean {
   }
 }
 
-const MEDIA_CHUNK_REGEX = /\.(ts|m4s|mp4|webm|mkv)($|\?)/i;
+export const MEDIA_CHUNK_REGEX = /\.(ts|m4s|mp4|webm|mkv)($|\?)/i;
+const MAX_SNIFF_BODY_BYTES = 512 * 1024;
 
 /** Play-button selectors nudged by the stream-mode click loop. */
 const STREAM_CLICK_SELECTORS = [
@@ -188,7 +190,38 @@ export function isMpdStreamUrl(url: string): boolean {
   return /\.mpd($|\?)/i.test(url);
 }
 
-const AD_TRACKER_REGEX =
+const AD_PREROLL_PLAYLIST_REGEX =
+  /(?:^|[\/_.-])(preroll|pre-roll|ad[-_]?break|vast|vpaid|doubleclick|googlesyndication|imasdk|spotx|springserve|adsystem)(?:[\/_.-]|$)/i;
+
+/**
+ * Detects ad / pre-roll / bumper playlists so the live-stream scraper does not
+ * stop early on a short intro clip instead of the actual main stream.
+ */
+export function isAdOrPrerollPlaylist(url: string, body?: string): boolean {
+  if (AD_PREROLL_PLAYLIST_REGEX.test(url)) {
+    return true;
+  }
+  if (
+    body &&
+    body.includes("#EXT-X-ENDLIST") &&
+    body.includes("#EXTINF") &&
+    !body.includes("#EXT-X-STREAM-INF")
+  ) {
+    let totalSeconds = 0;
+    for (const m of body.matchAll(/#EXTINF:([0-9.]+)/g)) {
+      const sec = Number(m[1]);
+      if (Number.isFinite(sec) && sec > 0) {
+        totalSeconds += sec;
+      }
+    }
+    if (totalSeconds > 0 && totalSeconds < 15) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const AD_TRACKER_REGEX =
   /(?:disable-devtool|connatix\.com|rubiconproject\.com|pubmatic\.com|openx\.net|criteo\.com|adnxs\.com|3lift\.com|sharethrough\.com|contextweb\.com|bidswitch\.net|casalemedia\.com|sonobi\.com|loopme\.me|smaato\.net|inmobi\.com|smartadserver\.com|fwmrm\.net|adsco\.re|adscale\.de|1rx\.io|iqm\.com|bidgx\.com|adform\.net|stackadapt\.com|adsrvr\.org|ingage\.tech|yellowblue\.io|gumgum\.com|turn\.com|postrelease\.com|copper6\.com|id5-sync\.com|trustedstack\.com|media\.net|google-analytics\.com|doubleclick\.net|googletagmanager\.com|adservice|scorecardresearch|quantserve|popads|popunder|exoclick|histats\.com|trafficjunky)/i;
 
 /**
@@ -220,6 +253,18 @@ interface ScrapeSession {
 export class ScraperEngine {
   private browserProvider = PlaywrightBrowserProvider.shared;
   private semaphore = new Semaphore(CONFIG.SCRAPER.MAX_CONCURRENT);
+
+  /**
+   * Runs a browser-backed task under the shared scrape concurrency semaphore.
+   * Used by specialized browser extractors (e.g. CinejoyExtractor) so all
+   * Chromium tabs respect MAX_CONCURRENT_SCRAPES.
+   */
+  async runWithScrapeSlot<T>(
+    task: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.semaphore.run(task, signal);
+  }
 
   /**
    * Shared browser-scrape session: acquires a page from the browser pool,
@@ -470,6 +515,9 @@ export class ScraperEngine {
 
     return this.semaphore.run(async () => {
       const requestsMap = new Map<string, RequestData>();
+      const streamStartedAt = Date.now();
+      let lastTrustedClickAt = 0;
+      let trustedClickCount = 0;
 
       return await this.withScrapeSession(
         {
@@ -481,15 +529,16 @@ export class ScraperEngine {
           signal,
           responseWaitMs: 2000,
           hasCapturedStream: () =>
-            Array.from(requestsMap.values()).some(
-              (r) =>
-                r.body?.includes("#EXTM3U") ||
-                isM3u8StreamUrl(r.url) ||
-                isMpdStreamUrl(r.url),
+            Array.from(requestsMap.values()).some((r) =>
+              resolveM3u8Body
+                ? Boolean(r.body?.includes("#EXTM3U"))
+                : r.body?.includes("#EXTM3U") ||
+                  isM3u8StreamUrl(r.url) ||
+                  isMpdStreamUrl(r.url),
             ),
           registerHandlers: (session) => {
             // Block ads, trackers, images, fonts, and actual video/audio chunks.
-            // We only need the playlist URL, NOT the gigabytes of video decoding in RAM.
+            // Keep stylesheets enabled so player layout and getComputedStyle remain intact.
             session.page.route("**/*", (route) => {
               const req = route.request();
               const type = req.resourceType();
@@ -498,8 +547,8 @@ export class ScraperEngine {
               // Fulfill virtual origin-matched loader request
               if (this.tryFulfillEmbedLoader(route, session, reqUrl)) return;
 
-              // Never block target m3u8 playlists
-              if (isM3u8StreamUrl(reqUrl)) {
+              // Never block target m3u8/mpd playlists
+              if (isM3u8StreamUrl(reqUrl) || isMpdStreamUrl(reqUrl)) {
                 return route.continue().catch(() => {});
               }
 
@@ -511,7 +560,6 @@ export class ScraperEngine {
               const shouldBlock =
                 type === "image" ||
                 type === "font" ||
-                type === "stylesheet" ||
                 MEDIA_CHUNK_REGEX.test(reqUrl) ||
                 AD_TRACKER_REGEX.test(reqUrl);
 
@@ -522,13 +570,21 @@ export class ScraperEngine {
               }
             });
 
-            // Capture m3u8/mpd playlist requests (never document navigations)
+            // Record m3u8/mpd playlist requests, then wait briefly for HTTP 2xx
+            // response verification (and body capture when resolveM3u8Body=true)
+            // instead of stopping blindly on a potentially 403/404 or pre-roll request.
             session.page.on("request", (req: Request) => {
               const reqUrl = req.url();
               if (
                 req.resourceType() !== "document" &&
                 (isM3u8StreamUrl(reqUrl) || isMpdStreamUrl(reqUrl))
               ) {
+                if (isAdOrPrerollPlaylist(reqUrl)) {
+                  console.log(
+                    `[SCRAPER] Ignoring ad/pre-roll stream request: ${reqUrl}`,
+                  );
+                  return;
+                }
                 requestsMap.set(reqUrl, {
                   url: reqUrl,
                   method: req.method(),
@@ -536,8 +592,12 @@ export class ScraperEngine {
                   resource_type: req.resourceType(),
                   post_data: req.postData(),
                 });
-                // Found the target playlist request, signal completion
-                session.markDone();
+                // Fallback timer in case the response event never fires (e.g. opaque/redirected stream)
+                session.trackedTimeout(() => {
+                  if (!session.isDone() && requestsMap.has(reqUrl)) {
+                    session.markDone();
+                  }
+                }, 2500);
               }
             });
 
@@ -548,15 +608,18 @@ export class ScraperEngine {
               const req = response.request();
               const rType = req.resourceType();
 
-              if (status >= 400 && isM3u8StreamUrl(resUrl)) {
+              if (status >= 400 && (isM3u8StreamUrl(resUrl) || isMpdStreamUrl(resUrl))) {
                 console.log(
-                  `[SCRAPER] Stream request returned HTTP ${status}: ${resUrl}`,
+                  `[SCRAPER] Stream request returned HTTP ${status}, discarding: ${resUrl}`,
                 );
+                requestsMap.delete(resUrl);
+                return;
               }
 
               const contentType = (
                 response.headers()["content-type"] || ""
               ).toLowerCase();
+              const contentLength = Number(response.headers()["content-length"] || 0);
               const isMpegUrl = contentType.includes("mpegurl");
               const isKnownM3u8 = isM3u8StreamUrl(resUrl);
               const isKnownMpd =
@@ -569,9 +632,22 @@ export class ScraperEngine {
                 contentType.includes("audio/") ||
                 contentType.includes("javascript") ||
                 contentType.includes("text/css") ||
-                contentType.includes("font/");
+                contentType.includes("font/") ||
+                contentType.includes("application/json");
 
-              // Sniff known playlists plus any non-asset fetch/xhr candidate
+              if (contentLength > MAX_SNIFF_BODY_BYTES) {
+                if (
+                  status >= 200 &&
+                  status < 300 &&
+                  (isKnownM3u8 || isKnownMpd) &&
+                  !isAdOrPrerollPlaylist(resUrl)
+                ) {
+                  session.markDone();
+                }
+                return;
+              }
+
+              // Sniff known playlists plus any small non-asset fetch/xhr candidate
               const shouldSniff =
                 status >= 200 &&
                 status < 300 &&
@@ -597,6 +673,13 @@ export class ScraperEngine {
                     const hasExtM3u = trimmed.startsWith("#EXTM3U");
 
                     if (hasExtM3u || isMpegUrl || isKnownMpd) {
+                      if (isAdOrPrerollPlaylist(resUrl, text)) {
+                        console.log(
+                          `[SCRAPER] Ignoring ad/pre-roll playlist response: ${resUrl}`,
+                        );
+                        requestsMap.delete(resUrl);
+                        return;
+                      }
                       // Register or update stream target with its playlist body
                       const existing = requestsMap.get(resUrl);
                       if (existing) {
@@ -664,6 +747,29 @@ export class ScraperEngine {
                 }
               } catch (_) {}
             }, STREAM_CLICK_SELECTORS);
+
+            // Trusted mouse click fallback for players that require Event.isTrusted
+            const now = Date.now();
+            if (
+              !s.isDone() &&
+              requestsMap.size === 0 &&
+              trustedClickCount < 3 &&
+              now - streamStartedAt >= 2500 &&
+              now - lastTrustedClickAt >= 2500
+            ) {
+              lastTrustedClickAt = now;
+              trustedClickCount++;
+              const viewport = s.page.viewportSize() || {
+                width: 1280,
+                height: 720,
+              };
+              const x = Math.round(viewport.width / 2);
+              const y = Math.round(viewport.height / 2);
+              console.log(
+                `[SCRAPER] No stream yet — sending trusted mouse click fallback #${trustedClickCount} at (${x}, ${y})`,
+              );
+              await s.page.mouse.click(x, y).catch(() => {});
+            }
           },
         },
         () => {
@@ -702,6 +808,8 @@ export class ScraperEngine {
       let capturedVideo: RequestData | null = null;
       let domVideoFallback: RequestData | null = null;
       let stagedFallbackVideo: RequestData | null = null;
+      let hasServerMenu = false;
+      let menuProbeCount = 0;
       let preferredServerAttempted = false;
       let preferredServerChecking = false;
       let preferredServerName = "";
@@ -712,6 +820,8 @@ export class ScraperEngine {
       let cycleStartedAt = 0;
       let lastCycleAt = 0;
       let cycleIndex = 0;
+      let lastTrustedClickAt = 0;
+      let trustedClickCount = 0;
 
       const serverKeywords = preferredServer
         ? [preferredServer.toLowerCase(), ...PREFERRED_SERVER_KEYWORDS]
@@ -719,15 +829,19 @@ export class ScraperEngine {
 
       const isWaitingForPreferred = (): boolean => {
         if (preferredServerChecking) return true;
-        if (preferredServer) {
-          if (!preferredServerAttempted) return sessionStartedAt === 0 || Date.now() - sessionStartedAt < 5000;
-          if (preferredServerSwitchedAt > 0) return Date.now() - preferredServerSwitchedAt < 3000;
-          return false;
-        }
         if (preferredServerSwitchedAt > 0) {
           return Date.now() - preferredServerSwitchedAt < 3000;
         }
+        if (preferredServer) {
+          if (!preferredServerAttempted) {
+            return sessionStartedAt === 0 || Date.now() - sessionStartedAt < 5000;
+          }
+          return false;
+        }
         if (!preferredServerAttempted) {
+          // Don't penalize single-server embeds without a ServerMenu for 4.5s:
+          // once 3 frame ticks (~1.5s) confirm no menu exists, accept immediately.
+          if (!hasServerMenu && menuProbeCount >= 3) return false;
           return sessionStartedAt === 0 || Date.now() - sessionStartedAt < 4500;
         }
         return false;
@@ -775,7 +889,6 @@ export class ScraperEngine {
               const shouldBlock =
                 type === "image" ||
                 type === "font" ||
-                type === "stylesheet" ||
                 isSegment ||
                 AD_TRACKER_REGEX.test(reqUrl);
 
@@ -880,10 +993,16 @@ export class ScraperEngine {
               // Body-based HLS (#EXTM3U) and DASH (<MPD>) detection:
               // For any fetch, xhr, or suspected stream URL, read the response body.
               // If it starts with #EXTM3U, it is guaranteed to be an HLS playlist regardless of file extension.
+              const contentLength = Number(response.headers()["content-length"] || 0);
+              if (contentLength > MAX_SNIFF_BODY_BYTES) return;
+
               const isMpegUrl = contentType.includes("mpegurl");
               const isKnownM3u8 = isM3u8StreamUrl(resUrl);
               const isKnownMpd = isMpdStreamUrl(resUrl) || contentType.includes("dash+xml");
-              const isFetchOrXhr = rType === "fetch" || rType === "xhr" || rType === "media";
+              const isJson = contentType.includes("application/json");
+              const isFetchOrXhr =
+                (rType === "fetch" || rType === "xhr" || rType === "media") &&
+                !isJson;
               const isCandidate =
                 isKnownM3u8 ||
                 isKnownMpd ||
@@ -908,6 +1027,12 @@ export class ScraperEngine {
                     const isMpd = trimmed.includes("<MPD") || (isKnownMpd && trimmed.includes("<MPD"));
 
                     if (isHls || isMpd) {
+                      if (isAdOrPrerollPlaylist(resUrl, text)) {
+                        console.log(
+                          `[SCRAPER-VOD] Ignoring ad/pre-roll playlist: ${resUrl}`,
+                        );
+                        return;
+                      }
                       const maxWidth = getStreamMaxWidth(trimmed);
                       const isHighQuality = maxWidth >= 1920;
                       const candidateData: RequestData = {
@@ -1045,6 +1170,12 @@ export class ScraperEngine {
                   Boolean(document.querySelector('[class*="ServerMenu"]')),
                 )
                 .catch(() => false);
+
+              if (hasMenu) {
+                hasServerMenu = true;
+              } else {
+                menuProbeCount++;
+              }
 
               if (hasMenu && !preferredServerAttempted && !preferredServerChecking) {
                 preferredServerChecking = true;
@@ -1196,6 +1327,7 @@ export class ScraperEngine {
             const now = Date.now();
             if (!cycleStartedAt) cycleStartedAt = now;
             if (
+              hasServerMenu &&
               !capturedVideo &&
               now - cycleStartedAt >= SERVER_CYCLE_START_MS &&
               now - lastCycleAt >= SERVER_CYCLE_INTERVAL_MS
@@ -1341,6 +1473,32 @@ export class ScraperEngine {
                 }
               }, 5000);
             }
+
+            // Trusted mouse click fallback when player requires Event.isTrusted
+            // (skipped when ServerMenu is present so we don't dismiss the menu)
+            if (
+              !s.isDone() &&
+              !capturedVideo &&
+              !stagedFallbackVideo &&
+              !hasServerMenu &&
+              trustedClickCount < 3 &&
+              sessionStartedAt > 0 &&
+              now - sessionStartedAt >= 3000 &&
+              now - lastTrustedClickAt >= 2500
+            ) {
+              lastTrustedClickAt = now;
+              trustedClickCount++;
+              const viewport = s.page.viewportSize() || {
+                width: 1280,
+                height: 720,
+              };
+              const x = Math.round(viewport.width / 2);
+              const y = Math.round(viewport.height / 2);
+              console.log(
+                `[SCRAPER-VOD] No stream yet — sending trusted mouse click fallback #${trustedClickCount} at (${x}, ${y})`,
+              );
+              await s.page.mouse.click(x, y).catch(() => {});
+            }
           },
         },
         () => {
@@ -1349,6 +1507,9 @@ export class ScraperEngine {
           }
           if (!capturedVideo && domVideoFallback) {
             capturedVideo = domVideoFallback;
+          }
+          if (capturedVideo) {
+            capturedVideo.hasServerMenu = hasServerMenu;
           }
 
           console.log(

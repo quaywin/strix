@@ -1,4 +1,9 @@
 import { PlaywrightBrowserProvider } from "../BrowserProvider";
+import {
+  AD_TRACKER_REGEX,
+  MEDIA_CHUNK_REGEX,
+  scraperEngine,
+} from "../ScraperEngine";
 import { logger } from "../../logger";
 import { smartFetch } from "../../utils/http";
 
@@ -122,48 +127,94 @@ export class CinejoyExtractor {
     watchUrl: string,
     signal?: AbortSignal,
   ): Promise<ExtractedStream> {
+    if (signal?.aborted) {
+      throw new DOMException("The operation was aborted", "AbortError");
+    }
+
     const path = new URL(watchUrl).pathname;
     // /watch/movie/{tmdbId} or /watch/tv/{tmdbId}/{season}/{episode}
     const watchMatch = path.match(/^\/watch\/(movie|tv)\/(\d+)/);
     const type = (watchMatch?.[1] as "movie" | "tv") ?? "movie";
     const tmdbId = Number(watchMatch?.[2] ?? 0);
 
-    const context = await provider.acquireContext();
-    const page = await context.newPage();
-    try {
-      // Stub out TMDB for THIS page only (page.route, never context.route —
-      // the shared context also runs vidnest pages whose TMDB calls are real).
-      await page.route(
-        /^https:\/\/api\.themoviedb\.org\//,
-        (route) =>
-          route.fulfill({
-            status: 200,
-            contentType: "application/json",
-            body: JSON.stringify(tmdbStub(tmdbId, type)),
-          }),
-      );
-
-      let masterUrl: string | null = null;
-      let resolveMaster: ((url: string) => void) | null = null;
-      const masterPromise = new Promise<string>((res) => {
-        resolveMaster = res;
+    return scraperEngine.runWithScrapeSlot(async () => {
+      const context = await provider.acquireContext();
+      const page = await context.newPage();
+      const popups = new Set<typeof page>();
+      page.on("popup", (popup) => {
+        popups.add(popup);
+        popup.close().catch(() => {}).finally(() => popups.delete(popup));
       });
 
-      page.on("request", (req) => {
-        if (!masterUrl && MASTER_RE.test(req.url())) {
-          masterUrl = req.url();
-          resolveMaster?.(masterUrl);
-        }
-      });
+      try {
+        let masterUrl: string | null = null;
+        let resolveMaster: ((url: string) => void) | null = null;
+        const masterPromise = new Promise<string>((res) => {
+          resolveMaster = res;
+        });
 
-      const waitOrMaster = async (maxMs: number): Promise<boolean> => {
-        if (masterUrl) return true;
-        const timer = page.waitForTimeout(maxMs).then(() => false);
-        return Promise.race([
-          masterPromise.then(() => true),
-          timer,
-        ]);
-      };
+        // Single page-scoped route: stub TMDB and block heavy static assets,
+        // media chunks, and ad trackers so Chromium doesn't waste RAM/bandwidth.
+        await page.route("**/*", (route) => {
+          const req = route.request();
+          const reqUrl = req.url();
+          if (/^https:\/\/api\.themoviedb\.org\//.test(reqUrl)) {
+            return route
+              .fulfill({
+                status: 200,
+                contentType: "application/json",
+                body: JSON.stringify(tmdbStub(tmdbId, type)),
+              })
+              .catch(() => {});
+          }
+          if (MASTER_RE.test(reqUrl)) {
+            return route.continue().catch(() => {});
+          }
+          if (masterUrl || signal?.aborted) {
+            return route.abort().catch(() => {});
+          }
+          const typeRes = req.resourceType();
+          const lower = reqUrl.toLowerCase();
+          if (
+            typeRes === "image" ||
+            typeRes === "font" ||
+            typeRes === "stylesheet" ||
+            MEDIA_CHUNK_REGEX.test(lower) ||
+            AD_TRACKER_REGEX.test(lower)
+          ) {
+            return route.abort().catch(() => {});
+          }
+          return route.continue().catch(() => {});
+        });
+
+        page.on("request", (req) => {
+          if (!masterUrl && MASTER_RE.test(req.url())) {
+            masterUrl = req.url();
+            resolveMaster?.(masterUrl);
+          }
+        });
+
+        const waitOrMaster = async (maxMs: number): Promise<boolean> => {
+          if (masterUrl) return true;
+          if (signal?.aborted) return false;
+          let timerId: NodeJS.Timeout | undefined;
+          let onAbort: (() => void) | undefined;
+          try {
+            return await new Promise<boolean>((resolve) => {
+              timerId = setTimeout(() => resolve(false), maxMs);
+              masterPromise.then(() => resolve(true));
+              if (signal) {
+                onAbort = () => resolve(false);
+                signal.addEventListener("abort", onAbort, { once: true });
+              }
+            });
+          } finally {
+            if (timerId !== undefined) clearTimeout(timerId);
+            if (signal && onAbort) {
+              signal.removeEventListener("abort", onAbort);
+            }
+          }
+        };
 
       const t0 = Date.now();
       logger.info(
@@ -266,10 +317,15 @@ export class CinejoyExtractor {
         );
       }
 
-      return { url: masterUrl, headers, body };
-    } finally {
-      await page.close().catch(() => {});
-      await provider.releaseContext();
-    }
+        return { url: masterUrl, headers, body };
+      } finally {
+        for (const p of popups) {
+          if (!p.isClosed()) await p.close().catch(() => {});
+        }
+        popups.clear();
+        await page.close().catch(() => {});
+        await provider.releaseContext();
+      }
+    }, signal);
   }
 }

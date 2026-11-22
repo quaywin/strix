@@ -33,3 +33,4 @@ jobs:
         env:
           HEADLESS: "true"
           CHROME_PATH: ""
+          ALLOW_PRIVATE_PROXY: "true"
