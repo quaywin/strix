@@ -77,7 +77,16 @@ export class ScraperService {
       const targetHost = new URL(targetUrl).hostname.toLowerCase();
       if (targetHost === streamHost) return cookie;
       const streamParts = streamHost.split(".");
-      const baseDomain = streamParts.length >= 2 ? streamParts.slice(-2).join(".") : streamHost;
+      const secondToLast = streamParts[streamParts.length - 2];
+      const isMultiPartTld =
+        streamParts.length >= 3 &&
+        Boolean(
+          secondToLast &&
+            ["co", "com", "net", "org", "gov", "edu"].includes(secondToLast),
+        );
+      const baseDomain = isMultiPartTld
+        ? streamParts.slice(-3).join(".")
+        : streamParts.slice(-2).join(".");
       if (targetHost === baseDomain || targetHost.endsWith(`.${baseDomain}`)) {
         return cookie;
       }

@@ -2,7 +2,11 @@ import { CONFIG } from "../config";
 import { logger } from "../logger";
 import { scraperService } from "../services/scraper.service";
 import { videoScraperService } from "../services/videoScraper.service";
-import { needsUnwrap, unwrapChunk } from "../utils/cvUnwrap";
+import {
+  hasDisguisedMediaSegments,
+  needsUnwrap,
+  unwrapChunk,
+} from "../utils/cvUnwrap";
 import {
   DEFAULT_USER_AGENT,
   getRequestOrigin,
@@ -344,6 +348,7 @@ export const proxyChunkHandler = async (
 
       if (isExtm3u) {
         const text = new TextDecoder().decode(rawBytes);
+        const isDisguised = hasDisguisedMediaSegments(text);
         const requestOrigin = getRequestOrigin(request);
         const rewritten = rewriteM3u8Playlist(text, chunkUrl, {
           proxySegmentUrl: (targetUrl) => {
@@ -352,7 +357,9 @@ export const proxyChunkHandler = async (
             if (query.origin) params.set("origin", query.origin);
             if (query.ua) params.set("ua", query.ua);
             if (query.source) params.set("source", query.source);
-            if (query.unwrap) params.set("unwrap", query.unwrap);
+            if (isDisguised || query.unwrap === "1" || query.unwrap === "true") {
+              params.set("unwrap", "1");
+            }
             return proxyChunkUrl(requestOrigin, targetUrl, params.toString());
           },
         });

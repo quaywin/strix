@@ -2,7 +2,13 @@ import { describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import zlib from "node:zlib";
 import { app } from "../index";
-import { isPng, isWebP, needsUnwrap, unwrapChunk } from "../src/utils/cvUnwrap";
+import {
+  hasDisguisedMediaSegments,
+  isPng,
+  isWebP,
+  needsUnwrap,
+  unwrapChunk,
+} from "../src/utils/cvUnwrap";
 
 describe("cvUnwrap", () => {
   const TS_SYNC = 0x47;
@@ -161,5 +167,95 @@ describe("cvUnwrap", () => {
     expect(result[0]).toBe(TS_SYNC);
     expect(result[TS_PACKET]).toBe(TS_SYNC);
     expect(Buffer.from(result).equals(Buffer.from(mockTs))).toBe(true);
+  });
+
+  describe("hasDisguisedMediaSegments", () => {
+    it("identifies playlists with TikTok-CDN and disguised image segments", () => {
+      const tiktokPlaylist = `#EXTM3U
+#EXT-X-VERSION:3
+#EXTINF:6.0,
+https://p19-common-sign.tiktokcdn-us.com/tiktok-obj-tx/abc~tplv-tiktokx-origin.image?dr=9636
+`;
+      expect(hasDisguisedMediaSegments(tiktokPlaylist)).toBe(true);
+
+      const pngPlaylist = `#EXTM3U
+#EXTINF:4.0,
+chunk-001.png
+`;
+      expect(hasDisguisedMediaSegments(pngPlaylist)).toBe(true);
+
+      const webpPlaylist = `#EXTM3U
+#EXTINF:4.0,
+https://example.com/hls/chunk.webp?token=123
+`;
+      expect(hasDisguisedMediaSegments(webpPlaylist)).toBe(true);
+    });
+
+    it("returns false for standard MPEG-TS and fMP4 playlists", () => {
+      const standardTs = `#EXTM3U
+#EXT-X-VERSION:3
+#EXTINF:4.0,
+chunk-001.ts
+`;
+      expect(hasDisguisedMediaSegments(standardTs)).toBe(false);
+
+      const fmp4 = `#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.0,
+chunk-001.m4s
+`;
+      expect(hasDisguisedMediaSegments(fmp4)).toBe(false);
+    });
+
+    it("returns false for master playlists without #EXTINF", () => {
+      const master = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000
+chunk.image.m3u8
+`;
+      expect(hasDisguisedMediaSegments(master)).toBe(false);
+    });
+  });
+
+  describe("Auto-proxy and auto-unwrap disguised streams", () => {
+    it("automatically proxies and unwraps disguised chunks on /scrape-stream when proxy=1", async () => {
+      const { handleScrapeStream } = await import("../src/routes/stream.route");
+      const { scraperService } = await import("../src/services/scraper.service");
+
+      const playlistBody = `#EXTM3U
+#EXT-X-VERSION:3
+#EXTINF:6.0,
+https://p19-common-sign.tiktokcdn-us.com/tiktok-obj-tx/test~tplv-tiktokx-origin.image?token=xyz
+`;
+      const origExtract = scraperService.extractStream.bind(scraperService);
+      scraperService.extractStream = async () => ({
+        url: "https://example.com/stream.m3u8",
+        body: playlistBody,
+        headers: { referer: "https://damitv.st/" },
+        fromCache: false,
+        extractedAt: Date.now(),
+      });
+
+      try {
+        const req = new Request("http://localhost:5005/scrape-stream?url=https%3A%2F%2Fdamitv.st%2Fplayer&proxy=1");
+        const res = await handleScrapeStream(
+          {
+            url: "https://damitv.st/player",
+            proxy: "1",
+            // Notice: proxy_segments and unwrap are NOT provided!
+          },
+          req,
+        );
+
+        expect(res.status).toBe(200);
+        const bodyText = await res.text();
+        // Segments should be automatically routed through /proxy-chunk with unwrap=1
+        expect(bodyText).toContain("/proxy-chunk/");
+        expect(bodyText).toContain("unwrap=1");
+        expect(bodyText).toContain("referer=https%3A%2F%2Fdamitv.st%2F");
+      } finally {
+        scraperService.extractStream = origExtract;
+      }
+    });
   });
 });

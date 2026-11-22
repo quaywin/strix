@@ -4,6 +4,7 @@ import { isM3u8StreamUrl } from "../scraper/ScraperEngine";
 import { NoSourceFoundError, scraperService } from "../services/scraper.service";
 import { getHeader, getRequestOrigin, smartFetch } from "../utils/http";
 import { proxyChunkUrl, rewriteM3u8Playlist } from "../utils/m3u8";
+import { hasDisguisedMediaSegments } from "../utils/cvUnwrap";
 import { rejectInvalidUrl } from "./helpers";
 
 export const handleScrapeStream = async (
@@ -124,7 +125,10 @@ export const handleScrapeStream = async (
         const upstreamOrigin = getHeader(upstreamHeaders, "origin");
         const upstreamUserAgent = getHeader(upstreamHeaders, "user-agent");
 
-        const proxySegmentUrl = wantProxySegments
+        const isDisguised = hasDisguisedMediaSegments(cachedBody);
+        const shouldProxySegments = wantProxySegments || isDisguised;
+
+        const proxySegmentUrl = shouldProxySegments
           ? (absUrl: string) => {
               const params = new URLSearchParams();
               params.set("url", absUrl);
@@ -132,7 +136,9 @@ export const handleScrapeStream = async (
               if (upstreamReferer) params.set("referer", upstreamReferer);
               if (upstreamOrigin) params.set("origin", upstreamOrigin);
               if (upstreamUserAgent) params.set("ua", upstreamUserAgent);
-              if (unwrap === "1" || unwrap === "true") params.set("unwrap", "1");
+              if (isDisguised || unwrap === "1" || unwrap === "true") {
+                params.set("unwrap", "1");
+              }
               return proxyChunkUrl(requestOrigin, absUrl, params.toString());
             }
           : undefined;
@@ -350,7 +356,10 @@ export const handleScrapeStream = async (
         const upstreamOrigin = getHeader(upstreamHeaders, "origin");
         const upstreamUserAgent = getHeader(upstreamHeaders, "user-agent");
 
-        const proxySegmentUrl = wantProxySegments
+        const isDisguised = hasDisguisedMediaSegments(text);
+        const shouldProxySegments = wantProxySegments || isDisguised;
+
+        const proxySegmentUrl = shouldProxySegments
           ? (absUrl: string) => {
               const params = new URLSearchParams();
               params.set("url", absUrl);
@@ -364,7 +373,7 @@ export const handleScrapeStream = async (
               if (upstreamUserAgent) {
                 params.set("ua", upstreamUserAgent);
               }
-              if (unwrap === "1" || unwrap === "true") {
+              if (isDisguised || unwrap === "1" || unwrap === "true") {
                 params.set("unwrap", "1");
               }
               return proxyChunkUrl(requestOrigin, absUrl, params.toString());

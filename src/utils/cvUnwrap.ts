@@ -455,6 +455,26 @@ function unwrapWebP(data: Uint8Array): Uint8Array | null {
   return null;
 }
 
+export const DISGUISED_SEGMENT_REGEX =
+  /(?:tiktok-obj|~tplv-|\.(?:image|png|webp|jpg|jpeg)(?:$|\?))/i;
+
+/**
+ * Checks whether an M3U8 playlist contains media segments disguised as
+ * images (e.g. Cinevid / TikTok-CDN chunks ending in .image or .png).
+ */
+export function hasDisguisedMediaSegments(m3u8Content: string): boolean {
+  if (!m3u8Content || !m3u8Content.includes("#EXTINF")) return false;
+  const lines = m3u8Content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]?.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (DISGUISED_SEGMENT_REGEX.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Tests whether a chunk likely needs unwrapping (disguised as image or marker-wrapped).
  */

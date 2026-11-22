@@ -9,6 +9,7 @@ import {
   resolveUrlWithBaseParams,
   rewriteM3u8Playlist,
 } from "../utils/m3u8";
+import { hasDisguisedMediaSegments } from "../utils/cvUnwrap";
 import { TtlCache } from "../utils/ttlCache";
 
 /**
@@ -110,9 +111,11 @@ export class PlaylistHarvesterService {
       ? harvested
       : await this.fetchPlaylistText(playlistUrl, headers, signal);
 
+    const isDisguised = hasDisguisedMediaSegments(normalized);
     const isNestedMaster = normalized.includes("#EXT-X-STREAM-INF");
     const refererParam = encodeURIComponent(referer || playlistUrl);
     const originParam = origin ? `&origin=${encodeURIComponent(origin)}` : "";
+    const unwrapParam = isDisguised ? "&unwrap=1" : "";
     return rewriteM3u8Playlist(normalized, playlistUrl, {
       proxySegmentUrl: (targetUrl) =>
         isNestedMaster
@@ -120,7 +123,7 @@ export class PlaylistHarvesterService {
           : proxyChunkUrl(
               requestOrigin,
               targetUrl,
-              `url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}`,
+              `url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${unwrapParam}`,
             ),
     });
   }
