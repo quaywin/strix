@@ -167,6 +167,8 @@ export const handlePlaylist = async (
     url?: string;
     referer?: string;
     origin?: string;
+    source?: string;
+    ua?: string;
   },
   request: Request,
 ): Promise<Response> => {
@@ -187,6 +189,8 @@ export const handlePlaylist = async (
       getRequestOrigin(request),
       request.signal,
       query.origin,
+      query.source,
+      query.ua,
     );
     return new Response(rewritten, {
       status: 200,

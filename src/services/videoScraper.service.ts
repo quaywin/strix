@@ -25,6 +25,7 @@ import {
   playlistHarvesterService,
   type HarvestableVideoPayload,
 } from "./playlistHarvester.service";
+import { scraperService } from "./scraper.service";
 import { subtitleService } from "./subtitle.service";
 
 export interface VideoStreamInfo {
@@ -84,6 +85,21 @@ export class VideoScraperService {
     return undefined;
   }
 
+  getFirstPts(url?: string): number | undefined {
+    if (!url) return undefined;
+    for (const suffix of ["", ":embed:true"]) {
+      const payload = this.videoCache.get(`vod:${url}${suffix}`);
+      if (payload?.firstPts !== undefined && payload.firstPts >= 0) {
+        return payload.firstPts;
+      }
+    }
+    const anyMatch = this.videoCache.findByPrefix(`vod:${url}`);
+    if (anyMatch?.firstPts !== undefined && anyMatch.firstPts >= 0) {
+      return anyMatch.firstPts;
+    }
+    return undefined;
+  }
+
   getSubtitleDuration(subUrl: string): number | undefined {
     return subtitleService.getSubtitleDuration(subUrl);
   }
@@ -107,6 +123,8 @@ export class VideoScraperService {
     requestOrigin: string,
     signal?: AbortSignal,
     origin?: string,
+    source?: string,
+    ua?: string,
   ): Promise<string> {
     return playlistHarvesterService.getProxiedPlaylist(
       playlistUrl,
@@ -114,6 +132,8 @@ export class VideoScraperService {
       requestOrigin,
       signal,
       origin,
+      source,
+      ua,
     );
   }
 
@@ -128,16 +148,14 @@ export class VideoScraperService {
       payload.video.url.toLowerCase().includes(".m3u8") ||
       Boolean(payload.video.body?.trim().startsWith("#EXTM3U"));
 
-    const subtitles = isHls
-      ? filterTracksByLanguages(
-          subtitleService.normalizeCandidates(
-            payload.subCandidates || [],
-            requestOrigin,
-            url,
-          ),
-          CONFIG.SUBTITLE_LANGUAGES,
-        )
-      : [];
+    const subtitles = filterTracksByLanguages(
+      subtitleService.normalizeCandidates(
+        payload.subCandidates || [],
+        requestOrigin,
+        url,
+      ),
+      CONFIG.SUBTITLE_LANGUAGES,
+    );
 
     const playlistSubs = subtitles
       .filter(
@@ -159,6 +177,10 @@ export class VideoScraperService {
     const cdnReferer = forwardable.referer || url;
     const cdnOriginParam = forwardable.origin
       ? `&origin=${encodeURIComponent(forwardable.origin)}`
+      : "";
+    const cdnSourceParam = `&source=${encodeURIComponent(url)}`;
+    const cdnUaParam = forwardable["user-agent"]
+      ? `&ua=${encodeURIComponent(forwardable["user-agent"])}`
       : "";
 
     let effectiveBody = payload.video.body || "";
@@ -216,6 +238,19 @@ export class VideoScraperService {
           t.proxyUrl += `&duration=${rounded}`;
         }
       }
+      if (
+        payload.firstPts !== undefined &&
+        Number.isFinite(payload.firstPts) &&
+        payload.firstPts >= 0
+      ) {
+        const ptsParam = `&mpegts=${Math.round(payload.firstPts)}`;
+        for (const t of subtitles) {
+          t.proxyUrl += ptsParam;
+        }
+        for (const t of playlistSubs) {
+          t.proxyUrl += ptsParam;
+        }
+      }
       for (const t of playlistSubs) {
         const q = t.proxyUrl.indexOf("?");
         const query = t.proxyUrl.slice(q + 1).replace(/\./g, "%2E");
@@ -229,7 +264,7 @@ export class VideoScraperService {
       ? buildMasterPlaylistWithSubtitles(payload.video.url, playlistSubs, {
           videoBody: effectiveBody,
           proxySegmentUrl: (targetUrl: string) =>
-            `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(cdnReferer)}${cdnOriginParam}`,
+            `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(cdnReferer)}${cdnOriginParam}${cdnSourceParam}${cdnUaParam}`,
           excludedVariantUrls: payload.unplayableVariantUrls,
         })
       : undefined;
@@ -292,6 +327,9 @@ export class VideoScraperService {
             url,
             cached.subCandidates,
           );
+          if (cached.video.headers?.cookie) {
+            scraperService.cacheCookie(url, cached.video.url, cached.video.headers);
+          }
           return this.formatResult(cached, url, requestOrigin, true);
         }
         playlistHarvesterService.deleteVariantBodies(cached.variantUrls);
@@ -406,11 +444,28 @@ export class VideoScraperService {
       extractedAt: Date.now(),
     };
 
+    if (videoReq.subtitles && videoReq.subtitles.length > 0) {
+      payload.subCandidates = videoReq.subtitles.map((s) => ({
+        url: s.url,
+        label: s.label,
+        language: s.language,
+        format: s.format,
+        isDefault: s.isDefault,
+      }));
+      logger.info(
+        `Captured ${videoReq.subtitles.length} subtitle track(s) from page/player for: ${url}`,
+        "VideoScraperService",
+      );
+    }
+
     if (format === "m3u8" && videoReq.body?.includes("#EXT-X-MEDIA")) {
       try {
         const renditions = parseHlsSubtitleRenditions(videoReq.body, videoReq.url);
         if (renditions.length > 0) {
-          payload.subCandidates = renditions;
+          payload.subCandidates = [
+            ...(payload.subCandidates || []),
+            ...renditions,
+          ];
           logger.info(
             `Parsed ${renditions.length} subtitle rendition(s) from HLS master for: ${url}`,
             "VideoScraperService",
@@ -419,104 +474,109 @@ export class VideoScraperService {
       } catch (_) {}
     }
 
-    if (format === "m3u8") {
-      const discoverSubtitles = async (): Promise<void> => {
-        if (vdrkProbe) {
-          try {
-            let capped = false;
-            const vdrkCandidates = await Promise.race([
-              vdrkProbe,
-              Bun.sleep(3000).then(() => {
-                capped = true;
-                return [] as RawSubtitleCandidate[];
-              }),
-            ]);
-            if (vdrkCandidates.length > 0) {
-              payload.subCandidates = [
-                ...vdrkCandidates,
-                ...(payload.subCandidates || []),
-              ];
+    const discoverSubtitles = async (): Promise<void> => {
+      if (vdrkProbe) {
+        try {
+          let capped = false;
+          const vdrkCandidates = await Promise.race([
+            vdrkProbe,
+            Bun.sleep(3000).then(() => {
+              capped = true;
+              return [] as RawSubtitleCandidate[];
+            }),
+          ]);
+          if (vdrkCandidates.length > 0) {
+            payload.subCandidates = [
+              ...vdrkCandidates,
+              ...(payload.subCandidates || []),
+            ];
+            logger.info(
+              `vdrk caption cache: ${vdrkCandidates.length} track(s) (${vdrkCandidates.map((c) => c.language).join(",")}) for: ${url}`,
+              "VideoScraperService",
+            );
+          }
+          if (capped) {
+            void vdrkProbe.then((late) => {
+              if (late.length === 0) return;
+              payload.subCandidates = [...late, ...(payload.subCandidates || [])];
+              subtitleService.prefetchDefaultSubtitles(late);
               logger.info(
-                `vdrk caption cache: ${vdrkCandidates.length} track(s) (${vdrkCandidates.map((c) => c.language).join(",")}) for: ${url}`,
+                `vdrk caption cache (late): +${late.length} track(s) merged into cached payload for: ${url}`,
                 "VideoScraperService",
               );
-            }
-            if (capped) {
-              void vdrkProbe.then((late) => {
-                if (late.length === 0) return;
-                payload.subCandidates = [...late, ...(payload.subCandidates || [])];
-                logger.info(
-                  `vdrk caption cache (late): +${late.length} track(s) merged into cached payload for: ${url}`,
-                  "VideoScraperService",
-                );
-              });
-            }
-          } catch (_) {}
-        }
+            });
+          }
+        } catch (_) {}
+      }
 
-        if (CONFIG.WYZIE_API_KEY && identity) {
-          const missing = missingLanguages(
-            CONFIG.SUBTITLE_LANGUAGES,
-            payload.subCandidates || [],
-          );
-          if (missing.length > 0) {
-            try {
-              const wyzieCandidates = await subtitleService.probeWyzieSubtitles(
-                identity,
-                missing,
-                signal,
-              );
-              if (wyzieCandidates.length > 0) {
-                payload.subCandidates = [
-                  ...(payload.subCandidates || []),
-                  ...wyzieCandidates,
-                ];
-              }
-            } catch (e) {
-              logger.warn(
-                `Wyzie probe error for ${url}: ${(e as Error).message}`,
-                "VideoScraperService",
-              );
+      if (CONFIG.WYZIE_API_KEY && identity) {
+        const missing = missingLanguages(
+          CONFIG.SUBTITLE_LANGUAGES,
+          payload.subCandidates || [],
+        );
+        if (missing.length > 0) {
+          try {
+            const wyzieCandidates = await subtitleService.probeWyzieSubtitles(
+              identity,
+              missing,
+              signal,
+            );
+            if (wyzieCandidates.length > 0) {
+              payload.subCandidates = [
+                ...(payload.subCandidates || []),
+                ...wyzieCandidates,
+              ];
             }
+          } catch (e) {
+            logger.warn(
+              `Wyzie probe error for ${url}: ${(e as Error).message}`,
+              "VideoScraperService",
+            );
           }
         }
+      }
 
-        if (CONFIG.SUBDL_API_KEY && identity) {
-          const stillMissing = missingLanguages(
-            CONFIG.SUBTITLE_LANGUAGES,
-            payload.subCandidates || [],
-          );
-          if (stillMissing.length > 0) {
-            try {
-              const subdlCandidates = await subtitleService.probeSubdlSubtitles(
-                identity,
-                stillMissing,
-                signal,
-              );
-              if (subdlCandidates.length > 0) {
-                payload.subCandidates = [
-                  ...(payload.subCandidates || []),
-                  ...subdlCandidates,
-                ];
-              }
-            } catch (e) {
-              logger.warn(
-                `Subdl probe error for ${url}: ${(e as Error).message}`,
-                "VideoScraperService",
-              );
+      if (CONFIG.SUBDL_API_KEY && identity) {
+        const stillMissing = missingLanguages(
+          CONFIG.SUBTITLE_LANGUAGES,
+          payload.subCandidates || [],
+        );
+        if (stillMissing.length > 0) {
+          try {
+            const subdlCandidates = await subtitleService.probeSubdlSubtitles(
+              identity,
+              stillMissing,
+              signal,
+            );
+            if (subdlCandidates.length > 0) {
+              payload.subCandidates = [
+                ...(payload.subCandidates || []),
+                ...subdlCandidates,
+              ];
             }
+          } catch (e) {
+            logger.warn(
+              `Subdl probe error for ${url}: ${(e as Error).message}`,
+              "VideoScraperService",
+            );
           }
         }
+      }
 
-        if (payload.subCandidates && payload.subCandidates.length > 0) {
-          subtitleService.prefetchDefaultSubtitles(payload.subCandidates);
+      if (payload.subCandidates && payload.subCandidates.length > 0) {
+        subtitleService.prefetchDefaultSubtitles(payload.subCandidates);
+        if (format === "m3u8") {
           subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url);
         }
-      };
+      }
+    };
 
+    if (format === "m3u8") {
       const [, initialHarvested] = await Promise.all([
         discoverSubtitles(),
-        playlistHarvesterService.harvestVariantPlaylists(payload, signal),
+        playlistHarvesterService.harvestVariantPlaylists(payload, signal, {
+          probePts: true,
+        }),
       ]);
       let harvested = initialHarvested;
       if (signal?.aborted) {
@@ -563,6 +623,7 @@ export class VideoScraperService {
                 await playlistHarvesterService.harvestVariantPlaylists(
                   altPayload,
                   recoverySignal,
+                  { probePts: true },
                 );
               if (altHarvested > 0) {
                 payload = altPayload;
@@ -593,8 +654,14 @@ export class VideoScraperService {
         );
         throw new Error("No playable video source found on page");
       }
+    } else {
+      await discoverSubtitles();
+      if (signal?.aborted) {
+        throw new DOMException("The operation was aborted", "AbortError");
+      }
     }
 
+    scraperService.cacheCookie(url, payload.video.url, payload.video.headers);
     this.videoCache.set(cacheKey, payload, CONFIG.VOD_CACHE_TTL_MS);
     return payload;
   }

@@ -19,7 +19,12 @@ import {
 } from "../utils/http";
 import { type InFlightEntry, runCoalesced } from "../utils/inFlight";
 import { proxyChunkUrl, rewriteM3u8Playlist } from "../utils/m3u8";
-import { isWyzieSubtitleUrl } from "../utils/subtitles";
+import { isSubdlSubtitleUrl } from "../utils/subdl";
+import {
+  applyVttTimestampMap,
+  isWyzieSubtitleUrl,
+  sliceVttSegment,
+} from "../utils/subtitles";
 import { rejectInvalidUrl } from "./helpers";
 
 // Bounded in-memory caches of CDN hostnames that reject third-party Referer / Origin.
@@ -185,6 +190,9 @@ export const proxySubHandler = async (
     ua?: string;
     duration?: string;
     playlist?: string;
+    mpegts?: string;
+    start?: string;
+    end?: string;
   },
   request: Request,
 ): Promise<Response> => {
@@ -205,14 +213,28 @@ export const proxySubHandler = async (
   const wantPlaylist =
     query.playlist === "1" || pathname.endsWith("subs.m3u8");
 
+  let resolvedMpegts: number | undefined;
+  if (query.mpegts !== undefined && /^\d+$/.test(query.mpegts)) {
+    const parsedMpegts = Number(query.mpegts);
+    if (
+      Number.isSafeInteger(parsedMpegts) &&
+      parsedMpegts >= 0 &&
+      parsedMpegts <= 0x1ffffffff
+    ) {
+      resolvedMpegts = parsedMpegts;
+    }
+  }
+  if (resolvedMpegts === undefined) {
+    resolvedMpegts = videoScraperService.getFirstPts(referer);
+  }
+
   try {
     if (wantPlaylist) {
+      const SUB_SEGMENT_SEC = 60;
+      const FALLBACK_SUB_DURATION_SEC = 14400;
+      const MAX_SUB_DURATION_SEC = 86400;
+
       const origin = getRequestOrigin(request);
-      const inner = new URLSearchParams({ url: subUrl });
-      if (referer) inner.set("referer", referer);
-      const segmentUrl = `${origin}/proxy-sub/caption.vtt?${inner
-        .toString()
-        .replace(/\./g, "%2E")}`;
       let duration = Number(query.duration);
       if (!Number.isFinite(duration) || duration <= 0) {
         const videoDur = videoScraperService.getDuration(referer);
@@ -225,16 +247,61 @@ export const proxySubHandler = async (
           }
         }
       }
-      const extInf =
-        Number.isFinite(duration) && duration > 0 ? duration : 86400;
+
+      const totalDuration =
+        Number.isFinite(duration) && duration > 0
+          ? Math.min(duration, MAX_SUB_DURATION_SEC)
+          : FALLBACK_SUB_DURATION_SEC;
+
+      const segments: Array<{ start: number; dur: number; end?: number }> = [];
+      let cursor = 0;
+      while (cursor < totalDuration) {
+        let segDur = Math.min(SUB_SEGMENT_SEC, totalDuration - cursor);
+        const remainingAfter = totalDuration - (cursor + segDur);
+        if (remainingAfter > 0 && remainingAfter < 1) {
+          segDur = totalDuration - cursor;
+        }
+        const isLast = cursor + segDur >= totalDuration - 1e-6;
+        segments.push({
+          start: cursor,
+          dur: segDur,
+          end: isLast ? undefined : cursor + segDur,
+        });
+        cursor += segDur;
+      }
+
+      const targetDuration = Math.max(
+        1,
+        Math.ceil(Math.max(...segments.map((s) => s.dur))),
+      );
+
+      const baseParams = new URLSearchParams({ url: subUrl });
+      if (referer) baseParams.set("referer", referer);
+      if (query.ua) baseParams.set("ua", query.ua);
+      if (resolvedMpegts !== undefined) {
+        baseParams.set("mpegts", String(resolvedMpegts));
+      }
+      const baseQuery = baseParams.toString().replace(/\./g, "%2E");
+
+      const segmentLines: string[] = [];
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]!;
+        const startStr = String(seg.start).replace(/\./g, "%2E");
+        const endPart =
+          seg.end !== undefined
+            ? `&end=${String(seg.end).replace(/\./g, "%2E")}`
+            : "";
+        const segmentUrl = `${origin}/proxy-sub/seg-${i}.vtt?${baseQuery}&start=${startStr}${endPart}`;
+        segmentLines.push(`#EXTINF:${seg.dur.toFixed(3)},`, segmentUrl);
+      }
+
       const playlist = [
         "#EXTM3U",
         "#EXT-X-VERSION:6",
         "#EXT-X-PLAYLIST-TYPE:VOD",
-        `#EXT-X-TARGETDURATION:${Math.ceil(extInf)}`,
+        `#EXT-X-TARGETDURATION:${targetDuration}`,
         "#EXT-X-MEDIA-SEQUENCE:0",
-        `#EXTINF:${extInf.toFixed(3)},`,
-        segmentUrl,
+        ...segmentLines,
         "#EXT-X-ENDLIST",
       ].join("\n");
       return new Response(playlist, {
@@ -255,23 +322,28 @@ export const proxySubHandler = async (
       request.signal,
     );
 
-    let vttOut = vtt;
-    if (vttOut.startsWith("WEBVTT")) {
-      if (!vttOut.includes("X-TIMESTAMP-MAP")) {
-        vttOut = vttOut.replace(
-          /^WEBVTT/,
-          "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0",
+    let vttOut: string;
+    if (query.start !== undefined) {
+      const startSec = Number(query.start);
+      const endSec = query.end !== undefined ? Number(query.end) : undefined;
+      if (Number.isFinite(startSec) && startSec >= 0) {
+        vttOut = sliceVttSegment(
+          vtt,
+          startSec,
+          endSec !== undefined && Number.isFinite(endSec) ? endSec : undefined,
+          { ensureTimestampMap: true, mpegts: resolvedMpegts },
         );
       } else {
-        vttOut = vttOut.replace(
-          /^X-TIMESTAMP-MAP[:=]\s*LOCAL:(?:0|00:00:00(?:\.000)?),\s*MPEGTS:(\d+)/m,
-          "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:$1",
-        );
+        vttOut = applyVttTimestampMap(vtt, resolvedMpegts);
       }
+    } else {
+      vttOut = applyVttTimestampMap(vtt, resolvedMpegts);
     }
 
+    const needsShortCacheUntilSynced =
+      isWyzieSubtitleUrl(subUrl) || isSubdlSubtitleUrl(subUrl);
     const cacheMaxAge =
-      videoScraperService.hasSubtitleSync(subUrl) || !isWyzieSubtitleUrl(subUrl)
+      videoScraperService.hasSubtitleSync(subUrl) || !needsShortCacheUntilSynced
         ? 21600
         : 120;
 

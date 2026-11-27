@@ -15,6 +15,7 @@ import {
   subdlToCandidates,
 } from "../utils/subdl";
 import {
+  decodeSubtitleBuffer,
   extractDurationFromVtt,
   isWyzieSubtitleUrl,
   maybeFixMojibake,
@@ -32,8 +33,82 @@ import {
 import { TtlCache } from "../utils/ttlCache";
 import { fetchWyzieSubtitles, wyzieToCandidates } from "../utils/wyzie";
 
+const MAX_SUBTITLE_FETCH_BYTES = 10 * 1024 * 1024;
+const HLS_SYNC_SAMPLE_THRESHOLD = 80;
+const HLS_SYNC_SAMPLE_PAIR_COUNT = 30; // 30 adjacent pairs = 60 segments distributed across full film
+
 function candidateLangTag(c: RawSubtitleCandidate): string {
   return `${c.label || ""} ${c.language || ""}`.toLowerCase();
+}
+
+export function isExternalSyncUrl(url: string): boolean {
+  return isWyzieSubtitleUrl(url) || isSubdlSubtitleUrl(url);
+}
+
+async function readBoundedSubtitleBytes(
+  res: Response,
+  maxBytes: number = MAX_SUBTITLE_FETCH_BYTES,
+): Promise<Uint8Array> {
+  const cl = Number(res.headers.get("content-length") || 0);
+  if (cl > maxBytes) {
+    res.body?.cancel().catch(() => {});
+    throw new Error(`Subtitle payload too large: ${Math.round(cl / 1024 / 1024)}MB`);
+  }
+  if (!res.body) {
+    return new Uint8Array(await res.arrayBuffer());
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Subtitle stream exceeded ${Math.round(maxBytes / 1024 / 1024)}MB cap`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    combined.set(c, pos);
+    pos += c.byteLength;
+  }
+  return combined;
+}
+
+/**
+ * Selects up to 60 evenly distributed segments (30 pairs of 2 adjacent segments)
+ * from a large HLS subtitle playlist so onset-density calibration spans the whole
+ * movie without downloading 1,000+ micro-segments.
+ */
+export function selectHlsSyncSampleUrls(segmentUrls: string[]): string[] {
+  if (segmentUrls.length <= HLS_SYNC_SAMPLE_THRESHOLD) {
+    return segmentUrls;
+  }
+  const pickedIndices = new Set<number>();
+  const n = segmentUrls.length;
+  for (let p = 0; p < HLS_SYNC_SAMPLE_PAIR_COUNT; p++) {
+    const idx = Math.min(
+      n - 1,
+      Math.floor((p * (n - 1)) / (HLS_SYNC_SAMPLE_PAIR_COUNT - 1)),
+    );
+    pickedIndices.add(idx);
+    if (idx + 1 < n) {
+      pickedIndices.add(idx + 1);
+    }
+  }
+  return Array.from(pickedIndices)
+    .sort((a, b) => a - b)
+    .map((i) => segmentUrls[i]!);
 }
 
 /**
@@ -42,6 +117,8 @@ function candidateLangTag(c: RawSubtitleCandidate): string {
  */
 export class SubtitleService {
   private subCache = new TtlCache<string>(CONFIG.SUBTITLE_CACHE_TTL_MS);
+  private syncedVttCache = new TtlCache<string>(CONFIG.SUBTITLE_CACHE_TTL_MS);
+  private syncRefCache = new TtlCache<string>(CONFIG.SUBTITLE_CACHE_TTL_MS);
   private subtitleSyncCache = new TtlCache<SubtitleSyncTransform>(
     CONFIG.SUBTITLE_CACHE_TTL_MS,
   );
@@ -67,7 +144,12 @@ export class SubtitleService {
 
   private applySyncTransform(url: string, vtt: string): string {
     const t = this.subtitleSyncCache.get(url);
-    return t ? applyVttTimeTransform(vtt, t.scale, t.offset) : vtt;
+    if (!t) return vtt;
+    const cachedSynced = this.syncedVttCache.get(url);
+    if (cachedSynced) return cachedSynced;
+    const transformed = applyVttTimeTransform(vtt, t.scale, t.offset);
+    this.syncedVttCache.set(url, transformed, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    return transformed;
   }
 
   normalizeCandidates(
@@ -128,8 +210,12 @@ export class SubtitleService {
       if (!res.ok) {
         throw new Error(`Failed to fetch Subdl zip: HTTP ${res.status}`);
       }
-      const arrayBuf = await res.arrayBuffer();
-      const buf = Buffer.from(arrayBuf);
+      const rawBytes = await readBoundedSubtitleBytes(res);
+      const buf = Buffer.from(
+        rawBytes.buffer,
+        rawBytes.byteOffset,
+        rawBytes.byteLength,
+      );
 
       let targetEp: number | undefined;
       try {
@@ -166,8 +252,8 @@ export class SubtitleService {
           signal: withTimeoutSignal(15000, signal),
         });
         if (retryRes.ok) {
-          const rawText = await retryRes.text();
-          const vttText = await toVtt(rawText);
+          const rawBytes = await readBoundedSubtitleBytes(retryRes);
+          const vttText = await toVtt(decodeSubtitleBuffer(rawBytes));
           this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
           return vttText;
         }
@@ -175,8 +261,8 @@ export class SubtitleService {
       throw new Error(`Failed to fetch subtitle: HTTP ${res.status}`);
     }
 
-    const rawText = await res.text();
-    const vttText = await toVtt(rawText);
+    const rawBytes = await readBoundedSubtitleBytes(res);
+    const vttText = await toVtt(decodeSubtitleBuffer(rawBytes));
     this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
     return vttText;
   }
@@ -186,15 +272,19 @@ export class SubtitleService {
     playlistUrl: string,
     headers: Record<string, string>,
     signal?: AbortSignal,
+    sampleForSyncOnly: boolean = false,
   ): Promise<string> {
-    const segmentUrls: string[] = [];
+    const allSegmentUrls: string[] = [];
     for (const line of playlistText.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       try {
-        segmentUrls.push(resolveUrlWithBaseParams(trimmed, playlistUrl));
+        allSegmentUrls.push(resolveUrlWithBaseParams(trimmed, playlistUrl));
       } catch {}
     }
+    const segmentUrls = sampleForSyncOnly
+      ? selectHlsSyncSampleUrls(allSegmentUrls)
+      : allSegmentUrls;
     if (segmentUrls.length === 0) return "WEBVTT\n\n";
 
     const loader = new Semaphore(Math.max(4, CONFIG.SCRAPER.MAX_CONCURRENT * 3));
@@ -206,7 +296,9 @@ export class SubtitleService {
               headers,
               signal: withTimeoutSignal(10000, signal),
             });
-            return res.ok ? await res.text() : "";
+            if (!res.ok) return "";
+            const bytes = await readBoundedSubtitleBytes(res);
+            return decodeSubtitleBuffer(bytes);
           } catch {
             return "";
           }
@@ -214,6 +306,71 @@ export class SubtitleService {
       ),
     );
     return mergeHlsVttSegments(texts);
+  }
+
+  /**
+   * Fetches an HLS subtitle rendition specifically as an alignment reference.
+   * For large playlists (>80 segments), samples 60 evenly distributed segments
+   * into `syncRefCache` without polluting `subCache` (so playback always gets full VTT).
+   */
+  private async getReferenceSubtitleForSync(
+    ref: RawSubtitleCandidate,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    if (!ref.isRendition) {
+      return this.getSubtitle(ref.url, undefined, undefined, signal).catch(
+        () => null,
+      );
+    }
+    const fullCached = this.subCache.get(ref.url);
+    if (fullCached) return fullCached;
+    const refCached = this.syncRefCache.get(ref.url);
+    if (refCached) return refCached;
+
+    const headers: Record<string, string> = {
+      "user-agent": DEFAULT_USER_AGENT,
+    };
+    const res = await smartFetch(ref.url, {
+      headers,
+      signal: withTimeoutSignal(15000, signal),
+    });
+    if (!res.ok) return null;
+
+    const rawText = decodeSubtitleBuffer(await readBoundedSubtitleBytes(res));
+    if (!rawText.trimStart().startsWith("#EXTM3U")) {
+      const vtt = srtToVtt(maybeFixMojibake(rawText));
+      this.subCache.set(ref.url, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      return vtt;
+    }
+
+    const totalSegments = rawText
+      .split(/\r?\n/)
+      .filter((l) => {
+        const t = l.trim();
+        return t.length > 0 && !t.startsWith("#");
+      }).length;
+
+    if (totalSegments <= HLS_SYNC_SAMPLE_THRESHOLD) {
+      const fullVtt = await this.mergeRenditionToVtt(
+        rawText,
+        ref.url,
+        headers,
+        signal,
+        false,
+      );
+      this.subCache.set(ref.url, fullVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      return fullVtt;
+    }
+
+    const sampledVtt = await this.mergeRenditionToVtt(
+      rawText,
+      ref.url,
+      headers,
+      signal,
+      true,
+    );
+    this.syncRefCache.set(ref.url, sampledVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    return sampledVtt;
   }
 
   prefetchDefaultSubtitles(candidates: RawSubtitleCandidate[]): void {
@@ -252,7 +409,7 @@ export class SubtitleService {
     if (this.calibrationRetryGate.get(cacheKey)) return;
     const hasPending = candidates.some(
       (c) =>
-        isWyzieSubtitleUrl(c.url) &&
+        isExternalSyncUrl(c.url) &&
         this.subtitleSyncCache.get(c.url) === undefined,
     );
     if (!hasPending) return;
@@ -269,7 +426,7 @@ export class SubtitleService {
         (c) =>
           !c.isRendition &&
           (c.format === "srt" || c.format === "vtt") &&
-          (isWyzieSubtitleUrl(c.url) || isSubdlSubtitleUrl(c.url)) &&
+          isExternalSyncUrl(c.url) &&
           this.subtitleSyncCache.get(c.url) === undefined,
       )
       .slice(0, 3);
@@ -324,9 +481,25 @@ export class SubtitleService {
     for (const candidate of candidates) {
       const cached = this.subCache.get(candidate.url);
       if (cached && cached.includes("-->")) return candidate;
+    }
+
+    // Probe uncached reference languages in parallel batches of 3, aborting siblings once one hits
+    for (let i = 0; i < candidates.length; i += 3) {
+      const batch = candidates.slice(i, i + 3);
+      const batchAbort = new AbortController();
       try {
-        if (await this.fetchVdrkVtt(candidate)) return candidate;
-      } catch {}
+        const hit = await Promise.any(
+          batch.map(async (candidate) => {
+            const vtt = await this.fetchVdrkVtt(candidate, batchAbort.signal);
+            if (!vtt) throw new Error("miss");
+            return candidate;
+          }),
+        );
+        batchAbort.abort();
+        return hit;
+      } catch {
+        // AggregateError: none in this batch resolved a usable VTT
+      }
     }
     return null;
   }
@@ -337,7 +510,7 @@ export class SubtitleService {
   ): Promise<boolean> {
     const [targetVtt, refVtt] = await Promise.all([
       this.getSubtitle(target.url).catch(() => null),
-      this.getSubtitle(ref.url).catch(() => null),
+      this.getReferenceSubtitleForSync(ref).catch(() => null),
     ]);
     if (!targetVtt || !refVtt) return false;
 
@@ -358,6 +531,7 @@ export class SubtitleService {
     }
 
     const t = result.transform;
+    this.syncedVttCache.delete(target.url);
     this.subtitleSyncCache.set(target.url, t, CONFIG.SUBTITLE_CACHE_TTL_MS);
     logger.info(
       `Subtitle sync: calibrated ${shortUrl} scale=${t.scale.toFixed(6)} offset=${t.offset.toFixed(2)}s score=${(t.score * 100).toFixed(0)}% (identity ${(t.identityScore * 100).toFixed(0)}%, ${t.matched}/${t.total} cues)`,
@@ -468,7 +642,8 @@ export class SubtitleService {
       this.vdrkMissCache.set(candidate.url, true);
       return null;
     }
-    const vtt = srtToVtt(maybeFixMojibake(await res.text()));
+    const rawBytes = await readBoundedSubtitleBytes(res);
+    const vtt = srtToVtt(decodeSubtitleBuffer(rawBytes, candidate.language));
     if (!vtt.includes("-->")) {
       this.vdrkMissCache.set(candidate.url, true);
       return null;

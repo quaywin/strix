@@ -241,6 +241,120 @@ export function extractPlayableMedia(buf: Uint8Array): Uint8Array | null {
   return null;
 }
 
+/**
+ * Parses the earliest 33-bit presentation timestamp (PTS, 90 kHz clock) from
+ * the initial PES headers of an MPEG-TS buffer. Returns null if no valid TS
+ * stream or PES PTS packet is found.
+ */
+export function extractFirstMpegTsPts(buf: Uint8Array): number | null {
+  let startOffset = -1;
+  if (isMpegTsStream(buf, 0)) {
+    startOffset = 0;
+  } else {
+    const scanLimit = Math.min(buf.length - TS_PACKET_SIZE * 2, MAX_PREFIX_SCAN_BYTES);
+    for (let i = 1; i <= scanLimit; i++) {
+      if (isMpegTsStreamStrict(buf, i)) {
+        startOffset = i;
+        break;
+      }
+    }
+  }
+  if (startOffset === -1) return null;
+
+  let minPts: number | null = null;
+  let seenVideo = false;
+  let seenAudio = false;
+
+  for (let off = startOffset; off + TS_PACKET_SIZE <= buf.length; off += TS_PACKET_SIZE) {
+    if (buf[off] !== TS_SYNC_BYTE) continue;
+    const b1 = buf[off + 1]!;
+    const b2 = buf[off + 2]!;
+    const b3 = buf[off + 3]!;
+
+    // Skip transport error indicator, scrambled packets, or non-PES-start packets
+    if ((b1 & 0x80) !== 0 || (b3 & 0xc0) !== 0 || (b1 & 0x40) === 0) {
+      continue;
+    }
+
+    const pid = ((b1 & 0x1f) << 8) | b2;
+    if (pid === 0x0000 || pid === 0x1fff) continue;
+
+    const afc = (b3 >> 4) & 0x03;
+    let p: number;
+    if (afc === 1) {
+      p = off + 4;
+    } else if (afc === 3) {
+      p = off + 5 + buf[off + 4]!;
+    } else {
+      continue;
+    }
+
+    if (p + 14 > off + TS_PACKET_SIZE) continue;
+    if (buf[p] !== 0x00 || buf[p + 1] !== 0x00 || buf[p + 2] !== 0x01) {
+      continue;
+    }
+
+    const streamId = buf[p + 3]!;
+    const isVideo = streamId >= 0xe0 && streamId <= 0xef;
+    const isAudio = streamId >= 0xc0 && streamId <= 0xdf;
+    if (!isVideo && !isAudio) continue;
+
+    if ((buf[p + 6]! & 0xc0) !== 0x80) continue;
+    const ptsDtsFlags = (buf[p + 7]! >> 6) & 0x03;
+    if (ptsDtsFlags !== 2 && ptsDtsFlags !== 3) continue;
+    if (buf[p + 8]! < 5) continue;
+
+    const q = p + 9;
+    if (
+      (buf[q]! & 0xf1) !== ((ptsDtsFlags << 4) | 0x01) ||
+      (buf[q + 2]! & 0x01) !== 1 ||
+      (buf[q + 4]! & 0x01) !== 1
+    ) {
+      continue;
+    }
+
+    // 33-bit unsigned decoding via float multiplication avoids JS 32-bit shift overflow
+    const pts =
+      (buf[q]! & 0x0e) * 0x20000000 +
+      buf[q + 1]! * 0x400000 +
+      (buf[q + 2]! & 0xfe) * 0x4000 +
+      buf[q + 3]! * 0x80 +
+      ((buf[q + 4]! & 0xfe) >>> 1);
+
+    if (minPts === null) {
+      minPts = pts;
+    } else if (pts < minPts && minPts - pts < 900000) {
+      minPts = pts;
+    }
+
+    if (isVideo) seenVideo = true;
+    if (isAudio) seenAudio = true;
+    if (seenVideo && seenAudio) break;
+  }
+
+  return minPts;
+}
+
+/**
+ * Probes container format and earliest PTS from the opening bytes of a media segment.
+ */
+export function probeMediaFirstPts(buf: Uint8Array): {
+  container: "mpegts" | "fmp4" | "unknown";
+  firstPts: number | null;
+} {
+  if (isFmp4Segment(buf)) {
+    return { container: "fmp4", firstPts: 0 };
+  }
+  const firstPts = extractFirstMpegTsPts(buf);
+  if (firstPts !== null) {
+    return { container: "mpegts", firstPts };
+  }
+  if (isMpegTsStream(buf, 0)) {
+    return { container: "mpegts", firstPts: null };
+  }
+  return { container: "unknown", firstPts: null };
+}
+
 function startsWithBytes(buf: Uint8Array, prefix: Uint8Array): boolean {
   if (buf.length < prefix.length) return false;
   for (let i = 0; i < prefix.length; i++) {

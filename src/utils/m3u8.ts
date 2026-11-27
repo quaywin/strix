@@ -1,5 +1,9 @@
 import { CONFIG } from "../config";
-import type { RawSubtitleCandidate, SubtitleTrack } from "./subtitles";
+import {
+  canonicalizeLanguageCode,
+  type RawSubtitleCandidate,
+  type SubtitleTrack,
+} from "./subtitles";
 
 /**
  * Calculates the total duration in seconds from an HLS media playlist body by summing #EXTINF tags.
@@ -386,6 +390,21 @@ export function isOverMaxResolution(
   return false;
 }
 
+function claimUniqueSubName(rawLabel: string, used: Set<string>): string {
+  const cleaned = rawLabel.replace(/["\r\n]+/g, "").trim() || "Subtitle";
+  if (!used.has(cleaned.toLowerCase())) {
+    used.add(cleaned.toLowerCase());
+    return cleaned;
+  }
+  let n = 2;
+  while (used.has(`${cleaned} (${n})`.toLowerCase())) {
+    n++;
+  }
+  const unique = `${cleaned} (${n})`;
+  used.add(unique.toLowerCase());
+  return unique;
+}
+
 /**
  * Builds or augments an RFC 8216 HLS Master Playlist combining a video stream with subtitle tracks.
  */
@@ -404,14 +423,17 @@ export function buildMasterPlaylistWithSubtitles(
     options.videoBody && options.videoBody.includes("#EXT-X-STREAM-INF:"),
   );
 
-  // Collect existing subtitle languages from upstream master
+  // Collect existing subtitle languages and names from upstream master
   const upstreamSubLangs = new Set<string>();
+  const upstreamSubNames = new Set<string>();
   if (isExistingMaster && options.videoBody) {
     for (const line of options.videoBody.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed.startsWith("#EXT-X-MEDIA:") && /TYPE=SUBTITLES/i.test(trimmed)) {
-        const lang = extMediaAttr(trimmed, "LANGUAGE").toLowerCase();
+        const lang = canonicalizeLanguageCode(extMediaAttr(trimmed, "LANGUAGE"));
         if (lang) upstreamSubLangs.add(lang);
+        const name = extMediaAttr(trimmed, "NAME").trim();
+        if (name) upstreamSubNames.add(name.toLowerCase());
       }
     }
   }
@@ -419,16 +441,24 @@ export function buildMasterPlaylistWithSubtitles(
   // Filter out injected subtitles whose languages are already provided by upstream master
   const effectiveSubs =
     isExistingMaster && upstreamSubLangs.size > 0
-      ? subtitles.filter((t) => !upstreamSubLangs.has(t.language.toLowerCase()))
+      ? subtitles.filter((t) => {
+          const code = canonicalizeLanguageCode(t.language);
+          return !code || !upstreamSubLangs.has(code);
+        })
       : subtitles;
 
+  const usedSubNames = new Set<string>(upstreamSubNames);
   const hasSubtitles = effectiveSubs && effectiveSubs.length > 0;
   const subMediaLines = hasSubtitles
     ? effectiveSubs
-        .map(
-          (t) =>
-            `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="${t.label.replace(/"/g, "")}",DEFAULT=${t.default ? "YES" : "NO"},AUTOSELECT=YES,FORCED=NO,LANGUAGE="${t.language}",CHARACTERISTICS="public.accessibility.transcribes-spoken-dialog",URI="${t.proxyUrl}&playlist=1"`,
-        )
+        .map((t) => {
+          const uniqueName = claimUniqueSubName(t.label || t.language, usedSubNames);
+          const subUri =
+            t.proxyUrl.includes("/subs.m3u8") || t.proxyUrl.includes("playlist=1")
+              ? t.proxyUrl
+              : `${t.proxyUrl}${t.proxyUrl.includes("?") ? "&" : "?"}playlist=1`;
+          return `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="${uniqueName}",DEFAULT=${t.default ? "YES" : "NO"},AUTOSELECT=YES,FORCED=NO,LANGUAGE="${t.language}",URI="${subUri}"`;
+        })
         .join("\n")
     : "";
 
@@ -436,6 +466,7 @@ export function buildMasterPlaylistWithSubtitles(
     const lines = options.videoBody.split(/\r?\n/);
     const resultLines: string[] = [];
     let insertedSubs = false;
+    const seenUpstreamNames = new Set<string>();
 
     interface VariantEntry {
       inf: string;
@@ -467,6 +498,11 @@ export function buildMasterPlaylistWithSubtitles(
         resultLines.push("#EXT-X-VERSION:7");
         continue;
       }
+      if (trimmed.startsWith("#EXT-X-VERSION:") && hasSubtitles) {
+        const ver = parseInt(trimmed.slice("#EXT-X-VERSION:".length), 10);
+        resultLines.push(!Number.isFinite(ver) || ver < 6 ? "#EXT-X-VERSION:6" : line);
+        continue;
+      }
       const isHeaderTag =
         trimmed.startsWith("#EXTM3U") ||
         trimmed.startsWith("#EXT-X-VERSION") ||
@@ -493,6 +529,9 @@ export function buildMasterPlaylistWithSubtitles(
             );
           } else {
             streamInf = `${streamInf},SUBTITLES="subs"`;
+          }
+          if (!/CLOSED-CAPTIONS=/i.test(streamInf)) {
+            streamInf = `${streamInf},CLOSED-CAPTIONS=NONE`;
           }
         }
         pendingInf = streamInf;
@@ -567,6 +606,16 @@ export function buildMasterPlaylistWithSubtitles(
             tag = tag.replace(/DEFAULT=YES/i, "DEFAULT=NO");
           }
         }
+        const origName = extMediaAttr(tag, "NAME");
+        if (origName) {
+          if (seenUpstreamNames.has(origName.toLowerCase())) {
+            const deduped = claimUniqueSubName(origName, usedSubNames);
+            seenUpstreamNames.add(deduped.toLowerCase());
+            tag = tag.replace(/NAME=(?:"[^"]*"|[^,]*)/i, `NAME="${deduped}"`);
+          } else {
+            seenUpstreamNames.add(origName.toLowerCase());
+          }
+        }
         const uri = extMediaAttr(tag, "URI");
         if (uri && options.proxySegmentUrl) {
           try {
@@ -635,7 +684,7 @@ export function buildMasterPlaylistWithSubtitles(
     : videoUrl;
 
   const streamInfLine = hasSubtitles
-    ? '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,SUBTITLES="subs"'
+    ? '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,SUBTITLES="subs",CLOSED-CAPTIONS=NONE'
     : "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080";
 
   const playlistParts = [

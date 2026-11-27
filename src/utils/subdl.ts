@@ -1,5 +1,9 @@
 import zlib from "node:zlib";
-import type { RawSubtitleCandidate } from "./subtitles";
+import {
+  canonicalizeLanguageCode,
+  decodeSubtitleBuffer,
+  type RawSubtitleCandidate,
+} from "./subtitles";
 
 /**
  * Subdl Subtitles (api.subdl.com) fallback client.
@@ -10,6 +14,7 @@ import type { RawSubtitleCandidate } from "./subtitles";
 
 const SUBDL_API_BASE = "https://api.subdl.com/api/v1";
 const SUBDL_DL_BASE = "https://dl.subdl.com";
+export const MAX_ZIP_SUBTITLE_BYTES = 10 * 1024 * 1024;
 
 export interface SubdlSubtitle {
   url: string;
@@ -44,50 +49,100 @@ export function isSubdlSubtitleUrl(url: string): boolean {
 }
 
 /**
- * Normalizes language codes from Subdl entries (e.g. "VI" -> "vi", "Vietnamese" -> "vi").
+ * Normalizes language codes from Subdl entries (e.g. "VI" -> "vi", "Portuguese" -> "pt", "Chinese" -> "zh").
  */
-function normalizeSubdlLang(entry: SubdlApiRawEntry): string {
-  if (entry.language) return entry.language.trim().toLowerCase();
-  const name = (entry.lang || "").toLowerCase();
-  if (name.includes("vietnam")) return "vi";
-  if (name.includes("english")) return "en";
-  if (name.includes("spanish")) return "es";
-  if (name.includes("french")) return "fr";
-  if (name.includes("german")) return "de";
-  return name.slice(0, 2);
+export function normalizeSubdlLang(entry: SubdlApiRawEntry): string {
+  return (
+    canonicalizeLanguageCode(entry.language) ||
+    canonicalizeLanguageCode(entry.lang)
+  );
 }
 
-/**
- * Extracts a WebVTT or SRT text from a Subdl zip archive buffer in memory.
- * If targetEpisode is provided and the zip contains multiple episodes (e.g. season pack),
- * picks the file matching the target episode.
- */
-export function extractSubtitleFromZip(
-  buffer: Buffer,
-  targetEpisode?: number,
-): string | null {
+interface ZipEntryMeta {
+  name: string;
+  method: number;
+  compSize: number;
+  dataOffset: number;
+}
+
+function parseCentralDirectoryEntries(buffer: Buffer): ZipEntryMeta[] | null {
+  if (buffer.length < 22) return null;
+  const minPos = Math.max(0, buffer.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buffer.length - 22; i >= minPos; i--) {
+    if (
+      buffer[i] === 0x50 &&
+      buffer[i + 1] === 0x4b &&
+      buffer[i + 2] === 0x05 &&
+      buffer[i + 3] === 0x06
+    ) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return null;
+
+  const cdSize = buffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > eocdOffset) return null;
+
+  const entries: ZipEntryMeta[] = [];
+  let pos = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  while (pos + 46 <= cdEnd) {
+    if (buffer.readUInt32LE(pos) !== 0x02014b50) break; // PK\x01\x02
+    const method = buffer.readUInt16LE(pos + 10);
+    const compSize = buffer.readUInt32LE(pos + 20);
+    const nameLen = buffer.readUInt16LE(pos + 28);
+    const extraLen = buffer.readUInt16LE(pos + 30);
+    const commentLen = buffer.readUInt16LE(pos + 32);
+    const localHeaderOffset = buffer.readUInt32LE(pos + 42);
+    if (pos + 46 + nameLen > cdEnd) break;
+
+    const fileName = buffer.toString("utf8", pos + 46, pos + 46 + nameLen);
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (
+      !fileName.startsWith("__MACOSX/") &&
+      /\.(srt|vtt)$/i.test(fileName) &&
+      localHeaderOffset + 30 <= buffer.length &&
+      buffer.readUInt32LE(localHeaderOffset) === 0x04034b50
+    ) {
+      const lhNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
+      const lhExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
+      const dataOffset = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+      if (dataOffset + compSize <= buffer.length) {
+        entries.push({ name: fileName, method, compSize, dataOffset });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function parseLocalHeaderEntries(buffer: Buffer): ZipEntryMeta[] {
   let offset = 0;
-  const entries: {
-    name: string;
-    method: number;
-    compSize: number;
-    dataOffset: number;
-  }[] = [];
+  const entries: ZipEntryMeta[] = [];
 
   while (offset + 30 <= buffer.length) {
     if (buffer.readUInt32LE(offset) !== 0x04034b50) break; // PK\x03\x04
+    const flags = buffer.readUInt16LE(offset + 6);
     const compMethod = buffer.readUInt16LE(offset + 8);
     const compSize = buffer.readUInt32LE(offset + 18);
     const fileNameLen = buffer.readUInt16LE(offset + 26);
     const extraLen = buffer.readUInt16LE(offset + 28);
+    if (offset + 30 + fileNameLen > buffer.length) break;
+
     const fileName = buffer.toString(
       "utf8",
       offset + 30,
       offset + 30 + fileNameLen,
     );
     const dataOffset = offset + 30 + fileNameLen + extraLen;
+    if ((flags & 0x08) !== 0 && compSize === 0) break;
+    if (dataOffset + compSize > buffer.length) break;
 
-    if (/\.(srt|vtt)$/i.test(fileName)) {
+    if (!fileName.startsWith("__MACOSX/") && /\.(srt|vtt)$/i.test(fileName)) {
       entries.push({
         name: fileName,
         method: compMethod,
@@ -97,6 +152,26 @@ export function extractSubtitleFromZip(
     }
     offset = dataOffset + compSize;
   }
+
+  return entries;
+}
+
+/**
+ * Extracts a WebVTT or SRT text from a Subdl zip archive buffer in memory.
+ * Parses Central Directory first (correctly supporting Data Descriptor flags
+ * where Local Header has compSize=0), falls back to sequential Local Headers,
+ * guards against zip-bombs, and auto-detects UTF-16/UTF-8/Windows-125x encodings.
+ */
+export function extractSubtitleFromZip(
+  buffer: Buffer,
+  targetEpisode?: number,
+  langHint?: string,
+): string | null {
+  const cdEntries = parseCentralDirectoryEntries(buffer);
+  const entries =
+    cdEntries && cdEntries.length > 0
+      ? cdEntries
+      : parseLocalHeaderEntries(buffer);
 
   if (entries.length === 0) return null;
 
@@ -113,14 +188,24 @@ export function extractSubtitleFromZip(
     if (matched) picked = matched;
   }
 
+  if (picked.dataOffset + picked.compSize > buffer.length) return null;
   const raw = buffer.subarray(
     picked.dataOffset,
     picked.dataOffset + picked.compSize,
   );
+
   if (picked.method === 8) {
-    return zlib.inflateRawSync(raw).toString("utf8");
+    try {
+      const inflated = zlib.inflateRawSync(raw, {
+        maxOutputLength: MAX_ZIP_SUBTITLE_BYTES,
+      });
+      return decodeSubtitleBuffer(inflated, langHint);
+    } catch {
+      return null;
+    }
   } else if (picked.method === 0) {
-    return raw.toString("utf8");
+    if (raw.length > MAX_ZIP_SUBTITLE_BYTES) return null;
+    return decodeSubtitleBuffer(raw, langHint);
   }
   return null;
 }

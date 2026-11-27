@@ -8,10 +8,13 @@ import {
   parseEmbedVideoIdentity,
 } from "../src/utils/embedSubtitles";
 import {
+  canonicalizeLanguageCode,
+  decodeSubtitleBuffer,
   maybeFixMojibake,
   mergeHlsVttSegments,
   filterTracksByLanguages,
   secondsToVttTimestamp,
+  srtToVtt,
   vttTimestampToSeconds,
   type SubtitleTrack,
 } from "../src/utils/subtitles";
@@ -103,10 +106,11 @@ describe("buildMasterPlaylistWithSubtitles passthrough", () => {
       '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",DEFAULT=NO,LANGUAGE="en"',
     );
     expect(out).toContain(
-      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Vietnamese",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE="vi",CHARACTERISTICS="public.accessibility.transcribes-spoken-dialog",URI="https://strix.test/proxy-sub?url=vi&playlist=1"',
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Vietnamese",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE="vi",URI="https://strix.test/proxy-sub?url=vi&playlist=1"',
     );
-    // Variant references "subs"
-    expect(out).toContain('SUBTITLES="subs"');
+    expect(out).not.toContain("CHARACTERISTICS=");
+    // Variant references "subs" and CLOSED-CAPTIONS=NONE
+    expect(out).toContain('SUBTITLES="subs",CLOSED-CAPTIONS=NONE');
   });
 
   it("avoids injecting duplicate subtitles if upstream master already declared that language", () => {
@@ -285,5 +289,76 @@ describe("timestamp helpers", () => {
     expect(vttTimestampToSeconds("bogus")).toBeNull();
     expect(secondsToVttTimestamp(3723.456)).toBe("01:02:03.456");
     expect(secondsToVttTimestamp(-5)).toBe("00:00:00.000");
+  });
+});
+
+describe("SRT sanitization, language canonicalization & encoding detection", () => {
+  it("strips SSA/ASS override tags and normalizes 1-2 digit milliseconds in srtToVtt", () => {
+    const srt = [
+      "1",
+      "0:01:02,5 --> 0:01:04,25",
+      "{\\an8}{\\i1}Top line {\\b1}bold{\\b0}",
+      "",
+      "2",
+      "01:05,7 --> 01:08,123",
+      "<font color=\"#fff\"><i>Italic keep</i></font>",
+    ].join("\n");
+
+    const vtt = srtToVtt(srt);
+    expect(vtt).toContain("00:01:02.500 --> 00:01:04.250");
+    expect(vtt).toContain("00:01:05.700 --> 00:01:08.123");
+    expect(vtt).not.toContain("{\\an8}");
+    expect(vtt).not.toContain("{\\i1}");
+    expect(vtt).toContain("Top line bold");
+    expect(vtt).toContain("<i>Italic keep</i>");
+  });
+
+  it("canonicalizes ISO-639-2 / regional tags and deduplicates upstream master renditions", () => {
+    expect(canonicalizeLanguageCode("eng")).toBe("en");
+    expect(canonicalizeLanguageCode("vie")).toBe("vi");
+    expect(canonicalizeLanguageCode("pt-BR")).toBe("pt");
+    expect(canonicalizeLanguageCode("Filipino")).toBe("fil");
+
+    const master = [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",DEFAULT=YES,LANGUAGE="eng",URI="subs-en.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000,SUBTITLES="subs"',
+      "v1.m3u8",
+    ].join("\n");
+
+    const enTrack: SubtitleTrack = {
+      url: "https://cache.vdrk.site/v2/movie/123/English.vtt",
+      proxyUrl: "https://strix.test/proxy-sub?url=en",
+      label: "English",
+      language: "en",
+      format: "vtt",
+      default: false,
+    };
+    const out = buildMasterPlaylistWithSubtitles("https://cdn.example.com/master.m3u8", [enTrack], {
+      videoBody: master,
+      proxySegmentUrl: (u) => `https://strix.test/playlist?url=${encodeURIComponent(u)}`,
+    });
+    expect(out).not.toContain("https://strix.test/proxy-sub?url=en&playlist=1");
+  });
+
+  it("decodes UTF-16 LE/BE, UTF-8 BOM, and Windows-1252 subtitle buffers", () => {
+    const sample = "Tiếng Việt — test";
+    const le = new Uint8Array(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(sample, "utf16le")]));
+    expect(decodeSubtitleBuffer(le)).toBe(sample);
+
+    const rawUtf16Le = Buffer.from(sample, "utf16le");
+    const beBody = Buffer.alloc(rawUtf16Le.length);
+    for (let i = 0; i + 1 < rawUtf16Le.length; i += 2) {
+      beBody[i] = rawUtf16Le[i + 1]!;
+      beBody[i + 1] = rawUtf16Le[i]!;
+    }
+    const be = new Uint8Array(Buffer.concat([Buffer.from([0xfe, 0xff]), beBody]));
+    expect(decodeSubtitleBuffer(be)).toBe(sample);
+
+    const utf8Bom = new Uint8Array(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(sample, "utf8")]));
+    expect(decodeSubtitleBuffer(utf8Bom)).toBe(sample);
+
+    const cp1252 = new Uint8Array([0x43, 0x61, 0x66, 0xe9]); // "Café"
+    expect(decodeSubtitleBuffer(cp1252)).toBe("Café");
   });
 });

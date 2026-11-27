@@ -2,6 +2,7 @@ import { describe, expect, it, mock } from "bun:test";
 import zlib from "node:zlib";
 import {
   fetchSubdlSubtitles,
+  normalizeSubdlLang,
   subdlToCandidates,
   isSubdlSubtitleUrl,
   extractSubtitleFromZip,
@@ -159,5 +160,83 @@ describe("extractSubtitleFromZip", () => {
 
     const extracted = extractSubtitleFromZip(zip);
     expect(extracted).toBe("Movie Subtitle Text");
+  });
+
+  it("extracts ZIP archives using Central Directory when Data Descriptor zeros local compSize", () => {
+    const subContent = "1\n00:00:01,000 --> 00:00:02,000\nData Descriptor OK";
+    const nameBuf = Buffer.from("Movie.srt", "utf8");
+    const compressed = zlib.deflateRawSync(Buffer.from(subContent, "utf8"));
+
+    // Local Header has flags=0x08 (Data Descriptor) and compSize=0, uncompSize=0
+    const localHdr = Buffer.alloc(30);
+    localHdr.writeUInt32LE(0x04034b50, 0);
+    localHdr.writeUInt16LE(20, 4);
+    localHdr.writeUInt16LE(0x08, 6);
+    localHdr.writeUInt16LE(8, 8);
+    localHdr.writeUInt16LE(nameBuf.length, 26);
+
+    const dataDesc = Buffer.alloc(16);
+    dataDesc.writeUInt32LE(0x08074b50, 0);
+    dataDesc.writeUInt32LE(compressed.length, 8);
+    dataDesc.writeUInt32LE(Buffer.byteLength(subContent), 12);
+
+    const cdOffset = localHdr.length + nameBuf.length + compressed.length + dataDesc.length;
+    const cdHdr = Buffer.alloc(46);
+    cdHdr.writeUInt32LE(0x02014b50, 0);
+    cdHdr.writeUInt16LE(20, 4);
+    cdHdr.writeUInt16LE(20, 6);
+    cdHdr.writeUInt16LE(0x08, 8);
+    cdHdr.writeUInt16LE(8, 10);
+    cdHdr.writeUInt32LE(compressed.length, 20);
+    cdHdr.writeUInt32LE(Buffer.byteLength(subContent), 24);
+    cdHdr.writeUInt16LE(nameBuf.length, 28);
+    cdHdr.writeUInt32LE(0, 42); // localHeaderOffset
+
+    const cdSize = cdHdr.length + nameBuf.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdSize, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+
+    const zipWithDd = Buffer.concat([localHdr, nameBuf, compressed, dataDesc, cdHdr, nameBuf, eocd]);
+    expect(extractSubtitleFromZip(zipWithDd)).toBe(subContent);
+  });
+
+  it("decodes UTF-16 LE BOM and Windows-1252 subtitles inside ZIP and caps zip-bombs", () => {
+    // 1. UTF-16 LE BOM SRT stored in ZIP
+    const utf16Text = "1\n00:00:01,000 --> 00:00:02,000\nXin chào UTF-16!";
+    const utf16Bytes = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from(utf16Text, "utf16le"),
+    ]);
+    const mkCustomZip = (compBuf: Buffer, method: number) => {
+      const name = Buffer.from("sub.srt");
+      const h = Buffer.alloc(30);
+      h.writeUInt32LE(0x04034b50, 0);
+      h.writeUInt16LE(20, 4);
+      h.writeUInt16LE(method, 8);
+      h.writeUInt32LE(compBuf.length, 18);
+      h.writeUInt16LE(name.length, 26);
+      return Buffer.concat([h, name, compBuf]);
+    };
+
+    expect(extractSubtitleFromZip(mkCustomZip(zlib.deflateRawSync(utf16Bytes), 8))).toBe(utf16Text);
+
+    // 2. Windows-1252 "Café — résumé" (0xe9, 0x97)
+    const win1252Bytes = Buffer.from([0x43, 0x61, 0x66, 0xe9, 0x20, 0x97, 0x20, 0x72, 0xe9, 0x73, 0x75, 0x6d, 0xe9]);
+    expect(extractSubtitleFromZip(mkCustomZip(zlib.deflateRawSync(win1252Bytes), 8))).toBe("Café — résumé");
+
+    // 3. Zip-bomb (>10 MB uncompressed) safely returns null
+    const hugeDeflate = zlib.deflateRawSync(Buffer.alloc(11 * 1024 * 1024));
+    expect(extractSubtitleFromZip(mkCustomZip(hugeDeflate, 8))).toBeNull();
+  });
+
+  it("canonicalizes Subdl full language names cleanly", () => {
+    expect(normalizeSubdlLang({ lang: "Portuguese" })).toBe("pt");
+    expect(normalizeSubdlLang({ lang: "Chinese" })).toBe("zh");
+    expect(normalizeSubdlLang({ lang: "Swedish" })).toBe("sv");
+    expect(normalizeSubdlLang({ language: "EN-US", lang: "English" })).toBe("en");
   });
 });

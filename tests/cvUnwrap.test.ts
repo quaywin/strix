@@ -4,12 +4,14 @@ import zlib from "node:zlib";
 import { app } from "../index";
 import {
   DISGUISED_SEGMENT_REGEX,
+  extractFirstMpegTsPts,
   hasDisguisedMediaSegments,
   isBmp,
   isFmp4Segment,
   isPng,
   isWebP,
   needsUnwrap,
+  probeMediaFirstPts,
   unwrapChunk,
   unwrapChunkAsync,
 } from "../src/utils/cvUnwrap";
@@ -834,6 +836,93 @@ https://p19-common-sign.tiktokcdn-us.com/tiktok-obj-tx/test~tplv-tiktokx-origin.
       // Strict isFmp4Segment: "Exif" (0x45786966 > 0x20000000) before "ftyp" is rejected
       const badFmp4 = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x66, 0x74, 0x79, 0x70, 0, 0, 0, 0]);
       expect(isFmp4Segment(badFmp4)).toBe(false);
+    });
+
+    it("extracts 33-bit MPEG-TS firstPts and detects container format accurately", () => {
+      function makeTsPesPacket(opts: {
+        pid: number;
+        streamId: number;
+        pts: number;
+        adaptationLen?: number;
+      }): Uint8Array {
+        const pkt = new Uint8Array(TS_PACKET).fill(0xff);
+        pkt[0] = TS_SYNC;
+        pkt[1] = 0x40 | ((opts.pid >> 8) & 0x1f); // PUSI=1
+        pkt[2] = opts.pid & 0xff;
+        const hasAdapt = opts.adaptationLen !== undefined && opts.adaptationLen > 0;
+        pkt[3] = hasAdapt ? 0x30 : 0x10;
+        let p = 4;
+        if (hasAdapt) {
+          pkt[4] = opts.adaptationLen! - 1;
+          pkt.fill(0x00, 5, 4 + opts.adaptationLen!);
+          p = 4 + opts.adaptationLen!;
+        }
+        pkt[p] = 0x00;
+        pkt[p + 1] = 0x00;
+        pkt[p + 2] = 0x01;
+        pkt[p + 3] = opts.streamId;
+        pkt[p + 4] = 0x00;
+        pkt[p + 5] = 0x00;
+        pkt[p + 6] = 0x80; // MPEG-2 PES marker
+        pkt[p + 7] = 0x80; // PTS only (ptsDtsFlags = 2)
+        pkt[p + 8] = 0x05; // PES header data length = 5
+
+        const q = p + 9;
+        const pts = opts.pts;
+        const top3 = Math.floor(pts / 0x40000000) & 0x07;
+        pkt[q] = 0x21 | (top3 << 1);
+        pkt[q + 1] = Math.floor(pts / 0x400000) & 0xff;
+        pkt[q + 2] = ((Math.floor(pts / 0x8000) & 0x7f) << 1) | 0x01;
+        pkt[q + 3] = Math.floor(pts / 0x80) & 0xff;
+        pkt[q + 4] = ((pts & 0x7f) << 1) | 0x01;
+        return pkt;
+      }
+
+      const pat = new Uint8Array(TS_PACKET).fill(0xff);
+      pat[0] = TS_SYNC;
+      pat[1] = 0x40;
+      pat[2] = 0x00; // PID 0x0000
+      pat[3] = 0x10;
+
+      // 1. PTS = 0
+      const tsZero = Buffer.concat([pat, makeTsPesPacket({ pid: 0x100, streamId: 0xe0, pts: 0 })]);
+      expect(extractFirstMpegTsPts(new Uint8Array(tsZero))).toBe(0);
+
+      // 2. Non-zero typical PTS = 126000 (1.4s) & 900000 (10s)
+      const ts126 = Buffer.concat([pat, makeTsPesPacket({ pid: 0x100, streamId: 0xe0, pts: 126000 })]);
+      expect(probeMediaFirstPts(new Uint8Array(ts126))).toEqual({
+        container: "mpegts",
+        firstPts: 126000,
+      });
+      const ts900 = Buffer.concat([pat, makeTsPesPacket({ pid: 0x100, streamId: 0xe0, pts: 900000 })]);
+      expect(extractFirstMpegTsPts(new Uint8Array(ts900))).toBe(900000);
+
+      // 3. Large 33-bit PTS > 2^32 (5,000,000,000)
+      const ts33Bit = Buffer.concat([
+        pat,
+        makeTsPesPacket({ pid: 0x100, streamId: 0xe0, pts: 5000000000, adaptationLen: 8 }),
+      ]);
+      expect(extractFirstMpegTsPts(new Uint8Array(ts33Bit))).toBe(5000000000);
+
+      // 4. B-frame reordering / earlier audio packet: picks minimum (audio 126000 < video 133500)
+      const tsReorder = Buffer.concat([
+        pat,
+        makeTsPesPacket({ pid: 0x100, streamId: 0xe0, pts: 133500 }),
+        makeTsPesPacket({ pid: 0x101, streamId: 0xc0, pts: 126000 }),
+      ]);
+      expect(extractFirstMpegTsPts(new Uint8Array(tsReorder))).toBe(126000);
+
+      // 5. Padded prefix before TS sync bytes
+      const padded = Buffer.concat([new Uint8Array(32).fill(0xaa), pat, makeTsPesPacket({ pid: 0x100, streamId: 0xe0, pts: 180000 })]);
+      expect(extractFirstMpegTsPts(new Uint8Array(padded))).toBe(180000);
+
+      // 6. fMP4 & unknown bytes
+      const fmp4 = makeFmp4();
+      expect(probeMediaFirstPts(fmp4)).toEqual({ container: "fmp4", firstPts: 0 });
+      expect(probeMediaFirstPts(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]))).toEqual({
+        container: "unknown",
+        firstPts: null,
+      });
     });
   });
 });

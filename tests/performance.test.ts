@@ -11,7 +11,11 @@ import { scraperEngine } from "../src/scraper/ScraperEngine";
 import { StrmFreeExtractor } from "../src/scraper/extractors/StrmFreeExtractor";
 import { PlaylistHarvesterService } from "../src/services/playlistHarvester.service";
 import { scraperService } from "../src/services/scraper.service";
-import { SubtitleService } from "../src/services/subtitle.service";
+import {
+  isExternalSyncUrl,
+  selectHlsSyncSampleUrls,
+  SubtitleService,
+} from "../src/services/subtitle.service";
 import { VideoScraperService } from "../src/services/videoScraper.service";
 import {
   isFmp4Segment,
@@ -1288,6 +1292,91 @@ describe("/proxy-chunk OOM guard, coalescing & unwrapped cache", () => {
     } finally {
       clearUnwrappedChunkCache();
       server.stop(true);
+    }
+  });
+
+  it("samples >80-segment HLS subtitle renditions during sync, detects Subdl pending sync, and caches synced VTT", async () => {
+    // 1. Sample count check
+    const manySegs = Array.from({ length: 200 }, (_, i) => `https://cdn.example.com/sub-${i}.vtt`);
+    const sampled = selectHlsSyncSampleUrls(manySegs);
+    expect(sampled.length).toBeLessThanOrEqual(60);
+    expect(sampled[0]).toBe(manySegs[0]);
+    expect(sampled[sampled.length - 1]).toBe(manySegs[199]);
+
+    // 2. isExternalSyncUrl includes both Wyzie and Subdl
+    expect(isExternalSyncUrl("https://sub.wyzie.io/c/1/id/2")).toBe(true);
+    expect(isExternalSyncUrl("https://dl.subdl.com/subtitle/123.zip")).toBe(true);
+
+    // 3. Large HLS rendition sync sampling does not pollute subCache and caches synced VTT
+    const svc = new SubtitleService();
+    let segFetches = 0;
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/sub-rendition.m3u8") {
+          const lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:10"];
+          for (let i = 0; i < 120; i++) {
+            lines.push("#EXTINF:10.0,", `/s-${i}.vtt`);
+          }
+          return new Response(lines.join("\n"));
+        }
+        if (p.startsWith("/s-")) {
+          segFetches++;
+          const idx = Number(p.slice(3, -4));
+          const t0 = idx * 10;
+          const fmt = (sec: number) => {
+            const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+            const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+            const s = String(sec % 60).padStart(2, "0");
+            return `${h}:${m}:${s}.000`;
+          };
+          return new Response(`WEBVTT\n\n${fmt(t0 + 2)} --> ${fmt(t0 + 4)}\nCue ${idx}\n`);
+        }
+        if (p === "/ext-sub.srt") {
+          // 40 cues shifted by -5s (matches ref after +5s offset!)
+          const blocks: string[] = [];
+          for (let i = 0; i < 40; i++) {
+            const t = i * 30 - 3;
+            const s = Math.max(0, t);
+            const fmt = (sec: number) => {
+              const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+              const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+              const ss = String(sec % 60).padStart(2, "0");
+              return `${h}:${m}:${ss},000`;
+            };
+            blocks.push(`${i + 1}\n${fmt(s)} --> ${fmt(s + 2)}\nLine ${i}`);
+          }
+          return new Response(blocks.join("\n\n"));
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    try {
+      const refUrl = `http://localhost:${srv.port}/sub-rendition.m3u8`;
+      const targetUrl = `http://localhost:${srv.port}/ext-sub.srt`;
+      const ok = await (svc as unknown as {
+        calibrateSubtitleTrack: (
+          t: { url: string; format: "srt" },
+          r: { url: string; isRendition: boolean },
+        ) => Promise<boolean>;
+      }).calibrateSubtitleTrack(
+        { url: targetUrl, format: "srt" },
+        { url: refUrl, isRendition: true },
+      );
+
+      expect(segFetches).toBeLessThanOrEqual(60);
+      expect(ok).toBe(true);
+      expect(svc.hasSubtitleSync(targetUrl)).toBe(true);
+
+      // First getSubtitle populates syncedVttCache; second returns identical transformed VTT
+      const v1 = await svc.getSubtitle(targetUrl);
+      const v2 = await svc.getSubtitle(targetUrl);
+      expect(v1).toBe(v2);
+      expect(v1).not.toContain("00:00:00.000 -->");
+    } finally {
+      srv.stop(true);
     }
   });
 });

@@ -11,6 +11,13 @@ export interface RequestData {
   post_data: string | null;
   body?: string;
   hasServerMenu?: boolean;
+  subtitles?: Array<{
+    url: string;
+    label?: string;
+    language?: string;
+    format?: "vtt" | "srt";
+    isDefault?: boolean;
+  }>;
 }
 
 /**
@@ -845,6 +852,10 @@ export class ScraperEngine {
       let capturedVideo: RequestData | null = null;
       let domVideoFallback: RequestData | null = null;
       let stagedFallbackVideo: RequestData | null = null;
+      const capturedSubtitles = new Map<
+        string,
+        NonNullable<RequestData["subtitles"]>[number]
+      >();
       let hasServerMenu = false;
       let serverMenuFrame: Frame | null = null;
       let menuProbeCount = 0;
@@ -991,6 +1002,32 @@ export class ScraperEngine {
               const contentType = (
                 response.headers()["content-type"] || ""
               ).toLowerCase();
+
+              const isSubUrl = /\.(vtt|srt)($|\?)/i.test(resUrl);
+              const isSubMime =
+                contentType.includes("text/vtt") ||
+                contentType.includes("application/x-subrip");
+              const isChunkedHlsSubSeg =
+                /(?:seg|segment|chunk|part|frag|sub|caption)[_-]?\d+\.vtt($|\?)/i.test(
+                  resUrl,
+                ) || /[_-]\d+\.vtt($|\?)/i.test(resUrl);
+              if (
+                (isSubUrl || isSubMime) &&
+                !isChunkedHlsSubSeg &&
+                !isM3u8StreamUrl(resUrl) &&
+                capturedSubtitles.size < 12
+              ) {
+                if (!capturedSubtitles.has(resUrl)) {
+                  capturedSubtitles.set(resUrl, {
+                    url: resUrl,
+                    format:
+                      contentType.includes("subrip") || /\.srt($|\?)/i.test(resUrl)
+                        ? "srt"
+                        : "vtt",
+                  });
+                }
+                return;
+              }
 
               // Direct media files (mp4, mkv, webm, or native media resource type)
               // NOTE: .m3u8 and .mpd manifests must never be treated as direct media even if Chrome labels their resourceType as 'media'.
@@ -1212,6 +1249,12 @@ export class ScraperEngine {
                       isStuckFetching,
                       hasMenu,
                       videoSrc: "",
+                      tracks: [] as Array<{
+                        url: string;
+                        label?: string;
+                        language?: string;
+                        isDefault: boolean;
+                      }>,
                     };
                   }
 
@@ -1248,12 +1291,40 @@ export class ScraperEngine {
                     }
                   } catch (_) {}
 
+                  const tracks = Array.from(
+                    document.querySelectorAll(
+                      'video track[src], track[kind="subtitles"][src], track[kind="captions"][src]',
+                    ),
+                  )
+                    .map((el) => {
+                      const t = el as HTMLTrackElement;
+                      const trackSrc = t.src || t.getAttribute("src") || "";
+                      if (!trackSrc || !trackSrc.startsWith("http")) return null;
+                      const kind = (t.kind || "subtitles").toLowerCase();
+                      if (kind && kind !== "subtitles" && kind !== "captions") {
+                        return null;
+                      }
+                      return {
+                        url: trackSrc,
+                        label: (t.label || "").trim() || undefined,
+                        language: (t.srclang || "").trim() || undefined,
+                        isDefault: Boolean(t.default),
+                      };
+                    })
+                    .filter((x): x is NonNullable<typeof x> => x !== null);
+
                   const videoEl = document.querySelector("video");
                   const src = videoEl?.currentSrc || videoEl?.src || "";
                   const videoSrc =
                     src.startsWith("http") && !src.startsWith("blob:") ? src : "";
 
-                  return { notFoundState, isStuckFetching, hasMenu, videoSrc };
+                  return {
+                    notFoundState,
+                    isStuckFetching,
+                    hasMenu,
+                    videoSrc,
+                    tracks,
+                  };
                 },
                 {
                   selectors: VOD_CLICK_SELECTORS,
@@ -1265,6 +1336,22 @@ export class ScraperEngine {
               .catch(() => null);
 
             if (!evalRes) return;
+
+            for (const tr of evalRes.tracks || []) {
+              if (capturedSubtitles.size >= 12 && !capturedSubtitles.has(tr.url)) {
+                break;
+              }
+              const existing = capturedSubtitles.get(tr.url);
+              capturedSubtitles.set(tr.url, {
+                url: tr.url,
+                label: tr.label ?? existing?.label,
+                language: tr.language ?? existing?.language,
+                format: /\.srt($|\?)/i.test(tr.url)
+                  ? "srt"
+                  : existing?.format ?? "vtt",
+                isDefault: tr.isDefault || existing?.isDefault,
+              });
+            }
 
             // 1. Fail-fast on DOM error messages indicating no media / deleted file / 404
             if (checkNotFound && evalRes.notFoundState) {
@@ -1623,6 +1710,9 @@ export class ScraperEngine {
           }
           if (capturedVideo) {
             capturedVideo.hasServerMenu = hasServerMenu;
+            if (capturedSubtitles.size > 0) {
+              capturedVideo.subtitles = Array.from(capturedSubtitles.values());
+            }
           }
 
           console.log(
@@ -1632,7 +1722,7 @@ export class ScraperEngine {
           return capturedVideo;
         },
       );
-    }, signal);
+    }, signal, "vod");
   }
 
   /**

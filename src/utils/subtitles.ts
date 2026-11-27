@@ -59,7 +59,131 @@ const LANGUAGE_LOOKUP: Record<string, { code: string; label: string }> = {
   hin: { code: "hi", label: "Hindi" },
   tr: { code: "tr", label: "Turkish" },
   tur: { code: "tr", label: "Turkish" },
+  fil: { code: "fil", label: "Filipino" },
+  tl: { code: "fil", label: "Filipino" },
+  tgl: { code: "fil", label: "Filipino" },
+  nl: { code: "nl", label: "Dutch" },
+  nld: { code: "nl", label: "Dutch" },
+  dut: { code: "nl", label: "Dutch" },
+  pl: { code: "pl", label: "Polish" },
+  pol: { code: "pl", label: "Polish" },
+  ms: { code: "ms", label: "Malay" },
+  msa: { code: "ms", label: "Malay" },
+  may: { code: "ms", label: "Malay" },
+  sv: { code: "sv", label: "Swedish" },
+  swe: { code: "sv", label: "Swedish" },
+  cs: { code: "cs", label: "Czech" },
+  ces: { code: "cs", label: "Czech" },
+  cze: { code: "cs", label: "Czech" },
+  el: { code: "el", label: "Greek" },
+  ell: { code: "el", label: "Greek" },
+  gre: { code: "el", label: "Greek" },
+  he: { code: "he", label: "Hebrew" },
+  heb: { code: "he", label: "Hebrew" },
+  hu: { code: "hu", label: "Hungarian" },
+  hun: { code: "hu", label: "Hungarian" },
+  ro: { code: "ro", label: "Romanian" },
+  ron: { code: "ro", label: "Romanian" },
+  rum: { code: "ro", label: "Romanian" },
+  uk: { code: "uk", label: "Ukrainian" },
+  ukr: { code: "uk", label: "Ukrainian" },
+  da: { code: "da", label: "Danish" },
+  dan: { code: "da", label: "Danish" },
+  fi: { code: "fi", label: "Finnish" },
+  fin: { code: "fi", label: "Finnish" },
+  no: { code: "no", label: "Norwegian" },
+  nor: { code: "no", label: "Norwegian" },
+  nb: { code: "no", label: "Norwegian" },
+  nn: { code: "no", label: "Norwegian" },
 };
+
+const LABEL_TO_CODE = new Map<string, string>(
+  Object.values(LANGUAGE_LOOKUP).map((v) => [v.label.toLowerCase(), v.code]),
+);
+
+/**
+ * Normalizes ISO-639-1, ISO-639-2/B, BCP-47 region tags ("en-US" -> "en"),
+ * and full language names ("Portuguese" -> "pt", "Swedish" -> "sv") into
+ * canonical short codes for reliable matching and deduplication.
+ */
+export function canonicalizeLanguageCode(raw?: string): string {
+  if (!raw) return "";
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+
+  const direct = LANGUAGE_LOOKUP[trimmed];
+  if (direct) return direct.code;
+
+  const byLabel = LABEL_TO_CODE.get(trimmed);
+  if (byLabel) return byLabel;
+
+  const base = trimmed.split(/[-_]/)[0] || trimmed;
+  const baseMatch = LANGUAGE_LOOKUP[base];
+  if (baseMatch) return baseMatch.code;
+
+  for (const [label, code] of LABEL_TO_CODE) {
+    if (trimmed.startsWith(label)) return code;
+  }
+  return base.length <= 3 ? base : base.slice(0, 2);
+}
+
+/**
+ * Decodes subtitle bytes supporting UTF-16 LE/BE BOM, UTF-8 BOM, strict UTF-8
+ * (with Windows-1256 Vietnamese mojibake repair), Windows-1258, and Windows-1252.
+ */
+export function decodeSubtitleBuffer(
+  bytes: Uint8Array,
+  langHint?: string,
+): string {
+  if (bytes.length === 0) return "";
+
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    try {
+      return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+    } catch {
+      const body = bytes.subarray(2);
+      const swapped = new Uint8Array(body.length & ~1);
+      for (let i = 0; i + 1 < body.length; i += 2) {
+        swapped[i] = body[i + 1]!;
+        swapped[i + 1] = body[i]!;
+      }
+      return new TextDecoder("utf-16le").decode(swapped);
+    }
+  }
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    return maybeFixMojibake(new TextDecoder("utf-8").decode(bytes.subarray(3)));
+  }
+
+  try {
+    return maybeFixMojibake(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    );
+  } catch {
+    const looksVi1258 =
+      langHint?.toLowerCase().startsWith("vi") ||
+      bytes.some(
+        (b) => b === 0xcc || b === 0xd2 || b === 0xde || b === 0xec || b === 0xf2,
+      );
+    if (looksVi1258) {
+      try {
+        return new TextDecoder("windows-1258").decode(bytes);
+      } catch {}
+    }
+    try {
+      return new TextDecoder("windows-1252").decode(bytes);
+    } catch {
+      return new TextDecoder("latin1").decode(bytes);
+    }
+  }
+}
 
 /** Lazily built char -> Windows-1256 byte map for mojibake reversal. */
 let cp1256Encoder: Map<string, number> | null = null;
@@ -149,20 +273,26 @@ export function srtToVtt(content: string): string {
   // Remove UTF-8 BOM if present and normalize line endings
   let normalized = content.replace(/^﻿/, "").replace(/\r\n|\r/g, "\n").trim();
 
-  // Remove <font> tags while preserving inner text
-  normalized = normalized.replace(/<\/?font[^>]*>/gi, "");
+  // Remove <font> tags and SSA/ASS override blocks ({\an8}, {\i1}, {\pos(...)}, etc.)
+  normalized = normalized
+    .replace(/<\/?font[^>]*>/gi, "")
+    .replace(/\{\\[^}]+\}/g, "");
 
   // Convert SRT timecodes: 00:01:23,456 --> 00:01:25,789
-  // Also handle two-part: 01:23,456 --> 01:25,789
+  // Also handle two-part (01:23,456) and 1-2 digit milliseconds (00:01:23,45 -> .450)
   const timecodeRegex =
-    /(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})/g;
+    /(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})/g;
 
   normalized = normalized.replace(
     timecodeRegex,
     (_match, h1, m1, s1, ms1, h2, m2, s2, ms2) => {
       const hh1 = (h1 !== undefined ? h1 : "00").padStart(2, "0");
+      const mm1 = String(m1).padStart(2, "0");
+      const mss1 = String(ms1).padEnd(3, "0");
       const hh2 = (h2 !== undefined ? h2 : "00").padStart(2, "0");
-      return `${hh1}:${m1}:${s1}.${ms1} --> ${hh2}:${m2}:${s2}.${ms2}`;
+      const mm2 = String(m2).padStart(2, "0");
+      const mss2 = String(ms2).padEnd(3, "0");
+      return `${hh1}:${mm1}:${s1}.${mss1} --> ${hh2}:${mm2}:${s2}.${mss2}`;
     },
   );
 
@@ -431,6 +561,209 @@ export function mergeHlsVttSegments(segments: string[]): string {
   }
 
   return `WEBVTT\n\n${outBlocks.join("\n\n")}\n`;
+}
+
+/**
+ * Ensures an RFC 8216 `X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:<pts>` line
+ * immediately follows the `WEBVTT` header (without any blank line in between).
+ */
+export function applyVttTimestampMap(vtt: string, mpegts?: number): string {
+  if (!vtt.startsWith("WEBVTT")) return vtt;
+
+  const sepMatch = /\r?\n[ \t]*\r?\n/.exec(vtt);
+  const headerRaw = sepMatch ? vtt.slice(0, sepMatch.index) : vtt;
+  const headerNorm = headerRaw.includes("\r")
+    ? headerRaw.replace(/\r\n|\r/g, "\n")
+    : headerRaw;
+
+  const existingMatch = headerNorm.match(
+    /^X-TIMESTAMP-MAP[:=]\s*LOCAL:(?:0|00:00:00(?:\.000)?),\s*MPEGTS:(\d+)/im,
+  );
+
+  let targetMpegts = 0;
+  if (mpegts !== undefined && Number.isFinite(mpegts) && mpegts >= 0) {
+    targetMpegts = Math.round(mpegts);
+  } else if (existingMatch?.[1]) {
+    targetMpegts = parseInt(existingMatch[1], 10);
+  }
+
+  const headerLines = headerNorm
+    .split("\n")
+    .filter((line) => !/^X-TIMESTAMP-MAP[:=]/i.test(line.trim()));
+
+  const webvttLine = headerLines[0] ?? "WEBVTT";
+  const remainingHeaderLines = headerLines.slice(1);
+  const nextHeader = [
+    webvttLine,
+    `X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:${targetMpegts}`,
+    ...remainingHeaderLines,
+  ].join("\n");
+
+  if (!sepMatch) return nextHeader;
+  return `${nextHeader}\n\n${vtt.slice(sepMatch.index + sepMatch[0].length)}`;
+}
+
+interface ParsedVttCue {
+  start: number;
+  end: number;
+  block: string;
+}
+
+interface ParsedVttIndex {
+  headerBlock: string;
+  preambleBlocks: string[];
+  cues: ParsedVttCue[];
+  maxCueDuration: number;
+  sortedByStart: boolean;
+}
+
+const MAX_PARSED_VTT_INDEX_ENTRIES = 40;
+const parsedVttIndexCache = new Map<string, ParsedVttIndex>();
+
+function getParsedVttIndex(vtt: string): ParsedVttIndex {
+  const cached = parsedVttIndexCache.get(vtt);
+  if (cached) {
+    parsedVttIndexCache.delete(vtt);
+    parsedVttIndexCache.set(vtt, cached);
+    return cached;
+  }
+
+  let normalized = vtt.charCodeAt(0) === 0xfeff ? vtt.slice(1) : vtt;
+  if (normalized.includes("\r")) {
+    normalized = normalized.replace(/\r\n|\r/g, "\n");
+  }
+
+  const rawBlocks = normalized.split(/\n[ \t]*\n/);
+  const firstTrimmed = (rawBlocks[0] ?? "").trim();
+  const hasWebvttHeader = /^WEBVTT/i.test(firstTrimmed);
+  const headerBlock = hasWebvttHeader ? firstTrimmed : "WEBVTT";
+  const bodyBlocks = hasWebvttHeader ? rawBlocks.slice(1) : rawBlocks;
+
+  const preambleBlocks: string[] = [];
+  const cues: ParsedVttCue[] = [];
+  let maxCueDuration = 0;
+  let sortedByStart = true;
+  let prevStart = -Infinity;
+
+  for (const rawBlock of bodyBlocks) {
+    const trimmed = rawBlock.trim();
+    if (!trimmed) continue;
+
+    const lines = trimmed.split("\n");
+    let firstNonEmpty: string | null = null;
+    let timing: CueTimingLine | null = null;
+
+    for (const line of lines) {
+      if (line.trim() === "") continue;
+      if (firstNonEmpty === null) {
+        firstNonEmpty = line;
+        if (/^(STYLE|REGION)\b/i.test(firstNonEmpty)) {
+          preambleBlocks.push(trimmed);
+          break;
+        }
+        if (/^NOTE\b/i.test(firstNonEmpty)) {
+          break;
+        }
+      }
+      const parsed = parseCueTimingLine(line);
+      if (parsed) {
+        timing = parsed;
+        break;
+      }
+    }
+
+    if (!timing) continue;
+
+    if (timing.start < prevStart) {
+      sortedByStart = false;
+    }
+    prevStart = timing.start;
+    const dur = timing.end - timing.start;
+    if (dur > maxCueDuration) {
+      maxCueDuration = dur;
+    }
+    cues.push({
+      start: timing.start,
+      end: timing.end,
+      block: trimmed,
+    });
+  }
+
+  const index: ParsedVttIndex = {
+    headerBlock,
+    preambleBlocks,
+    cues,
+    maxCueDuration,
+    sortedByStart,
+  };
+
+  if (parsedVttIndexCache.size >= MAX_PARSED_VTT_INDEX_ENTRIES) {
+    const oldestKey = parsedVttIndexCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      parsedVttIndexCache.delete(oldestKey);
+    }
+  }
+  parsedVttIndexCache.set(vtt, index);
+  return index;
+}
+
+/**
+ * Slices a WebVTT document to cues overlapping `[startSec, endSec)` while
+ * preserving the `WEBVTT` + `X-TIMESTAMP-MAP` header and any `STYLE`/`REGION` blocks.
+ */
+export function sliceVttSegment(
+  vtt: string,
+  startSec: number,
+  endSec?: number,
+  options?: { ensureTimestampMap?: boolean; mpegts?: number },
+): string {
+  const index = getParsedVttIndex(vtt);
+  const headerBlock = options?.ensureTimestampMap
+    ? applyVttTimestampMap(index.headerBlock, options.mpegts)
+    : index.headerBlock;
+
+  const matchedBlocks: string[] = [];
+  const { cues } = index;
+
+  if (index.sortedByStart && cues.length > 0) {
+    const searchStart = startSec - index.maxCueDuration - 1e-3;
+    let lo = 0;
+    let hi = cues.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cues[mid]!.start < searchStart) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    for (let i = lo; i < cues.length; i++) {
+      const cue = cues[i]!;
+      if (endSec !== undefined && cue.start >= endSec) break;
+      const overlapsStart =
+        cue.end > startSec ||
+        (cue.start === cue.end && cue.start >= startSec);
+      if (overlapsStart) {
+        matchedBlocks.push(cue.block);
+      }
+    }
+  } else {
+    for (const cue of cues) {
+      const overlapsStart =
+        cue.end > startSec ||
+        (cue.start === cue.end && cue.start >= startSec);
+      const overlapsEnd = endSec === undefined || cue.start < endSec;
+      if (overlapsStart && overlapsEnd) {
+        matchedBlocks.push(cue.block);
+      }
+    }
+  }
+
+  if (index.preambleBlocks.length === 0 && matchedBlocks.length === 0) {
+    return `${headerBlock}\n\n`;
+  }
+
+  return `${[headerBlock, ...index.preambleBlocks, ...matchedBlocks].join("\n\n")}\n`;
 }
 
 /**

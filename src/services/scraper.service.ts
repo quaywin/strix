@@ -8,7 +8,7 @@ import {
   isMpdStreamUrl,
   scraperEngine,
 } from "../scraper/ScraperEngine";
-import { smartFetch, withTimeoutSignal } from "../utils/http";
+import { getHeader, smartFetch, withTimeoutSignal } from "../utils/http";
 import { isOverMaxResolution } from "../utils/m3u8";
 import { TtlCache } from "../utils/ttlCache";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
@@ -55,11 +55,15 @@ export class ScraperService {
   );
 
   private recordCookieIndex(sourceUrl: string, streamUrl: string, headers?: Record<string, string>): void {
-    const cookie = headers?.cookie;
+    const cookie = getHeader(headers, "cookie");
     this.cookieBySource.set(
       sourceUrl,
       cookie && streamUrl ? { streamUrl, cookie } : null,
     );
+  }
+
+  cacheCookie(sourceUrl: string, streamUrl: string, headers?: Record<string, string>): void {
+    this.recordCookieIndex(sourceUrl, streamUrl, headers);
   }
 
   /**
