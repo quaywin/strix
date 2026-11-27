@@ -247,7 +247,8 @@ export function proxyChunkUrl(
   // demuxer re-parses those by content, and the extension is allowlisted).
   const m = targetUrl.match(/\.(ts|m4s|mp4|m3u8)(\?|%|$)/i);
   const raw = m?.[1]?.toLowerCase();
-  const ext = raw === "ts" ? "ts" : raw === "m3u8" ? "m3u8" : "mp4";
+  const wantsUnwrap = /(?:^|&)unwrap=(?:1|true)(?:&|$)/i.test(query);
+  const ext = raw === "ts" ? "ts" : raw === "m3u8" ? "m3u8" : wantsUnwrap ? "ts" : "mp4";
   return `${requestOrigin}/proxy-chunk/segment.${ext}?${query}`;
 }
 

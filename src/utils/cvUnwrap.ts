@@ -1,13 +1,64 @@
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 
+export const MAX_UNWRAP_OUTPUT_BYTES = 25 * 1024 * 1024;
+
+type ZlibWithZstd = typeof zlib & {
+  zstdDecompressSync?: (
+    buf: zlib.InputType,
+    options?: zlib.ZlibOptions,
+  ) => Buffer;
+  zstdDecompress?: (
+    buf: zlib.InputType,
+    options: zlib.ZlibOptions,
+    cb: (err: Error | null, result: Buffer) => void,
+  ) => void;
+};
+
+const zlibExt = zlib as ZlibWithZstd;
 const inflateAsync = promisify(zlib.inflate);
 const gunzipAsync = promisify(zlib.gunzip);
 
+function decompressZstdSync(buf: Uint8Array): Uint8Array | null {
+  if (typeof zlibExt.zstdDecompressSync !== "function") return null;
+  try {
+    return new Uint8Array(
+      zlibExt.zstdDecompressSync(buf, { maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES }),
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+async function decompressZstdAsync(buf: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof zlibExt.zstdDecompress !== "function") {
+    return decompressZstdSync(buf);
+  }
+  try {
+    return await new Promise<Uint8Array>((resolve, reject) => {
+      zlibExt.zstdDecompress!(
+        buf,
+        { maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES },
+        (err, result) => {
+          if (err) reject(err);
+          else resolve(new Uint8Array(result));
+        },
+      );
+    });
+  } catch (_) {
+    return null;
+  }
+}
+
 // Markers used by Cinevid / TikTok-CDN packing
+const MARKER_KWP1 = new Uint8Array([75, 87, 80, 49]); // "KWP1"
 const MARKER_TIKTIKPX = new Uint8Array([84, 73, 75, 84, 73, 75, 80, 88]); // "TIKTIKPX"
 const MARKER_TIKTIKRAW = new Uint8Array([84, 73, 75, 84, 73, 75, 82, 65, 87]); // "TIKTIKRAW"
 const MARKER_TIKTIKTSGZ = new Uint8Array([84, 73, 75, 84, 73, 75, 84, 83, 71, 90]); // "TIKTIKTSGZ"
+const EXIF_HEADER = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]); // "Exif\0\0"
+
+const WEBP_SKIP_CHUNKS = new Set(["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"]);
+const MAX_PREFIX_SCAN_BYTES = 4096;
 
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 export const TS_SYNC_BYTE = 0x47;
@@ -66,6 +117,61 @@ export function isWebP(buf: Uint8Array): boolean {
 }
 
 /**
+ * Checks if a byte buffer starts with the JPEG (FF D8 FF) signature.
+ */
+export function isJpeg(buf: Uint8Array): boolean {
+  return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+}
+
+/**
+ * Checks if a byte buffer starts with the GIF87a or GIF89a signature.
+ */
+export function isGif(buf: Uint8Array): boolean {
+  return (
+    buf.length >= 6 &&
+    buf[0] === 0x47 && // 'G'
+    buf[1] === 0x49 && // 'I'
+    buf[2] === 0x46 && // 'F'
+    buf[3] === 0x38 && // '8'
+    (buf[4] === 0x37 || buf[4] === 0x39) && // '7' or '9'
+    buf[5] === 0x61 // 'a'
+  );
+}
+
+/**
+ * Checks if a byte buffer starts with the BMP ("BM") header.
+ * Requires standard BMP reserved zero bytes (offset 6..9) unless a bare `BM`
+ * magic prefix wraps valid MPEG-TS/fMP4 directly to avoid 2-byte false positives.
+ */
+export function isBmp(buf: Uint8Array): boolean {
+  if (buf.length < 14 || buf[0] !== 0x42 || buf[1] !== 0x4d) return false;
+  if (buf[6] === 0 && buf[7] === 0 && buf[8] === 0 && buf[9] === 0) {
+    return true;
+  }
+  return extractPlayableMedia(buf.subarray(2)) !== null;
+}
+
+/**
+ * Checks if a byte buffer starts with a raw gzip stream header (1f 8b 08).
+ */
+export function isGzip(buf: Uint8Array): boolean {
+  return buf.length >= 10 && buf[0] === 0x1f && buf[1] === 0x8b && buf[2] === 0x08;
+}
+
+/**
+ * Checks if a byte buffer starts with a Zstandard frame magic header (28 b5 2f fd).
+ */
+export function isZstd(buf: Uint8Array): boolean {
+  return (
+    buf.length >= 4 &&
+    buf[0] === 0x28 &&
+    buf[1] === 0xb5 &&
+    buf[2] === 0x2f &&
+    buf[3] === 0xfd
+  );
+}
+
+/**
  * Robustly checks if a byte buffer represents a valid MPEG-TS stream by verifying
  * sync bytes across consecutive 188-byte packets (up to 4 packets).
  */
@@ -84,6 +190,14 @@ export function isMpegTsStream(buf: Uint8Array, offset: number = 0): boolean {
 }
 
 /**
+ * Strict MPEG-TS check requiring at least 2 consecutive 188-byte sync bytes,
+ * used when scanning arbitrary unknown data for polyglot/padded streams.
+ */
+function isMpegTsStreamStrict(buf: Uint8Array, offset: number = 0): boolean {
+  return buf.length - offset >= TS_PACKET_SIZE * 2 && isMpegTsStream(buf, offset);
+}
+
+/**
  * Trims a TS payload to the nearest complete 188-byte packet boundary.
  */
 export function trimToTsPackets(buf: Uint8Array): Uint8Array {
@@ -94,7 +208,7 @@ export function trimToTsPackets(buf: Uint8Array): Uint8Array {
 
 /**
  * Checks if a byte buffer starts with an ISO BMFF / fMP4 box signature
- * (`ftyp`, `styp`, `moof`, `sidx`, `moov` at bytes 4..7).
+ * (`ftyp`, `styp`, `moof`, `sidx`, `moov` at bytes 4..7) with a valid box size.
  */
 export function isFmp4Segment(buf: Uint8Array): boolean {
   if (buf.length < 8) return false;
@@ -102,13 +216,46 @@ export function isFmp4Segment(buf: Uint8Array): boolean {
   const b5 = buf[5]!;
   const b6 = buf[6]!;
   const b7 = buf[7]!;
-  return (
+  const isBoxType =
     (b4 === 0x66 && b5 === 0x74 && b6 === 0x79 && b7 === 0x70) || // ftyp
     (b4 === 0x73 && b5 === 0x74 && b6 === 0x79 && b7 === 0x70) || // styp
     (b4 === 0x6d && b5 === 0x6f && b6 === 0x6f && b7 === 0x66) || // moof
     (b4 === 0x73 && b5 === 0x69 && b6 === 0x64 && b7 === 0x78) || // sidx
-    (b4 === 0x6d && b5 === 0x6f && b6 === 0x6f && b7 === 0x76) // moov
-  );
+    (b4 === 0x6d && b5 === 0x6f && b6 === 0x6f && b7 === 0x76); // moov
+  if (!isBoxType) return false;
+  const boxSize = readUInt32BE(buf, 0);
+  return boxSize === 1 || (boxSize >= 8 && boxSize <= 0x20000000);
+}
+
+/**
+ * Normalizes a candidate unwrapped buffer into MPEG-TS (trimmed to 188B packets)
+ * or fMP4 if valid, otherwise returns null.
+ */
+export function extractPlayableMedia(buf: Uint8Array): Uint8Array | null {
+  if (isMpegTsStream(buf, 0)) {
+    return trimToTsPackets(buf);
+  }
+  if (isFmp4Segment(buf)) {
+    return buf;
+  }
+  return null;
+}
+
+function startsWithBytes(buf: Uint8Array, prefix: Uint8Array): boolean {
+  if (buf.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (buf[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+function extractFromExifOrRaw(payload: Uint8Array): Uint8Array | null {
+  const direct = extractPlayableMedia(payload);
+  if (direct) return direct;
+  if (payload.length > EXIF_HEADER.length && startsWithBytes(payload, EXIF_HEADER)) {
+    return extractPlayableMedia(payload.subarray(EXIF_HEADER.length));
+  }
+  return null;
 }
 
 /**
@@ -162,30 +309,27 @@ function unwrapPngChunks(data: Uint8Array): Uint8Array | null {
       idatChunks.push(payload);
       totalIdatLength += payload.length;
     } else if (tag.toLowerCase() === "exif") {
-      if (isMpegTsStream(payload, 0)) {
-        return trimToTsPackets(payload);
-      }
+      const media = extractFromExifOrRaw(payload);
+      if (media) return media;
     }
 
     offset += 12 + size; // 4 (len) + 4 (type) + size + 4 (crc)
   }
 
-  // If IDAT chunks contain uncompressed raw MPEG-TS
+  // If IDAT chunks contain uncompressed raw MPEG-TS or fMP4
   if (idatChunks.length === 1) {
-    if (isMpegTsStream(idatChunks[0]!, 0)) {
-      return trimToTsPackets(idatChunks[0]!);
-    }
+    const media = extractPlayableMedia(idatChunks[0]!);
+    if (media) return media;
   } else if (idatChunks.length > 1) {
-    if (idatChunks[0]![0] === TS_SYNC_BYTE) {
+    if (idatChunks[0]![0] === TS_SYNC_BYTE || isFmp4Segment(idatChunks[0]!)) {
       const combined = new Uint8Array(totalIdatLength);
       let pos = 0;
       for (const chunk of idatChunks) {
         combined.set(chunk, pos);
         pos += chunk.length;
       }
-      if (isMpegTsStream(combined, 0)) {
-        return trimToTsPackets(combined);
-      }
+      const media = extractPlayableMedia(combined);
+      if (media) return media;
     }
   }
 
@@ -237,13 +381,13 @@ function parsePngIdatHeader(pngData: Uint8Array): {
     }
   }
 
-  // Support 8-bit RGB (2) and RGBA (6) non-interlaced
+  // Support 8-bit Grayscale (0), RGB (2), and RGBA (6) non-interlaced
   if (
     !width ||
     !height ||
     bitDepth !== 8 ||
     interlaceMethod !== 0 ||
-    (colorType !== 2 && colorType !== 6)
+    (colorType !== 0 && colorType !== 2 && colorType !== 6)
   ) {
     return null;
   }
@@ -258,127 +402,153 @@ function parsePngIdatHeader(pngData: Uint8Array): {
   return { width, height, colorType, compressedIdat };
 }
 
-function defilterInflatedPixels(
+/**
+ * Reverses PNG scanline filters in-place directly inside the freshly allocated
+ * `inflated` buffer (eliminating a full second pixel-buffer allocation).
+ * Row `r` writes to `r * stride` while reading from `r * (1 + stride) + 1`, so
+ * output always trails unread input bytes by at least `r + 1`.
+ */
+function defilterInflatedPixelsInPlace(
   inflated: Uint8Array,
   width: number,
   height: number,
   colorType: number,
 ): Uint8Array | null {
-  const bpp = colorType === 6 ? 4 : 3;
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 1;
   const stride = width * bpp;
   const expectedLength = height * (1 + stride);
   if (inflated.length < expectedLength) {
     return null;
   }
 
-  const outPixels = new Uint8Array(width * height * 3);
-  let inPos = 0;
-  let outPos = 0;
-  let prevRow = new Uint8Array(stride);
-  let currRow = new Uint8Array(stride);
-
   for (let row = 0; row < height; row++) {
-    const filterType = inflated[inPos++]!;
+    const rowHeaderPos = row * (1 + stride);
+    const filterType = inflated[rowHeaderPos]!;
+    const inPos = rowHeaderPos + 1;
+    const outPos = row * stride;
+    const prevPos = (row - 1) * stride;
 
-    for (let x = 0; x < stride; x++) {
-      const val = inflated[inPos + x]!;
-      const a = x >= bpp ? currRow[x - bpp]! : 0;
-      const b = prevRow[x]!;
-      const c = x >= bpp ? prevRow[x - bpp]! : 0;
-
-      let filt: number;
-      switch (filterType) {
-        case 0: // None
-          filt = val;
-          break;
-        case 1: // Sub
-          filt = val + a;
-          break;
-        case 2: // Up
-          filt = val + b;
-          break;
-        case 3: // Average
-          filt = val + ((a + b) >> 1);
-          break;
-        case 4: // Paeth
-          filt = val + paethPredictor(a, b, c);
-          break;
-        default:
-          return null;
-      }
-      currRow[x] = filt & 0xff;
+    switch (filterType) {
+      case 0: // None — safe non-overlapping or left-shift copy
+        inflated.copyWithin(outPos, inPos, inPos + stride);
+        break;
+      case 1: // Sub
+        for (let x = 0; x < stride; x++) {
+          const a = x >= bpp ? inflated[outPos + x - bpp]! : 0;
+          inflated[outPos + x] = (inflated[inPos + x]! + a) & 0xff;
+        }
+        break;
+      case 2: // Up
+        if (row === 0) {
+          inflated.copyWithin(outPos, inPos, inPos + stride);
+        } else {
+          for (let x = 0; x < stride; x++) {
+            inflated[outPos + x] =
+              (inflated[inPos + x]! + inflated[prevPos + x]!) & 0xff;
+          }
+        }
+        break;
+      case 3: // Average
+        for (let x = 0; x < stride; x++) {
+          const a = x >= bpp ? inflated[outPos + x - bpp]! : 0;
+          const b = row > 0 ? inflated[prevPos + x]! : 0;
+          inflated[outPos + x] = (inflated[inPos + x]! + ((a + b) >> 1)) & 0xff;
+        }
+        break;
+      case 4: // Paeth
+        for (let x = 0; x < stride; x++) {
+          const a = x >= bpp ? inflated[outPos + x - bpp]! : 0;
+          const b = row > 0 ? inflated[prevPos + x]! : 0;
+          const c = row > 0 && x >= bpp ? inflated[prevPos + x - bpp]! : 0;
+          inflated[outPos + x] =
+            (inflated[inPos + x]! + paethPredictor(a, b, c)) & 0xff;
+        }
+        break;
+      default:
+        return null;
     }
-    inPos += stride;
-
-    if (colorType === 2) {
-      // Direct copy for RGB
-      outPixels.set(currRow, outPos);
-      outPos += stride;
-    } else {
-      // RGBA: strip alpha channel
-      for (let x = 0; x < stride; x += 4) {
-        outPixels[outPos++] = currRow[x]!;
-        outPixels[outPos++] = currRow[x + 1]!;
-        outPixels[outPos++] = currRow[x + 2]!;
-      }
-    }
-
-    const tmp = prevRow;
-    prevRow = currRow;
-    currRow = tmp;
   }
 
-  return outPixels;
+  return inflated.subarray(0, height * stride);
 }
 
 /**
  * Extracts and defilters pixel bytes from a PNG's IDAT chunks.
  */
-function defilterPngIdat(pngData: Uint8Array): Uint8Array | null {
+function defilterPngIdat(pngData: Uint8Array): {
+  pixels: Uint8Array;
+  colorType: number;
+} | null {
   const parsed = parsePngIdatHeader(pngData);
   if (!parsed) return null;
 
   let inflated: Uint8Array;
   try {
-    inflated = zlib.inflateSync(parsed.compressedIdat);
+    inflated = zlib.inflateSync(parsed.compressedIdat, {
+      maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES,
+    });
   } catch (_) {
     return null;
   }
 
-  return defilterInflatedPixels(
+  const pixels = defilterInflatedPixelsInPlace(
     inflated,
     parsed.width,
     parsed.height,
     parsed.colorType,
   );
+  return pixels ? { pixels, colorType: parsed.colorType } : null;
 }
 
-async function defilterPngIdatAsync(
-  pngData: Uint8Array,
-): Promise<Uint8Array | null> {
+async function defilterPngIdatAsync(pngData: Uint8Array): Promise<{
+  pixels: Uint8Array;
+  colorType: number;
+} | null> {
   const parsed = parsePngIdatHeader(pngData);
   if (!parsed) return null;
 
   let inflated: Uint8Array;
   try {
-    inflated = new Uint8Array(await inflateAsync(parsed.compressedIdat));
+    inflated = new Uint8Array(
+      await inflateAsync(parsed.compressedIdat, {
+        maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES,
+      }),
+    );
   } catch (_) {
     return null;
   }
 
-  return defilterInflatedPixels(
+  const pixels = defilterInflatedPixelsInPlace(
     inflated,
     parsed.width,
     parsed.height,
     parsed.colorType,
   );
+  return pixels ? { pixels, colorType: parsed.colorType } : null;
+}
+
+function parseKwp1Payload(
+  pixels: Uint8Array | null,
+): { payload: Uint8Array; gzipped: boolean } | null {
+  if (!pixels || pixels.length < 10) return null;
+  if (!startsWithBytes(pixels, MARKER_KWP1)) return null;
+  const payloadLen = readUInt32BE(pixels, 4);
+  if (payloadLen <= 0 || 8 + payloadLen > pixels.length) return null;
+
+  const payload = pixels.subarray(8, 8 + payloadLen);
+  const direct = extractPlayableMedia(payload);
+  if (direct) {
+    return { payload: direct, gzipped: false };
+  }
+  if (payload.length >= 2 && payload[0] === 0x1f && payload[1] === 0x8b) {
+    return { payload, gzipped: true };
+  }
+  return null;
 }
 
 function parseTikTikPxHeader(pixels: Uint8Array | null): Uint8Array | null {
   if (!pixels || pixels.length < 12) return null;
-  for (let i = 0; i < 8; i++) {
-    if (pixels[i] !== MARKER_TIKTIKPX[i]) return null;
-  }
+  if (!startsWithBytes(pixels, MARKER_TIKTIKPX)) return null;
   const payloadLen = readUInt32BE(pixels, 8);
   if (payloadLen <= 0 || 12 + payloadLen > pixels.length) return null;
   const payload = pixels.subarray(12, 12 + payloadLen);
@@ -388,45 +558,131 @@ function parseTikTikPxHeader(pixels: Uint8Array | null): Uint8Array | null {
 }
 
 /**
- * Extracts payload packed via TIKTIKPX inside PNG IDAT pixels.
+ * Resolves the active pixel stream for marker parsing: for RGBA (`colorType === 6`),
+ * checks direct 4-channel markers first, otherwise strips alpha in-place when
+ * 3-channel RGB packing (`KWP1` / `TIKTIKPX`) is detected.
  */
-function extractTikTikPx(pngData: Uint8Array): Uint8Array | null {
-  const payload = parseTikTikPxHeader(defilterPngIdat(pngData));
-  if (!payload) return null;
-
-  try {
-    const decompressed = zlib.gunzipSync(payload);
-    if (isMpegTsStream(decompressed, 0)) {
-      return trimToTsPackets(decompressed);
+function preparePngPixelPayloadBytes(
+  pixels: Uint8Array,
+  colorType: number,
+): Uint8Array {
+  if (colorType !== 6 || pixels.length < 16) {
+    return pixels;
+  }
+  if (
+    startsWithBytes(pixels, MARKER_KWP1) ||
+    startsWithBytes(pixels, MARKER_TIKTIKPX)
+  ) {
+    return pixels;
+  }
+  // Peek first 12 RGB bytes across the first 4 RGBA pixels
+  const rgbHead = new Uint8Array(12);
+  for (let p = 0; p < 4; p++) {
+    const src = p * 4;
+    const dst = p * 3;
+    rgbHead[dst] = pixels[src]!;
+    rgbHead[dst + 1] = pixels[src + 1]!;
+    rgbHead[dst + 2] = pixels[src + 2]!;
+  }
+  if (
+    startsWithBytes(rgbHead, MARKER_KWP1) ||
+    startsWithBytes(rgbHead, MARKER_TIKTIKPX)
+  ) {
+    let outPos = 0;
+    for (let i = 0; i + 3 < pixels.length; i += 4) {
+      pixels[outPos++] = pixels[i]!;
+      pixels[outPos++] = pixels[i + 1]!;
+      pixels[outPos++] = pixels[i + 2]!;
     }
-  } catch (_) {}
+    return pixels.subarray(0, outPos);
+  }
+  return pixels;
+}
 
+function classifyPixelPayload(pixels: Uint8Array): {
+  direct?: Uint8Array;
+  gzipped?: Uint8Array;
+} | null {
+  const kwp1 = parseKwp1Payload(pixels);
+  if (kwp1) {
+    return kwp1.gzipped ? { gzipped: kwp1.payload } : { direct: kwp1.payload };
+  }
+  const tikTikPx = parseTikTikPxHeader(pixels);
+  if (tikTikPx) {
+    return { gzipped: tikTikPx };
+  }
   return null;
 }
 
-async function extractTikTikPxAsync(
+/**
+ * Extracts KWP1 or TIKTIKPX MPEG-TS/fMP4 payloads from defiltered PNG IDAT pixels
+ * using a single inflate+in-place-defilter pass.
+ */
+function extractPngPixelPayload(pngData: Uint8Array): Uint8Array | null {
+  const defiltered = defilterPngIdat(pngData);
+  if (!defiltered) return null;
+
+  const pixels = preparePngPixelPayloadBytes(
+    defiltered.pixels,
+    defiltered.colorType,
+  );
+  const classified = classifyPixelPayload(pixels);
+  if (!classified) return null;
+  if (classified.direct) return classified.direct;
+  if (classified.gzipped) {
+    try {
+      const decompressed = zlib.gunzipSync(classified.gzipped, {
+        maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES,
+      });
+      return extractPlayableMedia(decompressed);
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function extractPngPixelPayloadAsync(
   pngData: Uint8Array,
 ): Promise<Uint8Array | null> {
-  const payload = parseTikTikPxHeader(await defilterPngIdatAsync(pngData));
-  if (!payload) return null;
+  const defiltered = await defilterPngIdatAsync(pngData);
+  if (!defiltered) return null;
 
-  try {
-    const decompressed = new Uint8Array(await gunzipAsync(payload));
-    if (isMpegTsStream(decompressed, 0)) {
-      return trimToTsPackets(decompressed);
-    }
-  } catch (_) {}
-
+  const pixels = preparePngPixelPayloadBytes(
+    defiltered.pixels,
+    defiltered.colorType,
+  );
+  const classified = classifyPixelPayload(pixels);
+  if (!classified) return null;
+  if (classified.direct) return classified.direct;
+  if (classified.gzipped) {
+    try {
+      const decompressed = new Uint8Array(
+        await gunzipAsync(classified.gzipped, {
+          maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES,
+        }),
+      );
+      return extractPlayableMedia(decompressed);
+    } catch (_) {}
+  }
   return null;
 }
 
-function parsePngITXtEntries(
-  pngData: Uint8Array,
-): Array<{ compFlag: number; textBytes: Uint8Array }> {
+type PngTextTag = "iTXt" | "zTXt" | "tEXt";
+
+interface PngTextEntry {
+  tag: PngTextTag;
+  keyword: string;
+  compFlag: number;
+  textBytes: Uint8Array;
+}
+
+const PNG_TEXT_TAGS: readonly PngTextTag[] = ["iTXt", "zTXt", "tEXt"];
+const latin1Decoder = new TextDecoder("latin1");
+
+function parsePngTextEntries(pngData: Uint8Array): PngTextEntry[] {
   if (!isPng(pngData) || pngData.length < 16) return [];
 
   let offset = 8;
-  const entries: Array<{ compFlag: number; textBytes: Uint8Array }> = [];
+  const entries: PngTextEntry[] = [];
 
   while (offset + 8 <= pngData.length) {
     const size = readUInt32BE(pngData, offset);
@@ -439,23 +695,38 @@ function parsePngITXtEntries(
       pngData[offset + 7]!,
     );
 
-    if (tag === "iTXt") {
+    if (tag === "iTXt" || tag === "zTXt" || tag === "tEXt") {
       const payload = pngData.subarray(offset + 8, offset + 8 + size);
-      // Format: keyword (null-terminated), compFlag (1), compMethod (1),
-      // langTag (null-terminated), transKeyword (null-terminated), text
       let p = 0;
       while (p < payload.length && payload[p] !== 0) p++;
-      p++; // Skip null byte
-      if (p + 2 <= payload.length) {
-        const compFlag = payload[p++]!;
-        p++; // Skip compMethod
-        while (p < payload.length && payload[p] !== 0) p++;
-        p++; // Skip null byte for langTag
-        while (p < payload.length && payload[p] !== 0) p++;
-        p++; // Skip null byte for transKeyword
+      if (p < payload.length) {
+        const keyword = latin1Decoder.decode(payload.subarray(0, p));
+        p++; // Skip null byte
 
-        entries.push({ compFlag, textBytes: payload.subarray(p) });
+        if (tag === "iTXt") {
+          // Format: keyword\0, compFlag(1), compMethod(1), langTag\0, transKeyword\0, text
+          if (p + 2 <= payload.length) {
+            const compFlag = payload[p++]!;
+            p++; // Skip compMethod
+            while (p < payload.length && payload[p] !== 0) p++;
+            if (p < payload.length) p++;
+            while (p < payload.length && payload[p] !== 0) p++;
+            if (p < payload.length) p++;
+            entries.push({ tag, keyword, compFlag, textBytes: payload.subarray(p) });
+          }
+        } else if (tag === "zTXt") {
+          // Format: keyword\0, compMethod(1), compressed text
+          if (p + 1 <= payload.length) {
+            p++; // Skip compMethod
+            entries.push({ tag, keyword, compFlag: 1, textBytes: payload.subarray(p) });
+          }
+        } else {
+          // Format: keyword\0, uncompressed text
+          entries.push({ tag, keyword, compFlag: 0, textBytes: payload.subarray(p) });
+        }
       }
+    } else if (tag === "IEND") {
+      break;
     }
 
     offset += 12 + size; // 4 (len) + 4 (type) + size + 4 (crc)
@@ -464,7 +735,7 @@ function parsePngITXtEntries(
   return entries;
 }
 
-function finalizeITXtParts(
+function finalizeTextParts(
   parts: Uint8Array[],
   totalPartsLength: number,
 ): Uint8Array | null {
@@ -480,22 +751,23 @@ function finalizeITXtParts(
       cur += part.length;
     }
 
-    // Combined payload may be raw MPEG-TS or Base64-encoded MPEG-TS
-    if (isMpegTsStream(combined, 0)) {
-      return trimToTsPackets(combined);
+    // Combined payload may be raw MPEG-TS/fMP4 or Base64-encoded MPEG-TS/fMP4
+    const directMedia = extractPlayableMedia(combined);
+    if (directMedia) {
+      return directMedia;
     }
 
-    // Attempt Base64 decoding
     const base64String = new TextDecoder().decode(combined);
-    const decodedTs = Buffer.from(base64String, "base64");
-    if (decodedTs.length >= TS_PACKET_SIZE) {
-      const tsArray = new Uint8Array(
-        decodedTs.buffer,
-        decodedTs.byteOffset,
-        decodedTs.byteLength,
+    const decoded = Buffer.from(base64String, "base64");
+    if (decoded.length >= 8) {
+      const mediaArray = new Uint8Array(
+        decoded.buffer,
+        decoded.byteOffset,
+        decoded.byteLength,
       );
-      if (isMpegTsStream(tsArray, 0)) {
-        return trimToTsPackets(tsArray);
+      const media = extractPlayableMedia(mediaArray);
+      if (media) {
+        return media;
       }
     }
   } catch (_) {}
@@ -503,66 +775,138 @@ function finalizeITXtParts(
   return null;
 }
 
-/**
- * Extracts MPEG-TS segments disguised in PNG compressed international text chunks (iTXt).
- * Seen on Matchora / TikTok CDN repackers where TS packets are base64-encoded, zlib-compressed,
- * and chunked into sequential `iTXt` metadata records (e.g. payload-0001 ... payload-0NNN).
- */
-function unwrapPngITXt(pngData: Uint8Array): Uint8Array | null {
-  const entries = parsePngITXtEntries(pngData);
-  if (entries.length === 0) return null;
+function resolveTextGroupCandidates(
+  resolvedParts: Array<{ keyword: string; bytes: Uint8Array }>,
+): Uint8Array | null {
+  if (resolvedParts.length === 0) return null;
 
-  const parts: Uint8Array[] = [];
-  let totalPartsLength = 0;
-  for (const entry of entries) {
-    if (entry.compFlag === 1) {
-      try {
-        const decompressed = zlib.inflateSync(entry.textBytes);
-        parts.push(decompressed);
-        totalPartsLength += decompressed.length;
-      } catch (_) {}
-    } else {
-      parts.push(entry.textBytes);
-      totalPartsLength += entry.textBytes.length;
+  // 1. Try concatenating all parts of the same PNG chunk tag
+  let totalLen = 0;
+  const allBytes: Uint8Array[] = [];
+  for (const item of resolvedParts) {
+    allBytes.push(item.bytes);
+    totalLen += item.bytes.length;
+  }
+  const fullGroup = finalizeTextParts(allBytes, totalLen);
+  if (fullGroup) return fullGroup;
+
+  // 2. If benign metadata entries share the same tag, isolate sequential keyword prefixes
+  //    (e.g. "payload-0001" + "payload-0002" -> "payload") so unrelated metadata cannot corrupt Base64.
+  const byBaseKeyword = new Map<string, { parts: Uint8Array[]; total: number }>();
+  for (const item of resolvedParts) {
+    const base = item.keyword.replace(/[-_.\s]*\d+$/, "").toLowerCase();
+    let bucket = byBaseKeyword.get(base);
+    if (!bucket) {
+      bucket = { parts: [], total: 0 };
+      byBaseKeyword.set(base, bucket);
+    }
+    bucket.parts.push(item.bytes);
+    bucket.total += item.bytes.length;
+  }
+  if (byBaseKeyword.size > 1) {
+    for (const bucket of byBaseKeyword.values()) {
+      const grouped = finalizeTextParts(bucket.parts, bucket.total);
+      if (grouped) return grouped;
     }
   }
 
-  return finalizeITXtParts(parts, totalPartsLength);
+  // 3. Last resort within this tag: check single entries individually
+  if (resolvedParts.length > 1) {
+    for (const item of resolvedParts) {
+      const single = finalizeTextParts([item.bytes], item.bytes.length);
+      if (single) return single;
+    }
+  }
+
+  return null;
 }
 
-async function unwrapPngITXtAsync(
-  pngData: Uint8Array,
-): Promise<Uint8Array | null> {
-  const entries = parsePngITXtEntries(pngData);
+/**
+ * Extracts MPEG-TS / fMP4 segments disguised in PNG text chunks (`iTXt`, `zTXt`, `tEXt`),
+ * isolated by chunk type and keyword family so normal image metadata never corrupts payloads.
+ */
+function unwrapPngTextChunks(pngData: Uint8Array): Uint8Array | null {
+  const entries = parsePngTextEntries(pngData);
   if (entries.length === 0) return null;
 
-  const parts = await Promise.all(
-    entries.map(async (entry) => {
+  for (const tag of PNG_TEXT_TAGS) {
+    const tagEntries = entries.filter((e) => e.tag === tag);
+    if (tagEntries.length === 0) continue;
+
+    const resolvedParts: Array<{ keyword: string; bytes: Uint8Array }> = [];
+    let cumulativeBytes = 0;
+    for (const entry of tagEntries) {
+      let bytes: Uint8Array | null = entry.textBytes;
       if (entry.compFlag === 1) {
         try {
-          return new Uint8Array(await inflateAsync(entry.textBytes));
+          bytes = zlib.inflateSync(entry.textBytes, {
+            maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES,
+          });
         } catch (_) {
-          return null;
+          bytes = null;
         }
       }
-      return entry.textBytes;
-    }),
-  );
-
-  const validParts: Uint8Array[] = [];
-  let totalPartsLength = 0;
-  for (const part of parts) {
-    if (part && part.length > 0) {
-      validParts.push(part);
-      totalPartsLength += part.length;
+      if (bytes && bytes.length > 0) {
+        cumulativeBytes += bytes.length;
+        if (cumulativeBytes > MAX_UNWRAP_OUTPUT_BYTES) break;
+        resolvedParts.push({ keyword: entry.keyword, bytes });
+      }
     }
+
+    const media = resolveTextGroupCandidates(resolvedParts);
+    if (media) return media;
   }
 
-  return finalizeITXtParts(validParts, totalPartsLength);
+  return null;
+}
+
+async function unwrapPngTextChunksAsync(
+  pngData: Uint8Array,
+): Promise<Uint8Array | null> {
+  const entries = parsePngTextEntries(pngData);
+  if (entries.length === 0) return null;
+
+  for (const tag of PNG_TEXT_TAGS) {
+    const tagEntries = entries.filter((e) => e.tag === tag);
+    if (tagEntries.length === 0) continue;
+
+    const decoded = await Promise.all(
+      tagEntries.map(async (entry) => {
+        if (entry.compFlag === 1) {
+          try {
+            const bytes = new Uint8Array(
+              await inflateAsync(entry.textBytes, {
+                maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES,
+              }),
+            );
+            return { keyword: entry.keyword, bytes };
+          } catch (_) {
+            return null;
+          }
+        }
+        return { keyword: entry.keyword, bytes: entry.textBytes };
+      }),
+    );
+
+    const resolvedParts: Array<{ keyword: string; bytes: Uint8Array }> = [];
+    let cumulativeBytes = 0;
+    for (const item of decoded) {
+      if (item && item.bytes.length > 0) {
+        cumulativeBytes += item.bytes.length;
+        if (cumulativeBytes > MAX_UNWRAP_OUTPUT_BYTES) break;
+        resolvedParts.push(item);
+      }
+    }
+
+    const media = resolveTextGroupCandidates(resolvedParts);
+    if (media) return media;
+  }
+
+  return null;
 }
 
 /**
- * Unwraps MPEG-TS embedded in WebP chunks.
+ * Unwraps MPEG-TS or fMP4 embedded in WebP non-pixel chunks (`EXIF`, `XMP `, `ICCP`, custom tags).
  */
 function unwrapWebP(data: Uint8Array): Uint8Array | null {
   if (!isWebP(data) || data.length < 16) return null;
@@ -580,11 +924,10 @@ function unwrapWebP(data: Uint8Array): Uint8Array | null {
 
     if (offset + size > data.length) return null;
 
-    if (tag.toUpperCase() === "EXIF") {
+    if (!WEBP_SKIP_CHUNKS.has(tag)) {
       const payload = data.subarray(offset, offset + size);
-      if (isMpegTsStream(payload, 0)) {
-        return trimToTsPackets(payload);
-      }
+      const media = extractFromExifOrRaw(payload);
+      if (media) return media;
     }
 
     offset += size + (size & 1); // Pad to even byte boundary
@@ -593,8 +936,231 @@ function unwrapWebP(data: Uint8Array): Uint8Array | null {
   return null;
 }
 
+/**
+ * Unwraps MPEG-TS or fMP4 hidden inside JPEG `COM` (`FF FE`) or `APP1..APP15` (`FF E1..EF`) segments.
+ */
+function unwrapJpeg(data: Uint8Array): Uint8Array | null {
+  if (!isJpeg(data) || data.length < 6) return null;
+
+  let pos = 2;
+  while (pos + 1 < data.length) {
+    while (pos < data.length && data[pos] !== 0xff) pos++;
+    while (pos < data.length && data[pos] === 0xff) pos++;
+    if (pos >= data.length) break;
+
+    const marker = data[pos++]!;
+    if (marker === 0x00) continue;
+    if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS (scan data starts)
+    if ((marker >= 0xd0 && marker <= 0xd8) || marker === 0x01) continue;
+
+    if (pos + 2 > data.length) break;
+    const segLen = (data[pos]! << 8) | data[pos + 1]!;
+    if (segLen < 2 || pos + segLen > data.length) break;
+
+    if (marker === 0xfe || (marker >= 0xe1 && marker <= 0xef)) {
+      const payload = data.subarray(pos + 2, pos + segLen);
+      const media = extractFromExifOrRaw(payload);
+      if (media) return media;
+    }
+    pos += segLen;
+  }
+
+  return null;
+}
+
+/**
+ * Returns the byte offset immediately after PNG `IEND` so trailing polyglot
+ * payloads can still be scanned without false-matching inside compressed `IDAT` data.
+ * If `IEND` is missing or chunks are malformed/truncated, returns `data.length`.
+ */
+function findPngEndOffset(data: Uint8Array): number {
+  if (!isPng(data)) return 0;
+  let offset = 8;
+  while (offset + 12 <= data.length) {
+    const size = readUInt32BE(data, offset);
+    const next = offset + 12 + size;
+    if (next > data.length) {
+      return data.length;
+    }
+    const isIend =
+      data[offset + 4] === 0x49 &&
+      data[offset + 5] === 0x45 &&
+      data[offset + 6] === 0x4e &&
+      data[offset + 7] === 0x44;
+    offset = next;
+    if (isIend) {
+      return offset;
+    }
+  }
+  return data.length;
+}
+
+/**
+ * Returns the byte offset immediately after the RIFF/WebP container so Step-5
+ * raw TS/fMP4 scanning only inspects trailing polyglot bytes.
+ */
+function findWebPEndOffset(data: Uint8Array): number {
+  if (!isWebP(data) || data.length < 12) return 0;
+  return Math.min(data.length, 8 + readUInt32LE(data, 4));
+}
+
+/**
+ * Returns the byte offset immediately after a JPEG's final `FF D9` EOI marker,
+ * walking APPn/DQT/SOF headers up to SOS (`FF DA`) first so embedded thumbnail
+ * `FF D9` bytes in EXIF cannot cause premature truncation.
+ */
+function findJpegEndOffset(data: Uint8Array): number {
+  if (!isJpeg(data)) return 0;
+  let pos = 2;
+  let afterSosHeader = -1;
+
+  while (pos + 1 < data.length) {
+    while (pos < data.length && data[pos] !== 0xff) pos++;
+    while (pos < data.length && data[pos] === 0xff) pos++;
+    if (pos >= data.length) return data.length;
+
+    const marker = data[pos++]!;
+    if (marker === 0x00) continue;
+    if (marker === 0xd9) return pos;
+    if ((marker >= 0xd0 && marker <= 0xd8) || marker === 0x01) continue;
+
+    if (pos + 2 > data.length) return data.length;
+    const segLen = (data[pos]! << 8) | data[pos + 1]!;
+    if (segLen < 2 || pos + segLen > data.length) return data.length;
+
+    if (marker === 0xda) {
+      afterSosHeader = pos + segLen;
+      break;
+    }
+    pos += segLen;
+  }
+
+  if (afterSosHeader < 0) return data.length;
+  for (let i = afterSosHeader; i + 1 < data.length; i++) {
+    if (data[i] === 0xff && data[i + 1] === 0xd9) {
+      return i + 2;
+    }
+  }
+  return data.length;
+}
+
+/**
+ * Returns the byte offset immediately after a GIF container (`0x3B` trailer),
+ * or `6` when a bare 6-byte `GIF87a`/`GIF89a` magic prefix wraps media directly.
+ */
+function findGifEndOffset(data: Uint8Array): number {
+  if (!isGif(data)) return 0;
+  if (extractPlayableMedia(data.subarray(6))) {
+    return 6;
+  }
+  if (data.length < 14) return data.length;
+
+  let pos = 13;
+  const packedGct = data[10]!;
+  if ((packedGct & 0x80) !== 0) {
+    pos += 3 * (1 << ((packedGct & 0x07) + 1));
+  }
+
+  while (pos < data.length) {
+    const block = data[pos++]!;
+    if (block === 0x3b) {
+      return pos;
+    }
+    if (block === 0x21) {
+      if (pos >= data.length) return data.length;
+      pos++; // Extension label
+      while (pos < data.length) {
+        const subLen = data[pos++]!;
+        if (subLen === 0) break;
+        pos += subLen;
+      }
+    } else if (block === 0x2c) {
+      if (pos + 9 > data.length) return data.length;
+      const packedLct = data[pos + 8]!;
+      pos += 9;
+      if ((packedLct & 0x80) !== 0) {
+        pos += 3 * (1 << ((packedLct & 0x07) + 1));
+      }
+      if (pos >= data.length) return data.length;
+      pos++; // LZW minimum code size
+      while (pos < data.length) {
+        const subLen = data[pos++]!;
+        if (subLen === 0) break;
+        pos += subLen;
+      }
+    } else {
+      return data.length;
+    }
+  }
+
+  return data.length;
+}
+
+/**
+ * Returns the byte offset after a BMP container using its LE file size header,
+ * or `2` when a bare `BM` prefix wraps media directly.
+ */
+function findBmpEndOffset(data: Uint8Array): number {
+  if (!isBmp(data)) return 0;
+  if (extractPlayableMedia(data.subarray(2))) {
+    return 2;
+  }
+  const fileSize = readUInt32LE(data, 2);
+  if (fileSize >= 14 && fileSize <= data.length) {
+    return fileSize;
+  }
+  return data.length;
+}
+
+function getContainerEndOffset(data: Uint8Array): number {
+  if (isPng(data)) return findPngEndOffset(data);
+  if (isWebP(data)) return findWebPEndOffset(data);
+  if (isJpeg(data)) return findJpegEndOffset(data);
+  if (isGif(data)) return findGifEndOffset(data);
+  if (isBmp(data)) return findBmpEndOffset(data);
+  if (isGzip(data) || isZstd(data)) return data.length;
+  return 0;
+}
+
+function hasPaddedTsPrefix(
+  data: Uint8Array,
+  maxPrefix: number = MAX_PREFIX_SCAN_BYTES,
+): boolean {
+  const limit = Math.min(maxPrefix, data.length - TS_PACKET_SIZE * 2);
+  for (let i = 1; i <= limit; i++) {
+    if (isMpegTsStreamStrict(data, i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function unwrapSyncCommon(data: Uint8Array): Uint8Array | null {
+  const rawIdx = indexOfSubarray(data, MARKER_TIKTIKRAW);
+  if (rawIdx >= 0) {
+    const media = extractPlayableMedia(data.subarray(rawIdx + MARKER_TIKTIKRAW.length));
+    if (media) return media;
+  }
+
+  const scanStart = getContainerEndOffset(data);
+  if (scanStart > 0 && scanStart < data.length) {
+    const tailMedia = extractPlayableMedia(data.subarray(scanStart));
+    if (tailMedia) return tailMedia;
+  }
+
+  const minStrictBytes = TS_PACKET_SIZE * 2;
+  if (data.length - scanStart >= minStrictBytes) {
+    for (let i = scanStart; i + minStrictBytes <= data.length; i++) {
+      if (isMpegTsStreamStrict(data, i)) {
+        return trimToTsPackets(data.subarray(i));
+      }
+    }
+  }
+  return null;
+}
+
 export const DISGUISED_SEGMENT_REGEX =
-  /(?:tiktok-obj|~tplv-|\.(?:image|png|webp|jpg|jpeg)(?:$|\?))/i;
+  /(?:tiktok-obj|~tplv-|\.(?:image|png|webp|jpg|jpeg|gif|bmp|ico|avif)(?:$|\?))/i;
 
 /**
  * Checks whether an M3U8 playlist contains media segments disguised as
@@ -614,7 +1180,8 @@ export function hasDisguisedMediaSegments(m3u8Content: string): boolean {
 }
 
 /**
- * Tests whether a chunk likely needs unwrapping (disguised as image or marker-wrapped).
+ * Tests whether a chunk likely needs unwrapping (disguised as image, marker-wrapped,
+ * raw compressed archive, or prefixed with leading garbage bytes before MPEG-TS).
  */
 export function needsUnwrap(data: Uint8Array): boolean {
   if (data.length === 0) return false;
@@ -625,14 +1192,20 @@ export function needsUnwrap(data: Uint8Array): boolean {
   return (
     isPng(data) ||
     isWebP(data) ||
+    isJpeg(data) ||
+    isGif(data) ||
+    isBmp(data) ||
+    isGzip(data) ||
+    isZstd(data) ||
     indexOfSubarray(data, MARKER_TIKTIKRAW) >= 0 ||
-    indexOfSubarray(data, MARKER_TIKTIKTSGZ) >= 0
+    indexOfSubarray(data, MARKER_TIKTIKTSGZ) >= 0 ||
+    hasPaddedTsPrefix(data)
   );
 }
 
 /**
- * Unwraps an obfuscated or disguised chunk into valid MPEG-TS packets.
- * Returns the unwrapped MPEG-TS buffer, or the original data if not obfuscated.
+ * Unwraps an obfuscated or disguised chunk into valid MPEG-TS packets or fMP4 segments.
+ * Returns the unwrapped buffer, or the original data if not obfuscated.
  */
 export function unwrapChunk(data: Uint8Array): Uint8Array {
   if (!needsUnwrap(data)) {
@@ -640,54 +1213,65 @@ export function unwrapChunk(data: Uint8Array): Uint8Array {
   }
 
   try {
-    // 1. Try WebP container
+    // 1. Image containers
     if (isWebP(data)) {
-      const webpTs = unwrapWebP(data);
-      if (webpTs) return webpTs;
+      const webpMedia = unwrapWebP(data);
+      if (webpMedia) return webpMedia;
     }
 
-    // 2. Try PNG container
     if (isPng(data)) {
-      // 2a. Raw TS in PNG chunks (e.g. IDAT or eXIf containing raw TS)
-      const pngChunkTs = unwrapPngChunks(data);
-      if (pngChunkTs) return pngChunkTs;
+      // 1a. Raw TS/fMP4 in PNG chunks (IDAT or eXIf)
+      const pngChunkMedia = unwrapPngChunks(data);
+      if (pngChunkMedia) return pngChunkMedia;
 
-      // 2b. PNG iTXt compressed text chunks (Matchora / Base64-encoded TS)
-      const pngITXtTs = unwrapPngITXt(data);
-      if (pngITXtTs) return pngITXtTs;
+      // 1b. PNG text chunks (`iTXt`, `zTXt`, `tEXt`)
+      const pngTextMedia = unwrapPngTextChunks(data);
+      if (pngTextMedia) return pngTextMedia;
 
-      // 2c. PNG IDAT pixel steganography (TIKTIKPX)
-      const pngPxTs = extractTikTikPx(data);
-      if (pngPxTs) return pngPxTs;
+      // 1c. PNG IDAT pixel steganography (KWP1 / TIKTIKPX)
+      const pngPxMedia = extractPngPixelPayload(data);
+      if (pngPxMedia) return pngPxMedia;
     }
 
-    // 3. Raw marker search (TIKTIKRAW)
-    const rawIdx = indexOfSubarray(data, MARKER_TIKTIKRAW);
-    if (rawIdx >= 0) {
-      const payload = data.subarray(rawIdx + MARKER_TIKTIKRAW.length);
-      if (isMpegTsStream(payload, 0)) {
-        return trimToTsPackets(payload);
+    if (isJpeg(data)) {
+      const jpegMedia = unwrapJpeg(data);
+      if (jpegMedia) return jpegMedia;
+    }
+
+    // 2. Raw compressed payloads disguised as image/binary without Content-Encoding
+    if (isGzip(data)) {
+      try {
+        const media = extractPlayableMedia(
+          zlib.gunzipSync(data, { maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES }),
+        );
+        if (media) return media;
+      } catch (_) {}
+    }
+
+    if (isZstd(data)) {
+      const zstdOut = decompressZstdSync(data);
+      if (zstdOut) {
+        const media = extractPlayableMedia(zstdOut);
+        if (media) return media;
       }
     }
 
-    // 4. Gzip marker search (TIKTIKTSGZ)
+    // 3. Gzip marker search (TIKTIKTSGZ)
     const gzIdx = indexOfSubarray(data, MARKER_TIKTIKTSGZ);
     if (gzIdx >= 0) {
       const payload = data.subarray(gzIdx + MARKER_TIKTIKTSGZ.length);
       try {
-        const decompressed = zlib.gunzipSync(payload);
-        if (isMpegTsStream(decompressed, 0)) {
-          return trimToTsPackets(decompressed);
-        }
+        const decompressed = zlib.gunzipSync(payload, {
+          maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES,
+        });
+        const media = extractPlayableMedia(decompressed);
+        if (media) return media;
       } catch (_) {}
     }
 
-    // 5. Scan for MPEG-TS sync byte repeating at 188-byte intervals
-    for (let i = 0; i + TS_PACKET_SIZE <= data.length; i++) {
-      if (isMpegTsStream(data, i)) {
-        return trimToTsPackets(data.subarray(i));
-      }
-    }
+    // 4 & 5. TIKTIKRAW + container-safe trailing polyglot / padded TS scan
+    const fallbackMedia = unwrapSyncCommon(data);
+    if (fallbackMedia) return fallbackMedia;
   } catch (_) {
     // If unwrapping fails for any reason, return the original data safely
   }
@@ -696,8 +1280,8 @@ export function unwrapChunk(data: Uint8Array): Uint8Array {
 }
 
 /**
- * Async variant of `unwrapChunk` that offloads zlib inflate/gunzip to libuv
- * worker threads so large PNG/gzip chunks do not stall the event loop.
+ * Async variant of `unwrapChunk` that offloads zlib/zstd decompression to libuv
+ * worker threads so large disguised chunks do not stall the event loop.
  */
 export async function unwrapChunkAsync(data: Uint8Array): Promise<Uint8Array> {
   if (!needsUnwrap(data)) {
@@ -706,26 +1290,41 @@ export async function unwrapChunkAsync(data: Uint8Array): Promise<Uint8Array> {
 
   try {
     if (isWebP(data)) {
-      const webpTs = unwrapWebP(data);
-      if (webpTs) return webpTs;
+      const webpMedia = unwrapWebP(data);
+      if (webpMedia) return webpMedia;
     }
 
     if (isPng(data)) {
-      const pngChunkTs = unwrapPngChunks(data);
-      if (pngChunkTs) return pngChunkTs;
+      const pngChunkMedia = unwrapPngChunks(data);
+      if (pngChunkMedia) return pngChunkMedia;
 
-      const pngITXtTs = await unwrapPngITXtAsync(data);
-      if (pngITXtTs) return pngITXtTs;
+      const pngTextMedia = await unwrapPngTextChunksAsync(data);
+      if (pngTextMedia) return pngTextMedia;
 
-      const pngPxTs = await extractTikTikPxAsync(data);
-      if (pngPxTs) return pngPxTs;
+      const pngPxMedia = await extractPngPixelPayloadAsync(data);
+      if (pngPxMedia) return pngPxMedia;
     }
 
-    const rawIdx = indexOfSubarray(data, MARKER_TIKTIKRAW);
-    if (rawIdx >= 0) {
-      const payload = data.subarray(rawIdx + MARKER_TIKTIKRAW.length);
-      if (isMpegTsStream(payload, 0)) {
-        return trimToTsPackets(payload);
+    if (isJpeg(data)) {
+      const jpegMedia = unwrapJpeg(data);
+      if (jpegMedia) return jpegMedia;
+    }
+
+    if (isGzip(data)) {
+      try {
+        const decompressed = new Uint8Array(
+          await gunzipAsync(data, { maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES }),
+        );
+        const media = extractPlayableMedia(decompressed);
+        if (media) return media;
+      } catch (_) {}
+    }
+
+    if (isZstd(data)) {
+      const zstdOut = await decompressZstdAsync(data);
+      if (zstdOut) {
+        const media = extractPlayableMedia(zstdOut);
+        if (media) return media;
       }
     }
 
@@ -733,18 +1332,16 @@ export async function unwrapChunkAsync(data: Uint8Array): Promise<Uint8Array> {
     if (gzIdx >= 0) {
       const payload = data.subarray(gzIdx + MARKER_TIKTIKTSGZ.length);
       try {
-        const decompressed = new Uint8Array(await gunzipAsync(payload));
-        if (isMpegTsStream(decompressed, 0)) {
-          return trimToTsPackets(decompressed);
-        }
+        const decompressed = new Uint8Array(
+          await gunzipAsync(payload, { maxOutputLength: MAX_UNWRAP_OUTPUT_BYTES }),
+        );
+        const media = extractPlayableMedia(decompressed);
+        if (media) return media;
       } catch (_) {}
     }
 
-    for (let i = 0; i + TS_PACKET_SIZE <= data.length; i++) {
-      if (isMpegTsStream(data, i)) {
-        return trimToTsPackets(data.subarray(i));
-      }
-    }
+    const fallbackMedia = unwrapSyncCommon(data);
+    if (fallbackMedia) return fallbackMedia;
   } catch (_) {}
 
   return data;

@@ -2,6 +2,11 @@ import { describe, expect, it, mock } from "bun:test";
 import zlib from "node:zlib";
 import { app, handleScrapeStream } from "../index";
 import { CONFIG } from "../src/config";
+import {
+  clearUnwrappedChunkCache,
+  proxyChunkHandler,
+  UnwrappedChunkCache,
+} from "../src/routes/proxy.route";
 import { scraperEngine } from "../src/scraper/ScraperEngine";
 import { StrmFreeExtractor } from "../src/scraper/extractors/StrmFreeExtractor";
 import { PlaylistHarvesterService } from "../src/services/playlistHarvester.service";
@@ -1019,6 +1024,269 @@ describe("impitFetch & 3-tier TLS impersonation", () => {
         expect(a.name).toBe("AbortError");
       }
     } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("/proxy-chunk OOM guard, coalescing & unwrapped cache", () => {
+  function buildPngWithKwp1Ts(packetCount: number): { png: Uint8Array; ts: Uint8Array } {
+    const ts = new Uint8Array(packetCount * TS_PACKET_SIZE);
+    for (let p = 0; p < packetCount; p++) {
+      const base = p * TS_PACKET_SIZE;
+      ts[base] = TS_SYNC_BYTE;
+      ts[base + 1] = 0x40;
+      ts[base + 2] = p & 0xff;
+      ts[base + 3] = 0x10;
+    }
+    const width = 20;
+    const height = 20;
+    const stride = width * 3;
+    const pixels = new Uint8Array(width * height * 3).fill(0xff);
+    pixels.set(Buffer.from("KWP1"), 0);
+    new DataView(pixels.buffer).setUint32(4, ts.length);
+    pixels.set(ts, 8);
+    const filtered = new Uint8Array(height * (1 + stride));
+    for (let r = 0; r < height; r++) {
+      filtered[r * (1 + stride)] = 0;
+      filtered.set(pixels.subarray(r * stride, (r + 1) * stride), r * (1 + stride) + 1);
+    }
+    const mk = (t: string, d: Uint8Array) => {
+      const b = new Uint8Array(12 + d.length);
+      new DataView(b.buffer).setUint32(0, d.length);
+      for (let i = 0; i < 4; i++) b[4 + i] = t.charCodeAt(i);
+      b.set(d, 8);
+      return b;
+    };
+    const ihdr = new Uint8Array(13);
+    new DataView(ihdr.buffer).setUint32(0, width);
+    new DataView(ihdr.buffer).setUint32(4, height);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const png = new Uint8Array(
+      Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        mk("IHDR", ihdr),
+        mk("IDAT", new Uint8Array(zlib.deflateSync(filtered))),
+        mk("IEND", new Uint8Array(0)),
+      ]),
+    );
+    return { png, ts };
+  }
+
+  it("streams valid MPEG-TS zero-buffer and enforces 25MB OOM cap even when unwrap=1 without Content-Length", async () => {
+    clearUnwrappedChunkCache();
+    // 1. Chunked MPEG-TS stream (no Content-Length) with ?unwrap=1
+    const tsPayload = new Uint8Array(4 * TS_PACKET_SIZE);
+    for (let p = 0; p < 4; p++) tsPayload[p * TS_PACKET_SIZE] = TS_SYNC_BYTE;
+
+    // 2. Chunked 26 MB zero stream (exceeds 25 MB MAX_UNWRAP_BYTES, no Content-Length)
+    const hugeChunk = new Uint8Array(1024 * 1024); // 1 MB reused slab
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const pathname = new URL(req.url).pathname;
+        if (pathname === "/already-ts.image") {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                c.enqueue(tsPayload.subarray(0, 100));
+                c.enqueue(tsPayload.subarray(100));
+                c.close();
+              },
+            }),
+            { headers: { "Content-Type": "image/png" } },
+          );
+        }
+        let sent = 0;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (sent >= 26) {
+                c.close();
+                return;
+              }
+              sent++;
+              c.enqueue(hugeChunk);
+            },
+          }),
+          { headers: { "Content-Type": "image/png" } },
+        );
+      },
+    });
+
+    try {
+      const tsRes = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.ts?url=${encodeURIComponent(`http://localhost:${server.port}/already-ts.image`)}&unwrap=1`,
+        ),
+      );
+      expect(tsRes.status).toBe(200);
+      const tsOut = new Uint8Array(await tsRes.arrayBuffer());
+      expect(Buffer.from(tsOut).equals(Buffer.from(tsPayload))).toBe(true);
+
+      const hugeRes = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.ts?url=${encodeURIComponent(`http://localhost:${server.port}/huge.image`)}&unwrap=1`,
+        ),
+      );
+      expect(hugeRes.status).toBe(200);
+      const hugeBuf = new Uint8Array(await hugeRes.arrayBuffer());
+      expect(hugeBuf.byteLength).toBe(26 * 1024 * 1024);
+    } finally {
+      clearUnwrappedChunkCache();
+      server.stop(true);
+    }
+  });
+
+  it("coalesces concurrent KWP1 requests, serves short TTL cache hits, and isolates caller abort", async () => {
+    clearUnwrappedChunkCache();
+    const { png, ts } = buildPngWithKwp1Ts(4);
+    let hits = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch() {
+        hits++;
+        await Bun.sleep(45);
+        return new Response(png as BodyInit, {
+          headers: {
+            "Content-Type": "image/png",
+            "Content-Length": String(png.byteLength),
+          },
+        });
+      },
+    });
+
+    try {
+      const chunkUrl = `http://localhost:${server.port}/live~tplv-tiktokx-origin.image`;
+      const makeReq = (signal?: AbortSignal) =>
+        proxyChunkHandler(
+          { url: chunkUrl, unwrap: "1" },
+          new Request(
+            `http://localhost:5005/proxy-chunk/segment.ts?url=${encodeURIComponent(chunkUrl)}&unwrap=1`,
+            signal ? { signal } : undefined,
+          ),
+        );
+
+      // 4 concurrent requests + 1 aborted caller -> upstream fetched ONCE
+      const abortCtrl = new AbortController();
+      setTimeout(() => abortCtrl.abort(new DOMException("Aborted", "AbortError")), 15);
+
+      const [r1, r2, r3, r4, rAborted] = await Promise.all([
+        makeReq(),
+        makeReq(),
+        makeReq(),
+        makeReq(),
+        makeReq(abortCtrl.signal),
+      ]);
+
+      expect(hits).toBe(1);
+      expect(rAborted.status).toBe(499);
+      for (const res of [r1, r2, r3, r4]) {
+        expect(res.status).toBe(200);
+        expect(res.headers.get("Content-Type")).toBe("video/mp2t");
+        const buf = new Uint8Array(await res.arrayBuffer());
+        expect(Buffer.from(buf).equals(Buffer.from(ts))).toBe(true);
+      }
+
+      // Subsequent request within 15s TTL hits unwrapped cache with zero upstream fetches
+      const r5 = await makeReq();
+      expect(hits).toBe(1);
+      expect(r5.status).toBe(200);
+      expect(Buffer.from(new Uint8Array(await r5.arrayBuffer())).equals(Buffer.from(ts))).toBe(true);
+    } finally {
+      clearUnwrappedChunkCache();
+      server.stop(true);
+    }
+  });
+
+  it("evicts expired cache entries before fresh LRU entries and detaches oversized backing buffers", () => {
+    const cache = new UnwrappedChunkCache(100, 1000, 80);
+
+    // Insert Entry A (fresh, expires at 2000) and Entry B (older? no, A is oldest & fresh, B is newer & expired)
+    const aBytes = new Uint8Array(60).fill(1);
+    const bBytes = new Uint8Array(35).fill(2);
+    cache.set("a", { bytes: aBytes, contentType: "video/mp2t", cacheControl: null }, 1000); // expires 2000
+    cache.set("b", { bytes: bBytes, contentType: "video/mp2t", cacheControl: null }, 500);  // expires 1500
+    // Refresh "b" so "a" is oldest in Map order, then advance clock past b's TTL (1500) but inside a's TTL (2000)
+    // Wait: insert order is a(expires 2000) then b(expires 1500), so "a" IS oldest!
+    // Inserting c(35B) at now=1600 must evict expired "b" instead of fresh oldest "a".
+    const cRawBuf = new Uint8Array(200); // >1.25x backing buffer -> detached to 35B
+    const cSlice = cRawBuf.subarray(0, 35);
+    cSlice.fill(3);
+    cache.set("c", { bytes: cSlice, contentType: "video/mp4", cacheControl: null }, 1600);
+
+    expect(cache.get("b", 1600)).toBeUndefined();
+    expect(cache.get("a", 1600)).toBeDefined();
+    const gotC = cache.get("c", 1600)!;
+    expect(gotC.bytes.byteLength).toBe(35);
+    expect(gotC.bytes.buffer.byteLength).toBe(35);
+    expect(cache.currentBytes).toBe(95);
+  });
+
+  it("caps coalesced error response bodies and auto-cancels unclaimed passthrough streams", async () => {
+    clearUnwrappedChunkCache();
+    let streamCancelled = false;
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const pathname = new URL(req.url).pathname;
+        if (pathname === "/big-error.image") {
+          return new Response("E".repeat(128 * 1024), {
+            status: 403,
+            headers: { "Content-Type": "text/plain" },
+          });
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            async start(c) {
+              // Send <376 bytes first so readPeekChunks pauses for the second chunk,
+              // then abort fires mid-peek to verify stream cancellation cleanup.
+              const hdr = new Uint8Array(400);
+              hdr[0] = TS_SYNC_BYTE;
+              hdr[TS_PACKET_SIZE] = TS_SYNC_BYTE;
+              c.enqueue(hdr.subarray(0, 200));
+              await Bun.sleep(30);
+              try {
+                c.enqueue(hdr.subarray(200));
+              } catch (_) {}
+            },
+            cancel() {
+              streamCancelled = true;
+            },
+          }),
+          { headers: { "Content-Type": "image/png" } },
+        );
+      },
+    });
+
+    try {
+      const errUrl = `http://localhost:${server.port}/big-error.image`;
+      const errRes = await proxyChunkHandler(
+        { url: errUrl, unwrap: "1" },
+        new Request(`http://localhost:5005/proxy-chunk/segment.ts?url=${encodeURIComponent(errUrl)}&unwrap=1`),
+      );
+      expect(errRes.status).toBe(403);
+      const errBody = new Uint8Array(await errRes.arrayBuffer());
+      expect(errBody.byteLength).toBe(64 * 1024);
+
+      const streamUrl = `http://localhost:${server.port}/slow-ts.image`;
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(new DOMException("Aborted", "AbortError")), 10);
+      const cancelledRes = await proxyChunkHandler(
+        { url: streamUrl, unwrap: "1" },
+        new Request(
+          `http://localhost:5005/proxy-chunk/segment.ts?url=${encodeURIComponent(streamUrl)}&unwrap=1`,
+          { signal: ac.signal },
+        ),
+      );
+      expect(cancelledRes.status).toBe(499);
+      await Bun.sleep(40);
+      expect(streamCancelled).toBe(true);
+    } finally {
+      clearUnwrappedChunkCache();
       server.stop(true);
     }
   });

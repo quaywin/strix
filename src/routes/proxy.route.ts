@@ -3,6 +3,7 @@ import { logger } from "../logger";
 import { scraperService } from "../services/scraper.service";
 import { videoScraperService } from "../services/videoScraper.service";
 import {
+  DISGUISED_SEGMENT_REGEX,
   hasDisguisedMediaSegments,
   isFmp4Segment,
   isMpegTsStream,
@@ -16,6 +17,7 @@ import {
   smartFetch,
   unwrapProxyUrl,
 } from "../utils/http";
+import { type InFlightEntry, runCoalesced } from "../utils/inFlight";
 import { proxyChunkUrl, rewriteM3u8Playlist } from "../utils/m3u8";
 import { isWyzieSubtitleUrl } from "../utils/subtitles";
 import { rejectInvalidUrl } from "./helpers";
@@ -24,6 +26,148 @@ import { rejectInvalidUrl } from "./helpers";
 const MAX_STRIP_HOSTS = 500;
 export const stripRefererHosts = new Set<string>();
 export const stripOriginHosts = new Set<string>();
+
+const MAX_UNWRAP_BYTES = 25 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const MAX_PLAYLIST_BYTES = 8 * 1024 * 1024;
+const UNWRAPPED_CACHE_TTL_MS = 15_000;
+const UNWRAPPED_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const UNWRAPPED_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024;
+
+interface UnwrappedCacheEntry {
+  bytes: Uint8Array;
+  contentType: string;
+  cacheControl: string | null;
+  expiresAt: number;
+}
+
+export class UnwrappedChunkCache {
+  private entries = new Map<string, UnwrappedCacheEntry>();
+  private totalBytes = 0;
+
+  constructor(
+    private readonly maxBytes: number = UNWRAPPED_CACHE_MAX_BYTES,
+    private readonly ttlMs: number = UNWRAPPED_CACHE_TTL_MS,
+    private readonly maxEntryBytes: number = UNWRAPPED_CACHE_MAX_ENTRY_BYTES,
+  ) {}
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get currentBytes(): number {
+    return this.totalBytes;
+  }
+
+  get(key: string, now: number = Date.now()): UnwrappedCacheEntry | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (now > entry.expiresAt) {
+      this.entries.delete(key);
+      this.totalBytes -= entry.bytes.byteLength;
+      return undefined;
+    }
+    // Refresh LRU recency
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry;
+  }
+
+  set(
+    key: string,
+    value: { bytes: Uint8Array; contentType: string; cacheControl: string | null },
+    now: number = Date.now(),
+  ): void {
+    // Detach oversized backing ArrayBuffer (e.g. PNG buffer with trailing padding or RGBA->RGB)
+    const bytes =
+      value.bytes.buffer.byteLength > value.bytes.byteLength * 1.25
+        ? value.bytes.slice()
+        : value.bytes;
+
+    if (bytes.byteLength === 0 || bytes.byteLength > this.maxEntryBytes) {
+      return;
+    }
+
+    const existing = this.entries.get(key);
+    if (existing) {
+      this.entries.delete(key);
+      this.totalBytes -= existing.bytes.byteLength;
+    }
+
+    // Pass 1: evict all expired entries first before sacrificing fresh LRU entries
+    for (const [k, v] of this.entries) {
+      if (now > v.expiresAt) {
+        this.entries.delete(k);
+        this.totalBytes -= v.bytes.byteLength;
+      }
+    }
+
+    // Pass 2: evict oldest LRU entries until the new entry fits within byte budget
+    while (this.totalBytes + bytes.byteLength > this.maxBytes && this.entries.size > 0) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (oldest) {
+        this.totalBytes -= oldest.bytes.byteLength;
+      }
+    }
+
+    if (this.totalBytes + bytes.byteLength > this.maxBytes) {
+      return;
+    }
+
+    this.entries.set(key, {
+      bytes,
+      contentType: value.contentType,
+      cacheControl: value.cacheControl,
+      expiresAt: now + this.ttlMs,
+    });
+    this.totalBytes += bytes.byteLength;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+}
+
+type CoalescedChunkOutcome =
+  | {
+      kind: "bytes";
+      status: number;
+      bytes: Uint8Array;
+      contentType: string;
+      cacheControl: string | null;
+      contentRange?: string | null;
+      acceptRanges?: string | null;
+    }
+  | {
+      kind: "error";
+      status: number;
+      contentType: string | null;
+      bodyBytes: Uint8Array;
+    }
+  | {
+      kind: "playlist";
+      text: string;
+      cacheControl: string | null;
+    }
+  | {
+      kind: "stream";
+      status: number;
+      headers: Headers;
+      stream: ReadableStream<Uint8Array> | null;
+      claimed: boolean;
+      cleanup?: () => void;
+    };
+
+const unwrappedChunkCache = new UnwrappedChunkCache();
+const inFlightUnwraps = new Map<string, InFlightEntry<CoalescedChunkOutcome>>();
+
+export function clearUnwrappedChunkCache(): void {
+  unwrappedChunkCache.clear();
+}
 
 function rememberHost(set: Set<string>, host: string): void {
   if (!host) return;
@@ -154,6 +298,639 @@ export const proxySubHandler = async (
   }
 };
 
+function isAlreadyPlayableHead(
+  headBuf: Uint8Array,
+  streamDone: boolean,
+): boolean {
+  const isEbml =
+    headBuf.length >= 4 &&
+    headBuf[0] === 0x1a &&
+    headBuf[1] === 0x45 &&
+    headBuf[2] === 0xdf &&
+    headBuf[3] === 0xa3;
+  return (
+    isMpegTsStream(headBuf, 0) ||
+    (streamDone &&
+      headBuf.length >= 4 &&
+      headBuf.length < 188 &&
+      headBuf[0] === 0x47) ||
+    isFmp4Segment(headBuf) ||
+    isEbml
+  );
+}
+
+/**
+ * Reads an error response body up to `maxBytes` so large upstream error pages cannot spike RAM.
+ */
+async function readCappedErrorBody(
+  upstream: Response,
+  maxBytes: number = MAX_ERROR_BODY_BYTES,
+): Promise<Uint8Array> {
+  if (!upstream.body) return new Uint8Array(0);
+  const reader = upstream.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const remaining = maxBytes - total;
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    combined.set(c, pos);
+    pos += c.byteLength;
+  }
+  return combined;
+}
+
+/**
+ * Reads a playlist candidate up to `maxBytes`; switches to passthrough if oversized
+ * so mislabeled large binary files never allocate unbounded buffers.
+ */
+async function readPlaylistCandidate(
+  upstream: Response,
+  maxBytes: number = MAX_PLAYLIST_BYTES,
+): Promise<
+  | { kind: "passthrough"; stream: ReadableStream<Uint8Array> | null }
+  | { kind: "buffered"; rawBytes: Uint8Array }
+> {
+  const cl = Number(upstream.headers.get("Content-Length") || 0);
+  if (cl > maxBytes || !upstream.body) {
+    return cl > maxBytes
+      ? { kind: "passthrough", stream: upstream.body }
+      : { kind: "buffered", rawBytes: new Uint8Array(0) };
+  }
+
+  const reader = upstream.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let drainDone = false;
+  while (total <= maxBytes) {
+    const { value, done } = await reader.read();
+    if (done) {
+      drainDone = true;
+      break;
+    }
+    if (value && value.byteLength > 0) {
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  }
+  if (total > maxBytes) {
+    return {
+      kind: "passthrough",
+      stream: createReaderPassthroughStream(chunks, reader, drainDone),
+    };
+  }
+  const combined = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    combined.set(c, pos);
+    pos += c.byteLength;
+  }
+  return { kind: "buffered", rawBytes: combined };
+}
+
+/**
+ * Peeks 376 bytes from upstream; streams zero-buffer if the payload is already
+ * playable (TS/fMP4/WebM) or exceeds `maxBytes`, otherwise buffers for unwrapping.
+ */
+async function readUpstreamForUnwrap(
+  upstream: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<
+  | { kind: "passthrough"; stream: ReadableStream<Uint8Array> }
+  | { kind: "buffered"; rawBytes: Uint8Array }
+> {
+  if (!upstream.body) {
+    return { kind: "buffered", rawBytes: new Uint8Array(await upstream.arrayBuffer()) };
+  }
+
+  const reader = upstream.body.getReader();
+  let handedOffToPassthrough = false;
+  const onAbort = () => {
+    if (!handedOffToPassthrough) {
+      reader.cancel().catch(() => {});
+    }
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => {});
+      throw signal.reason || new DOMException("The operation was aborted", "AbortError");
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  try {
+    const {
+      chunks: peekChunks,
+      headBuf,
+      totalBytes: peekBytes,
+      done: streamDone,
+    } = await readPeekChunks(reader, 376);
+
+    if (peekBytes === 0) {
+      return { kind: "buffered", rawBytes: new Uint8Array(0) };
+    }
+
+    if (isAlreadyPlayableHead(headBuf, streamDone)) {
+      handedOffToPassthrough = true;
+      return {
+        kind: "passthrough",
+        stream: createReaderPassthroughStream(peekChunks, reader, streamDone),
+      };
+    }
+
+    if (streamDone) {
+      return { kind: "buffered", rawBytes: headBuf };
+    }
+
+    const chunks: Uint8Array[] = [...peekChunks];
+    let totalBytes = peekBytes;
+    let drainDone = false;
+    while (totalBytes <= maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) {
+        drainDone = true;
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    }
+
+    if (totalBytes > maxBytes) {
+      handedOffToPassthrough = true;
+      return {
+        kind: "passthrough",
+        stream: createReaderPassthroughStream(chunks, reader, drainDone),
+      };
+    }
+
+    const combined = new Uint8Array(totalBytes);
+    let pos = 0;
+    for (const c of chunks) {
+      combined.set(c, pos);
+      pos += c.byteLength;
+    }
+    return { kind: "buffered", rawBytes: combined };
+  } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+function resolveDefaultContentType(
+  upstreamContentType: string | null,
+  chunkUrl: string,
+): string {
+  if (upstreamContentType) return upstreamContentType;
+  return chunkUrl.includes(".key") || chunkUrl.includes("/key")
+    ? "application/octet-stream"
+    : "video/mp2t";
+}
+
+function detectUnwrappedContentType(
+  finalBytes: Uint8Array,
+  rawBytes: Uint8Array,
+): string | null {
+  if (finalBytes === rawBytes) return null;
+  if (isMpegTsStream(finalBytes, 0) || finalBytes[0] === 0x47) {
+    return "video/mp2t";
+  }
+  if (isFmp4Segment(finalBytes)) {
+    return "video/mp4";
+  }
+  return null;
+}
+
+function buildPassthroughHeaders(upstream: Response, chunkUrl: string): Headers {
+  const resHeaders = new Headers();
+  resHeaders.set(
+    "Content-Type",
+    resolveDefaultContentType(upstream.headers.get("Content-Type"), chunkUrl),
+  );
+  const contentRange = upstream.headers.get("Content-Range");
+  if (contentRange) resHeaders.set("Content-Range", contentRange);
+  const acceptRanges = upstream.headers.get("Accept-Ranges");
+  if (acceptRanges) resHeaders.set("Accept-Ranges", acceptRanges);
+  const contentLength = upstream.headers.get("Content-Length");
+  if (contentLength) resHeaders.set("Content-Length", contentLength);
+  const cacheControl = upstream.headers.get("Cache-Control");
+  if (cacheControl) resHeaders.set("Cache-Control", cacheControl);
+  return resHeaders;
+}
+
+function buildRewrittenPlaylistResponse(
+  text: string,
+  chunkUrl: string,
+  cacheControl: string | null,
+  query: {
+    referer?: string;
+    origin?: string;
+    ua?: string;
+    source?: string;
+    unwrap?: string;
+  },
+  request: Request,
+): Response {
+  const isDisguised = hasDisguisedMediaSegments(text);
+  const requestOrigin = getRequestOrigin(request);
+  const rewritten = rewriteM3u8Playlist(text, chunkUrl, {
+    proxySegmentUrl: (targetUrl) => {
+      const params = new URLSearchParams({ url: targetUrl });
+      if (query.referer) params.set("referer", query.referer);
+      if (query.origin) params.set("origin", query.origin);
+      if (query.ua) params.set("ua", query.ua);
+      if (query.source) params.set("source", query.source);
+      if (isDisguised || query.unwrap === "1" || query.unwrap === "true") {
+        params.set("unwrap", "1");
+      }
+      return proxyChunkUrl(requestOrigin, targetUrl, params.toString());
+    },
+  });
+
+  const resHeaders = new Headers();
+  resHeaders.set("Content-Type", "application/vnd.apple.mpegurl");
+  if (cacheControl) resHeaders.set("Cache-Control", cacheControl);
+  return new Response(rewritten, {
+    status: 200,
+    headers: resHeaders,
+  });
+}
+
+async function fetchUpstreamChunk(
+  params: {
+    chunkUrl: string;
+    headers: Headers;
+    range: string | null;
+    source?: string;
+    isKey: boolean;
+    unwrapped: ReturnType<typeof unwrapProxyUrl>;
+  },
+  signal: AbortSignal,
+): Promise<Response> {
+  const { chunkUrl, headers, range, source, isKey, unwrapped } = params;
+  let fetchUrl = chunkUrl;
+  const fetchHeaders = new Headers(headers);
+
+  if (
+    isKey &&
+    unwrapped &&
+    (chunkUrl.includes("ts-proxy") || chunkUrl.includes("workers.dev"))
+  ) {
+    fetchUrl = unwrapped.targetUrl;
+    if (unwrapped.headers) {
+      for (const [k, v] of Object.entries(unwrapped.headers)) {
+        fetchHeaders.set(k, v);
+      }
+    }
+  }
+
+  let upstream = await smartFetch(fetchUrl, {
+    signal,
+    headers: fetchHeaders,
+    range,
+  });
+
+  if (upstream.status === 403 && fetchHeaders.has("referer")) {
+    const fallbackHeaders = new Headers(fetchHeaders);
+    fallbackHeaders.delete("referer");
+    const retryUpstream = await smartFetch(fetchUrl, {
+      signal,
+      headers: fallbackHeaders,
+      range,
+    });
+    if (retryUpstream.ok) {
+      upstream.body?.cancel().catch(() => {});
+      upstream = retryUpstream;
+      rememberHost(stripRefererHosts, new URL(fetchUrl).hostname.toLowerCase());
+    } else {
+      retryUpstream.body?.cancel().catch(() => {});
+    }
+  }
+
+  if (upstream.status === 403 && fetchHeaders.has("origin")) {
+    const fallbackHeaders = new Headers(fetchHeaders);
+    fallbackHeaders.delete("origin");
+    fallbackHeaders.delete("referer");
+    const retryUpstream = await smartFetch(fetchUrl, {
+      signal,
+      headers: fallbackHeaders,
+      range,
+    });
+    if (retryUpstream.ok) {
+      upstream.body?.cancel().catch(() => {});
+      upstream = retryUpstream;
+      const host = new URL(fetchUrl).hostname.toLowerCase();
+      rememberHost(stripOriginHosts, host);
+      if (fetchHeaders.has("referer")) {
+        rememberHost(stripRefererHosts, host);
+      }
+    } else {
+      retryUpstream.body?.cancel().catch(() => {});
+    }
+  }
+
+  if (!upstream.ok && fetchUrl !== unwrapped?.targetUrl && unwrapped) {
+    const directHeaders = new Headers(headers);
+    if (unwrapped.headers) {
+      for (const [k, v] of Object.entries(unwrapped.headers)) {
+        directHeaders.set(k, v);
+      }
+    }
+    const retryDirect = await smartFetch(unwrapped.targetUrl, {
+      signal,
+      headers: directHeaders,
+      range,
+    });
+    if (retryDirect.ok) {
+      upstream.body?.cancel().catch(() => {});
+      upstream = retryDirect;
+      logger.info(
+        `Recovered via direct unwrap fetch (HTTP 200) for: ${unwrapped.targetUrl.slice(0, 100)}`,
+        "ProxyChunk",
+      );
+    } else {
+      retryDirect.body?.cancel().catch(() => {});
+    }
+  }
+
+  if (!upstream.ok) {
+    logger.warn(
+      `Proxy-chunk upstream returned HTTP ${upstream.status} for ${chunkUrl}`,
+      "ProxyChunk",
+    );
+    if (
+      source &&
+      (upstream.status === 401 ||
+        upstream.status === 403 ||
+        upstream.status === 404)
+    ) {
+      const invalidated = scraperService.invalidateCache(
+        source,
+        Date.now() - 15_000,
+      );
+      if (invalidated) {
+        logger.warn(
+          `Chunk authentication failed (HTTP ${upstream.status}). Invalidating stale cache for source: ${source}`,
+          "ProxyChunk",
+        );
+      }
+    }
+  }
+
+  return upstream;
+}
+
+function attachStreamAutoCleanup(
+  outcome: Extract<CoalescedChunkOutcome, { kind: "stream" }>,
+  signal: AbortSignal,
+): Extract<CoalescedChunkOutcome, { kind: "stream" }> {
+  const cancelUnclaimed = () => {
+    if (!outcome.claimed && outcome.stream) {
+      const s = outcome.stream;
+      outcome.stream = null;
+      s.cancel().catch(() => {});
+    }
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancelUnclaimed);
+  };
+  // Macrotask ensures awaiting subscribers resume and claim before auto-cleanup fires.
+  const timer = setTimeout(cancelUnclaimed, 0);
+  signal.addEventListener("abort", cancelUnclaimed, { once: true });
+  outcome.cleanup = () => {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancelUnclaimed);
+  };
+  return outcome;
+}
+
+function isExtm3uBuffer(buf: Uint8Array): boolean {
+  return (
+    buf.length >= 7 &&
+    buf[0] === 0x23 &&
+    buf[1] === 0x45 &&
+    buf[2] === 0x58 &&
+    buf[3] === 0x54 &&
+    buf[4] === 0x4d &&
+    buf[5] === 0x33 &&
+    buf[6] === 0x55
+  );
+}
+
+async function processUpstreamChunk(
+  upstream: Response,
+  opts: {
+    chunkUrl: string;
+    isKeyOrPlaylist: boolean;
+    isKnownMediaExt: boolean;
+    wantExplicitUnwrap: boolean;
+    cacheKey?: string;
+    signal: AbortSignal;
+    autoCleanupUnclaimed?: boolean;
+  },
+): Promise<CoalescedChunkOutcome> {
+  const {
+    chunkUrl,
+    isKeyOrPlaylist,
+    isKnownMediaExt,
+    wantExplicitUnwrap,
+    cacheKey,
+    signal,
+    autoCleanupUnclaimed,
+  } = opts;
+
+  const makeStreamOutcome = (
+    stream: ReadableStream<Uint8Array> | null,
+  ): CoalescedChunkOutcome => {
+    const out: Extract<CoalescedChunkOutcome, { kind: "stream" }> = {
+      kind: "stream",
+      status: upstream.status,
+      headers: buildPassthroughHeaders(upstream, chunkUrl),
+      stream,
+      claimed: false,
+    };
+    return autoCleanupUnclaimed ? attachStreamAutoCleanup(out, signal) : out;
+  };
+
+  if (!upstream.ok) {
+    return {
+      kind: "error",
+      status: upstream.status,
+      contentType: upstream.headers.get("Content-Type"),
+      bodyBytes: await readCappedErrorBody(upstream),
+    };
+  }
+
+  const upstreamCt = (upstream.headers.get("Content-Type") || "").toLowerCase();
+  const isPlaylistCandidate =
+    chunkUrl.includes(".m3u8") ||
+    upstreamCt.includes("mpegurl") ||
+    upstreamCt.includes("application/x-mpegurl");
+
+  let prebufferedBytes: Uint8Array | null = null;
+  if (isPlaylistCandidate) {
+    const playlistRes = await readPlaylistCandidate(upstream);
+    if (playlistRes.kind === "passthrough") {
+      return makeStreamOutcome(playlistRes.stream);
+    }
+    if (isExtm3uBuffer(playlistRes.rawBytes)) {
+      return {
+        kind: "playlist",
+        text: new TextDecoder().decode(playlistRes.rawBytes),
+        cacheControl: upstream.headers.get("Cache-Control"),
+      };
+    }
+    prebufferedBytes = playlistRes.rawBytes;
+  }
+
+  const upstreamLen = Number(upstream.headers.get("Content-Length") || 0);
+  const isKnownMediaMime =
+    upstreamCt.startsWith("video/") || upstreamCt.startsWith("audio/");
+  const isStandardMedia = isKnownMediaExt || isKnownMediaMime;
+
+  const shouldInspectForUnwrap =
+    !isKeyOrPlaylist &&
+    upstreamLen <= MAX_UNWRAP_BYTES &&
+    (wantExplicitUnwrap || !isStandardMedia);
+
+  if (!shouldInspectForUnwrap) {
+    if (prebufferedBytes !== null) {
+      return {
+        kind: "bytes",
+        status: upstream.status,
+        bytes: prebufferedBytes,
+        contentType: resolveDefaultContentType(
+          upstream.headers.get("Content-Type"),
+          chunkUrl,
+        ),
+        cacheControl: upstream.headers.get("Cache-Control"),
+      };
+    }
+    return makeStreamOutcome(upstream.body);
+  }
+
+  let rawBytes: Uint8Array;
+  if (prebufferedBytes !== null) {
+    rawBytes = prebufferedBytes;
+  } else {
+    const peeked = await readUpstreamForUnwrap(upstream, MAX_UNWRAP_BYTES, signal);
+    if (peeked.kind === "passthrough") {
+      return makeStreamOutcome(peeked.stream);
+    }
+    rawBytes = peeked.rawBytes;
+  }
+
+  const finalBytes = await unwrapChunkAsync(rawBytes);
+  const unwrappedCt = detectUnwrappedContentType(finalBytes, rawBytes);
+  if (unwrappedCt) {
+    if (cacheKey) {
+      unwrappedChunkCache.set(cacheKey, {
+        bytes: finalBytes,
+        contentType: unwrappedCt,
+        cacheControl: upstream.headers.get("Cache-Control"),
+      });
+    }
+    return {
+      kind: "bytes",
+      status: 200,
+      bytes: finalBytes,
+      contentType: unwrappedCt,
+      cacheControl: upstream.headers.get("Cache-Control"),
+    };
+  }
+
+  return {
+    kind: "bytes",
+    status: upstream.status,
+    bytes: rawBytes,
+    contentType: resolveDefaultContentType(
+      upstream.headers.get("Content-Type"),
+      chunkUrl,
+    ),
+    cacheControl: upstream.headers.get("Cache-Control"),
+    contentRange: upstream.headers.get("Content-Range"),
+    acceptRanges: upstream.headers.get("Accept-Ranges"),
+  };
+}
+
+function outcomeToResponse(
+  outcome: CoalescedChunkOutcome,
+  ctx: {
+    chunkUrl: string;
+    query: {
+      referer?: string;
+      origin?: string;
+      ua?: string;
+      source?: string;
+      unwrap?: string;
+    };
+    request: Request;
+  },
+): Response | null {
+  if (outcome.kind === "bytes") {
+    const resHeaders = new Headers();
+    resHeaders.set("Content-Type", outcome.contentType);
+    resHeaders.set("Content-Length", outcome.bytes.byteLength.toString());
+    if (outcome.contentRange) resHeaders.set("Content-Range", outcome.contentRange);
+    if (outcome.acceptRanges) resHeaders.set("Accept-Ranges", outcome.acceptRanges);
+    if (outcome.cacheControl) resHeaders.set("Cache-Control", outcome.cacheControl);
+    return new Response(outcome.bytes as BodyInit, {
+      status: outcome.status,
+      headers: resHeaders,
+    });
+  }
+
+  if (outcome.kind === "error") {
+    const resHeaders = new Headers();
+    if (outcome.contentType) resHeaders.set("Content-Type", outcome.contentType);
+    resHeaders.set("Content-Length", outcome.bodyBytes.byteLength.toString());
+    return new Response(outcome.bodyBytes as BodyInit, {
+      status: outcome.status,
+      headers: resHeaders,
+    });
+  }
+
+  if (outcome.kind === "playlist") {
+    return buildRewrittenPlaylistResponse(
+      outcome.text,
+      ctx.chunkUrl,
+      outcome.cacheControl,
+      ctx.query,
+      ctx.request,
+    );
+  }
+
+  if (outcome.claimed) {
+    return null;
+  }
+  outcome.claimed = true;
+  outcome.cleanup?.();
+  return new Response(outcome.stream, {
+    status: outcome.status,
+    headers: outcome.headers,
+  });
+}
+
 export const proxyChunkHandler = async (
   query: {
     url?: string;
@@ -212,314 +989,84 @@ export const proxyChunkHandler = async (
       chunkUrl.includes(".key") ||
       chunkUrl.includes("/key") ||
       chunkUrl.includes("encryption.key");
-
+    const isKeyOrPlaylist = isKey || chunkUrl.includes(".m3u8");
+    const wantExplicitUnwrap = query.unwrap === "1" || query.unwrap === "true";
     const unwrapped = unwrapProxyUrl(chunkUrl);
-    let fetchUrl = chunkUrl;
-    let fetchHeaders = new Headers(headers);
-
-    if (
-      isKey &&
-      unwrapped &&
-      (chunkUrl.includes("ts-proxy") || chunkUrl.includes("workers.dev"))
-    ) {
-      fetchUrl = unwrapped.targetUrl;
-      if (unwrapped.headers) {
-        for (const [k, v] of Object.entries(unwrapped.headers)) {
-          fetchHeaders.set(k, v);
-        }
-      }
-    }
-
-    let upstream = await smartFetch(fetchUrl, {
-      signal: chunkSignal,
-      headers: fetchHeaders,
-      range,
-    });
-
-    if (upstream.status === 403 && fetchHeaders.has("referer")) {
-      const fallbackHeaders = new Headers(fetchHeaders);
-      fallbackHeaders.delete("referer");
-      const retryUpstream = await smartFetch(fetchUrl, {
-        signal: chunkSignal,
-        headers: fallbackHeaders,
-        range,
-      });
-      if (retryUpstream.ok) {
-        upstream.body?.cancel().catch(() => {});
-        upstream = retryUpstream;
-        rememberHost(stripRefererHosts, new URL(fetchUrl).hostname.toLowerCase());
-      } else {
-        retryUpstream.body?.cancel().catch(() => {});
-      }
-    }
-
-    if (upstream.status === 403 && fetchHeaders.has("origin")) {
-      const fallbackHeaders = new Headers(fetchHeaders);
-      fallbackHeaders.delete("origin");
-      fallbackHeaders.delete("referer");
-      const retryUpstream = await smartFetch(fetchUrl, {
-        signal: chunkSignal,
-        headers: fallbackHeaders,
-        range,
-      });
-      if (retryUpstream.ok) {
-        upstream.body?.cancel().catch(() => {});
-        upstream = retryUpstream;
-        const host = new URL(fetchUrl).hostname.toLowerCase();
-        rememberHost(stripOriginHosts, host);
-        if (fetchHeaders.has("referer")) {
-          rememberHost(stripRefererHosts, host);
-        }
-      } else {
-        retryUpstream.body?.cancel().catch(() => {});
-      }
-    }
-
-    if (!upstream.ok && fetchUrl !== unwrapped?.targetUrl && unwrapped) {
-      const directHeaders = new Headers(headers);
-      if (unwrapped.headers) {
-        for (const [k, v] of Object.entries(unwrapped.headers)) {
-          directHeaders.set(k, v);
-        }
-      }
-      const retryDirect = await smartFetch(unwrapped.targetUrl, {
-        signal: chunkSignal,
-        headers: directHeaders,
-        range,
-      });
-      if (retryDirect.ok) {
-        upstream.body?.cancel().catch(() => {});
-        upstream = retryDirect;
-        logger.info(
-          `Recovered via direct unwrap fetch (HTTP 200) for: ${unwrapped.targetUrl.slice(0, 100)}`,
-          "ProxyChunk",
-        );
-      } else {
-        retryDirect.body?.cancel().catch(() => {});
-      }
-    }
-
-    if (!upstream.ok) {
-      logger.warn(
-        `Proxy-chunk upstream returned HTTP ${upstream.status} for ${chunkUrl}`,
-        "ProxyChunk",
-      );
-      if (
-        query.source &&
-        (upstream.status === 401 ||
-          upstream.status === 403 ||
-          upstream.status === 404)
-      ) {
-        const invalidated = scraperService.invalidateCache(
-          query.source,
-          Date.now() - 15_000,
-        );
-        if (invalidated) {
-          logger.warn(
-            `Chunk authentication failed (HTTP ${upstream.status}). Invalidating stale cache for source: ${query.source}`,
-            "ProxyChunk",
-          );
-        }
-      }
-    }
-
-    const resHeaders = new Headers();
-    let contentType = upstream.headers.get("Content-Type");
-    const upstreamContentType = (
-      upstream.headers.get("Content-Type") || ""
-    ).toLowerCase();
     const isKnownMediaExt = /\.(ts|m4s|mp4|webm|mkv)($|\?)/i.test(chunkUrl);
-    const isKnownMediaMime =
-      upstreamContentType.startsWith("video/") ||
-      upstreamContentType.startsWith("audio/");
-    const isStandardMedia = isKnownMediaExt || isKnownMediaMime;
 
-    let bodyData: BodyInit | null = upstream.body;
+    const canCoalesce =
+      !range &&
+      !isKeyOrPlaylist &&
+      (wantExplicitUnwrap || DISGUISED_SEGMENT_REGEX.test(chunkUrl));
 
-    const isPlaylistCandidate =
-      chunkUrl.includes(".m3u8") ||
-      upstreamContentType.includes("mpegurl") ||
-      upstreamContentType.includes("application/x-mpegurl");
-
-    if (
-      isPlaylistCandidate &&
-      upstream.status >= 200 &&
-      upstream.status < 300
-    ) {
-      const rawBuffer = await upstream.arrayBuffer();
-      const rawBytes = new Uint8Array(rawBuffer);
-      const isExtm3u =
-        rawBytes.length >= 7 &&
-        rawBytes[0] === 0x23 &&
-        rawBytes[1] === 0x45 &&
-        rawBytes[2] === 0x58 &&
-        rawBytes[3] === 0x54 &&
-        rawBytes[4] === 0x4d &&
-        rawBytes[5] === 0x33 &&
-        rawBytes[6] === 0x55;
-
-      if (isExtm3u) {
-        const text = new TextDecoder().decode(rawBytes);
-        const isDisguised = hasDisguisedMediaSegments(text);
-        const requestOrigin = getRequestOrigin(request);
-        const rewritten = rewriteM3u8Playlist(text, chunkUrl, {
-          proxySegmentUrl: (targetUrl) => {
-            const params = new URLSearchParams({ url: targetUrl });
-            if (query.referer) params.set("referer", query.referer);
-            if (query.origin) params.set("origin", query.origin);
-            if (query.ua) params.set("ua", query.ua);
-            if (query.source) params.set("source", query.source);
-            if (isDisguised || query.unwrap === "1" || query.unwrap === "true") {
-              params.set("unwrap", "1");
-            }
-            return proxyChunkUrl(requestOrigin, targetUrl, params.toString());
-          },
-        });
-
-        resHeaders.set("Content-Type", "application/vnd.apple.mpegurl");
-        resHeaders.delete("Content-Length");
-        const cacheControl = upstream.headers.get("Cache-Control");
-        if (cacheControl) resHeaders.set("Cache-Control", cacheControl);
-        return new Response(rewritten, {
+    if (canCoalesce) {
+      const cacheKey = `${chunkUrl}|r=${headers.get("referer") || ""}|o=${headers.get("origin") || ""}|c=${headers.get("cookie") || ""}|u=${wantExplicitUnwrap ? "1" : "0"}`;
+      const cached = unwrappedChunkCache.get(cacheKey);
+      if (cached) {
+        const resHeaders = new Headers();
+        resHeaders.set("Content-Type", cached.contentType);
+        resHeaders.set("Content-Length", cached.bytes.byteLength.toString());
+        if (cached.cacheControl) resHeaders.set("Cache-Control", cached.cacheControl);
+        return new Response(cached.bytes as BodyInit, {
           status: 200,
           headers: resHeaders,
         });
       }
 
-      bodyData = rawBytes as BodyInit;
-    }
-
-    const isKeyOrPlaylist =
-      chunkUrl.includes(".key") ||
-      chunkUrl.includes("/key") ||
-      chunkUrl.includes(".m3u8");
-    const wantExplicitUnwrap = query.unwrap === "1" || query.unwrap === "true";
-    const MAX_UNWRAP_BYTES = 25 * 1024 * 1024;
-    const upstreamLen = Number(upstream.headers.get("Content-Length") || 0);
-    const tooLargeForUnwrap = upstreamLen > MAX_UNWRAP_BYTES;
-
-    const shouldInspectForUnwrap =
-      !isKeyOrPlaylist &&
-      !tooLargeForUnwrap &&
-      upstream.status >= 200 &&
-      upstream.status < 300 &&
-      (wantExplicitUnwrap || !isStandardMedia);
-
-    if (shouldInspectForUnwrap) {
-      let rawBytes: Uint8Array | null = null;
-
-      if (bodyData instanceof Uint8Array) {
-        rawBytes = bodyData;
-      } else if (!wantExplicitUnwrap && upstream.body) {
-        // Peek at least 376 bytes (2 MPEG-TS packets) or until EOF so fragmented
-        // TCP chunks still reliably identify MPEG-TS / fMP4 / WebM streams.
-        const reader = upstream.body.getReader();
-        const {
-          chunks: peekChunks,
-          headBuf,
-          totalBytes: peekBytes,
-          done: streamDone,
-        } = await readPeekChunks(reader, 376);
-
-        if (peekBytes === 0) {
-          rawBytes = new Uint8Array(0);
-        } else {
-          const isEbml =
-            headBuf.length >= 4 &&
-            headBuf[0] === 0x1a &&
-            headBuf[1] === 0x45 &&
-            headBuf[2] === 0xdf &&
-            headBuf[3] === 0xa3;
-          const isAlreadyStandardStream =
-            isMpegTsStream(headBuf, 0) ||
-            (streamDone &&
-              headBuf.length >= 4 &&
-              headBuf.length < 188 &&
-              headBuf[0] === 0x47) ||
-            isFmp4Segment(headBuf) ||
-            isEbml;
-
-          if (isAlreadyStandardStream) {
-            bodyData = createReaderPassthroughStream(
-              peekChunks,
-              reader,
-              streamDone,
-            );
-          } else if (streamDone) {
-            rawBytes = headBuf;
-          } else {
-            const chunks: Uint8Array[] = [...peekChunks];
-            let totalBytes = peekBytes;
-            let drainDone = false;
-            while (totalBytes <= MAX_UNWRAP_BYTES) {
-              const { value, done } = await reader.read();
-              if (done) {
-                drainDone = true;
-                break;
-              }
-              if (value && value.byteLength > 0) {
-                chunks.push(value);
-                totalBytes += value.byteLength;
-              }
-            }
-            if (totalBytes > MAX_UNWRAP_BYTES) {
-              bodyData = createReaderPassthroughStream(chunks, reader, drainDone);
-            } else {
-              const combined = new Uint8Array(totalBytes);
-              let pos = 0;
-              for (const c of chunks) {
-                combined.set(c, pos);
-                pos += c.byteLength;
-              }
-              rawBytes = combined;
-            }
-          }
-        }
-      } else {
-        rawBytes = new Uint8Array(await upstream.arrayBuffer());
-      }
-
-      if (rawBytes !== null) {
-        const finalBytes = await unwrapChunkAsync(rawBytes);
-        if (finalBytes !== rawBytes && finalBytes[0] === 0x47) {
-          contentType = "video/mp2t";
-          resHeaders.set("Content-Type", contentType);
-          resHeaders.set("Content-Length", finalBytes.byteLength.toString());
-          const cacheControl = upstream.headers.get("Cache-Control");
-          if (cacheControl) resHeaders.set("Cache-Control", cacheControl);
-          return new Response(finalBytes as BodyInit, {
-            status: 200,
-            headers: resHeaders,
+      const outcome = await runCoalesced<CoalescedChunkOutcome>(
+        inFlightUnwraps,
+        cacheKey,
+        async (sharedSignal) => {
+          const upstream = await fetchUpstreamChunk(
+            { chunkUrl, headers, range, source: query.source, isKey, unwrapped },
+            sharedSignal,
+          );
+          return processUpstreamChunk(upstream, {
+            chunkUrl,
+            isKeyOrPlaylist,
+            isKnownMediaExt,
+            wantExplicitUnwrap,
+            cacheKey,
+            signal: sharedSignal,
+            autoCleanupUnclaimed: true,
           });
-        }
-        bodyData = rawBytes as BodyInit;
-      }
+        },
+        chunkSignal,
+      );
+
+      const coalescedRes = outcomeToResponse(outcome, { chunkUrl, query, request });
+      if (coalescedRes) return coalescedRes;
+      // If another caller already claimed a pass-through stream, fall through to a direct fetch
     }
 
-    if (!contentType) {
-      contentType =
-        chunkUrl.includes(".key") || chunkUrl.includes("/key")
-          ? "application/octet-stream"
-          : "video/mp2t";
-    }
-    resHeaders.set("Content-Type", contentType);
-
-    const contentRange = upstream.headers.get("Content-Range");
-    if (contentRange) resHeaders.set("Content-Range", contentRange);
-    const acceptRanges = upstream.headers.get("Accept-Ranges");
-    if (acceptRanges) resHeaders.set("Accept-Ranges", acceptRanges);
-    const contentLength = upstream.headers.get("Content-Length");
-    if (contentLength) resHeaders.set("Content-Length", contentLength);
-    const cacheControl = upstream.headers.get("Cache-Control");
-    if (cacheControl) resHeaders.set("Cache-Control", cacheControl);
-
-    return new Response(bodyData, {
-      status: upstream.status,
-      headers: resHeaders,
+    const upstream = await fetchUpstreamChunk(
+      { chunkUrl, headers, range, source: query.source, isKey, unwrapped },
+      chunkSignal,
+    );
+    const outcome = await processUpstreamChunk(upstream, {
+      chunkUrl,
+      isKeyOrPlaylist,
+      isKnownMediaExt,
+      wantExplicitUnwrap,
+      signal: chunkSignal,
     });
+    const directRes = outcomeToResponse(outcome, { chunkUrl, query, request });
+    return directRes!;
   } catch (e) {
     const error = e as Error;
-    if (request.signal.aborted || error.name === "AbortError") {
+    if (request.signal.aborted) {
+      return new Response(JSON.stringify({ error: "Client cancelled request" }), {
+        status: 499,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (chunkTimeout.aborted || error.name === "TimeoutError") {
+      return new Response(JSON.stringify({ error: "Upstream timeout" }), {
+        status: 504,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (error.name === "AbortError") {
       return new Response(JSON.stringify({ error: "Client cancelled request" }), {
         status: 499,
         headers: { "Content-Type": "application/json" },
