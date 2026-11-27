@@ -246,38 +246,75 @@ export function alignSubtitleCues(
   // Stage B — coarse onset-density cross-correlation per candidate scale.
   // Integer-second bins keep this at a few million int adds — milliseconds.
   const window = Math.max(1, Math.floor(windowSec));
-  const refBins = new Map<number, number>();
-  for (const r of refOnsets) {
-    const b = Math.floor(r);
-    refBins.set(b, (refBins.get(b) ?? 0) + 1);
-  }
+  const maxRefBin = Math.floor(refOnsets[refOnsets.length - 1]!);
   const scoredOffsets = new Map<number, number>(); // offset -> peak hits
   const seedScaleAt = new Map<number, number>(); // offset -> scale that found it
-  for (const scale of SCALE_CANDIDATES) {
-    const scaledBins = targetOnsets.map((t) => Math.floor(t * scale));
-    const perOffset = new Array<number>(2 * window + 1).fill(0);
-    for (let o = -window; o <= window; o++) {
-      let hits = 0;
-      for (const b of scaledBins) {
-        const hit = refBins.get(b + o);
-        if (hit) hits += hit;
-      }
-      perOffset[o + window] = hits;
-    }
-    let bestO = -window;
-    let bestHits = -1;
-    for (let i = 0; i < perOffset.length; i++) {
-      if (perOffset[i]! > bestHits) {
-        bestHits = perOffset[i]!;
-        bestO = i - window;
+
+  if (maxRefBin >= 0 && maxRefBin <= 86400) {
+    const refBins = new Uint16Array(maxRefBin + 1);
+    for (const r of refOnsets) {
+      const b = Math.floor(r);
+      if (b >= 0 && b <= maxRefBin) {
+        refBins[b] = refBins[b]! + 1;
       }
     }
-    // Multiple scales legitimately converge on the same integer offset
-    // (their coarse bins are identical); keep the strongest claimant so the
-    // refinement stage sees each offset neighborhood once per scale family.
-    if (bestHits > (scoredOffsets.get(bestO) ?? -1)) {
-      scoredOffsets.set(bestO, bestHits);
-      seedScaleAt.set(bestO, scale);
+    const scaledBins = new Int32Array(targetOnsets.length);
+    for (const scale of SCALE_CANDIDATES) {
+      for (let i = 0; i < targetOnsets.length; i++) {
+        scaledBins[i] = Math.floor(targetOnsets[i]! * scale);
+      }
+      let bestO = -window;
+      let bestHits = -1;
+      for (let o = -window; o <= window; o++) {
+        let hits = 0;
+        for (let i = 0; i < scaledBins.length; i++) {
+          const idx = scaledBins[i]! + o;
+          if (idx >= 0 && idx <= maxRefBin) {
+            hits += refBins[idx]!;
+          }
+        }
+        if (hits > bestHits) {
+          bestHits = hits;
+          bestO = o;
+        }
+      }
+      if (bestHits > (scoredOffsets.get(bestO) ?? -1)) {
+        scoredOffsets.set(bestO, bestHits);
+        seedScaleAt.set(bestO, scale);
+      }
+    }
+  } else {
+    const refBins = new Map<number, number>();
+    for (const r of refOnsets) {
+      const b = Math.floor(r);
+      refBins.set(b, (refBins.get(b) ?? 0) + 1);
+    }
+    for (const scale of SCALE_CANDIDATES) {
+      const scaledBins = targetOnsets.map((t) => Math.floor(t * scale));
+      const perOffset = new Array<number>(2 * window + 1).fill(0);
+      for (let o = -window; o <= window; o++) {
+        let hits = 0;
+        for (const b of scaledBins) {
+          const hit = refBins.get(b + o);
+          if (hit) hits += hit;
+        }
+        perOffset[o + window] = hits;
+      }
+      let bestO = -window;
+      let bestHits = -1;
+      for (let i = 0; i < perOffset.length; i++) {
+        if (perOffset[i]! > bestHits) {
+          bestHits = perOffset[i]!;
+          bestO = i - window;
+        }
+      }
+      // Multiple scales legitimately converge on the same integer offset
+      // (their coarse bins are identical); keep the strongest claimant so the
+      // refinement stage sees each offset neighborhood once per scale family.
+      if (bestHits > (scoredOffsets.get(bestO) ?? -1)) {
+        scoredOffsets.set(bestO, bestHits);
+        seedScaleAt.set(bestO, scale);
+      }
     }
   }
   const offsets = [...scoredOffsets.keys()].sort(

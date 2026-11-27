@@ -14,6 +14,7 @@
   "dependencies": {
     "@elysiajs/cors": "^1.4.1",
     "elysia": "^1.4.22",
+    "impit": "^0.14.9",
     "patchright": "^1.64.2"
   },
   "devDependencies": {

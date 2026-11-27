@@ -4,7 +4,7 @@ import {
   buildVdrkSubtitleCandidates,
   parseEmbedVideoIdentity,
 } from "../utils/embedSubtitles";
-import { DEFAULT_USER_AGENT, smartFetch } from "../utils/http";
+import { DEFAULT_USER_AGENT, smartFetch, withTimeoutSignal } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
 import { resolveUrlWithBaseParams } from "../utils/m3u8";
 import { Semaphore } from "../utils/semaphore";
@@ -123,7 +123,7 @@ export class SubtitleService {
     if (isSubdlSubtitleUrl(url) || url.toLowerCase().includes(".zip")) {
       const res = await smartFetch(url, {
         headers,
-        signal: signal || AbortSignal.timeout(15000),
+        signal: withTimeoutSignal(15000, signal),
       });
       if (!res.ok) {
         throw new Error(`Failed to fetch Subdl zip: HTTP ${res.status}`);
@@ -150,7 +150,7 @@ export class SubtitleService {
 
     const res = await smartFetch(url, {
       headers,
-      signal: signal || AbortSignal.timeout(15000),
+      signal: withTimeoutSignal(15000, signal),
     });
 
     const toVtt = (raw: string) =>
@@ -163,7 +163,7 @@ export class SubtitleService {
         delete headers["referer"];
         const retryRes = await smartFetch(url, {
           headers,
-          signal: signal || AbortSignal.timeout(15000),
+          signal: withTimeoutSignal(15000, signal),
         });
         if (retryRes.ok) {
           const rawText = await retryRes.text();
@@ -202,11 +202,10 @@ export class SubtitleService {
       segmentUrls.map((segUrl) =>
         loader.run(async () => {
           try {
-            const timeoutSignal = AbortSignal.timeout(10000);
-            const combined = signal
-              ? AbortSignal.any([signal, timeoutSignal])
-              : timeoutSignal;
-            const res = await smartFetch(segUrl, { headers, signal: combined });
+            const res = await smartFetch(segUrl, {
+              headers,
+              signal: withTimeoutSignal(10000, signal),
+            });
             return res.ok ? await res.text() : "";
           } catch {
             return "";
@@ -218,11 +217,19 @@ export class SubtitleService {
   }
 
   prefetchDefaultSubtitles(candidates: RawSubtitleCandidate[]): void {
-    const preferred = candidates.filter((c) => {
+    const directOnly = candidates.filter(
+      (c) =>
+        !c.isRendition &&
+        c.format !== "m3u8" &&
+        !/\.m3u8($|[?&])/i.test(c.url),
+    );
+    if (directOnly.length === 0) return;
+
+    const preferred = directOnly.filter((c) => {
       const tag = candidateLangTag(c);
       return /vietnamese|\bvi\b/.test(tag) || /english|\ben\b/.test(tag);
     });
-    const targets = (preferred.length > 0 ? preferred : candidates).slice(0, 2);
+    const targets = (preferred.length > 0 ? preferred : directOnly).slice(0, 2);
     for (const candidate of targets) {
       void this.getSubtitle(candidate.url).catch(() => {});
     }
@@ -454,11 +461,9 @@ export class SubtitleService {
     signal?: AbortSignal,
   ): Promise<string | null> {
     if (this.vdrkMissCache.get(candidate.url)) return null;
-    const timeoutSignal = AbortSignal.timeout(8000);
-    const combined = signal
-      ? AbortSignal.any([signal, timeoutSignal])
-      : timeoutSignal;
-    const res = await fetch(candidate.url, { signal: combined });
+    const res = await fetch(candidate.url, {
+      signal: withTimeoutSignal(8000, signal),
+    });
     if (!res.ok) {
       this.vdrkMissCache.set(candidate.url, true);
       return null;

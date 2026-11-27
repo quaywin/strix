@@ -4,12 +4,15 @@ import { scraperService } from "../services/scraper.service";
 import { videoScraperService } from "../services/videoScraper.service";
 import {
   hasDisguisedMediaSegments,
-  needsUnwrap,
-  unwrapChunk,
+  isFmp4Segment,
+  isMpegTsStream,
+  unwrapChunkAsync,
 } from "../utils/cvUnwrap";
 import {
+  createReaderPassthroughStream,
   DEFAULT_USER_AGENT,
   getRequestOrigin,
+  readPeekChunks,
   smartFetch,
   unwrapProxyUrl,
 } from "../utils/http";
@@ -242,8 +245,11 @@ export const proxyChunkHandler = async (
         range,
       });
       if (retryUpstream.ok) {
+        upstream.body?.cancel().catch(() => {});
         upstream = retryUpstream;
         rememberHost(stripRefererHosts, new URL(fetchUrl).hostname.toLowerCase());
+      } else {
+        retryUpstream.body?.cancel().catch(() => {});
       }
     }
 
@@ -257,12 +263,15 @@ export const proxyChunkHandler = async (
         range,
       });
       if (retryUpstream.ok) {
+        upstream.body?.cancel().catch(() => {});
         upstream = retryUpstream;
         const host = new URL(fetchUrl).hostname.toLowerCase();
         rememberHost(stripOriginHosts, host);
         if (fetchHeaders.has("referer")) {
           rememberHost(stripRefererHosts, host);
         }
+      } else {
+        retryUpstream.body?.cancel().catch(() => {});
       }
     }
 
@@ -279,11 +288,14 @@ export const proxyChunkHandler = async (
         range,
       });
       if (retryDirect.ok) {
+        upstream.body?.cancel().catch(() => {});
         upstream = retryDirect;
         logger.info(
           `Recovered via direct unwrap fetch (HTTP 200) for: ${unwrapped.targetUrl.slice(0, 100)}`,
           "ProxyChunk",
         );
+      } else {
+        retryDirect.body?.cancel().catch(() => {});
       }
     }
 
@@ -382,22 +394,93 @@ export const proxyChunkHandler = async (
       chunkUrl.includes("/key") ||
       chunkUrl.includes(".m3u8");
     const wantExplicitUnwrap = query.unwrap === "1" || query.unwrap === "true";
+    const MAX_UNWRAP_BYTES = 25 * 1024 * 1024;
+    const upstreamLen = Number(upstream.headers.get("Content-Length") || 0);
+    const tooLargeForUnwrap = upstreamLen > MAX_UNWRAP_BYTES;
 
     const shouldInspectForUnwrap =
       !isKeyOrPlaylist &&
+      !tooLargeForUnwrap &&
       upstream.status >= 200 &&
       upstream.status < 300 &&
       (wantExplicitUnwrap || !isStandardMedia);
 
     if (shouldInspectForUnwrap) {
-      const rawBytes =
-        bodyData instanceof Uint8Array
-          ? bodyData
-          : new Uint8Array(await upstream.arrayBuffer());
-      const shouldUnwrap = wantExplicitUnwrap || needsUnwrap(rawBytes);
+      let rawBytes: Uint8Array | null = null;
 
-      if (shouldUnwrap) {
-        const finalBytes = unwrapChunk(rawBytes);
+      if (bodyData instanceof Uint8Array) {
+        rawBytes = bodyData;
+      } else if (!wantExplicitUnwrap && upstream.body) {
+        // Peek at least 376 bytes (2 MPEG-TS packets) or until EOF so fragmented
+        // TCP chunks still reliably identify MPEG-TS / fMP4 / WebM streams.
+        const reader = upstream.body.getReader();
+        const {
+          chunks: peekChunks,
+          headBuf,
+          totalBytes: peekBytes,
+          done: streamDone,
+        } = await readPeekChunks(reader, 376);
+
+        if (peekBytes === 0) {
+          rawBytes = new Uint8Array(0);
+        } else {
+          const isEbml =
+            headBuf.length >= 4 &&
+            headBuf[0] === 0x1a &&
+            headBuf[1] === 0x45 &&
+            headBuf[2] === 0xdf &&
+            headBuf[3] === 0xa3;
+          const isAlreadyStandardStream =
+            isMpegTsStream(headBuf, 0) ||
+            (streamDone &&
+              headBuf.length >= 4 &&
+              headBuf.length < 188 &&
+              headBuf[0] === 0x47) ||
+            isFmp4Segment(headBuf) ||
+            isEbml;
+
+          if (isAlreadyStandardStream) {
+            bodyData = createReaderPassthroughStream(
+              peekChunks,
+              reader,
+              streamDone,
+            );
+          } else if (streamDone) {
+            rawBytes = headBuf;
+          } else {
+            const chunks: Uint8Array[] = [...peekChunks];
+            let totalBytes = peekBytes;
+            let drainDone = false;
+            while (totalBytes <= MAX_UNWRAP_BYTES) {
+              const { value, done } = await reader.read();
+              if (done) {
+                drainDone = true;
+                break;
+              }
+              if (value && value.byteLength > 0) {
+                chunks.push(value);
+                totalBytes += value.byteLength;
+              }
+            }
+            if (totalBytes > MAX_UNWRAP_BYTES) {
+              bodyData = createReaderPassthroughStream(chunks, reader, drainDone);
+            } else {
+              const combined = new Uint8Array(totalBytes);
+              let pos = 0;
+              for (const c of chunks) {
+                combined.set(c, pos);
+                pos += c.byteLength;
+              }
+              rawBytes = combined;
+            }
+          }
+        }
+      } else {
+        rawBytes = new Uint8Array(await upstream.arrayBuffer());
+      }
+
+      if (rawBytes !== null) {
+        const finalBytes = await unwrapChunkAsync(rawBytes);
         if (finalBytes !== rawBytes && finalBytes[0] === 0x47) {
           contentType = "video/mp2t";
           resHeaders.set("Content-Type", contentType);
@@ -409,8 +492,8 @@ export const proxyChunkHandler = async (
             headers: resHeaders,
           });
         }
+        bodyData = rawBytes as BodyInit;
       }
-      bodyData = rawBytes as BodyInit;
     }
 
     if (!contentType) {

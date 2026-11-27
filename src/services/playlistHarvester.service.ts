@@ -1,6 +1,12 @@
 import { CONFIG } from "../config";
 import { logger } from "../logger";
-import { curlFetch, DEFAULT_USER_AGENT, smartFetch } from "../utils/http";
+import {
+  curlFetch,
+  DEFAULT_USER_AGENT,
+  impitFetch,
+  smartFetch,
+  withTimeoutSignal,
+} from "../utils/http";
 import {
   extractDurationFromMediaPlaylist,
   extractFirstSegmentUrl,
@@ -10,6 +16,7 @@ import {
   rewriteM3u8Playlist,
 } from "../utils/m3u8";
 import { hasDisguisedMediaSegments } from "../utils/cvUnwrap";
+import { Semaphore } from "../utils/semaphore";
 import { TtlCache } from "../utils/ttlCache";
 
 /**
@@ -37,7 +44,7 @@ export interface HarvestableVideoPayload {
  * Manages HLS playlist harvesting, caching, liveness checks, and proxy rewriting.
  */
 export class PlaylistHarvesterService {
-  private variantBodies = new TtlCache<string>(CONFIG.VOD_CACHE_TTL_MS, 40);
+  private variantBodies = new TtlCache<string>(CONFIG.VOD_CACHE_TTL_MS, 250);
   private failedPlaylistCache = new TtlCache<boolean>(60 * 1000);
 
   private static readonly MAX_VARIANTS_PER_VOD = 5;
@@ -77,15 +84,17 @@ export class PlaylistHarvesterService {
 
   async isPayloadAlive(
     video: { url: string; format: string; headers: Record<string, string> },
-    extractedAt: number,
+    lastCheckedAt: number,
+    signal?: AbortSignal,
+    revalidateMs: number = CONFIG.STREAM_REVALIDATE_MS,
   ): Promise<boolean> {
     if (video.format !== "m3u8") return true;
-    if (Date.now() - extractedAt < CONFIG.STREAM_REVALIDATE_MS) return true;
+    if (Date.now() - lastCheckedAt < revalidateMs) return true;
 
     try {
       const res = await smartFetch(video.url, {
         headers: this.pickForwardableHeaders(video.headers),
-        signal: AbortSignal.timeout(6000),
+        signal: withTimeoutSignal(6000, signal),
       });
       if (!res.ok) return false;
       const text = await res.text();
@@ -149,14 +158,27 @@ export class PlaylistHarvesterService {
         throw new DOMException("The operation was aborted", "AbortError");
       }
       try {
-        const timeoutSignal = signal || AbortSignal.timeout(15000);
-        const res =
-          attempt > 0
-            ? await curlFetch(playlistUrl, reqHeaders, timeoutSignal)
-            : await smartFetch(playlistUrl, {
-                headers: reqHeaders,
-                signal: timeoutSignal,
-              });
+        const timeoutSignal = withTimeoutSignal(15000, signal);
+        let res: Response;
+        if (attempt === 0) {
+          res = await smartFetch(playlistUrl, {
+            headers: reqHeaders,
+            signal: timeoutSignal,
+          });
+        } else if (attempt === 1) {
+          try {
+            res = await impitFetch(playlistUrl, reqHeaders, timeoutSignal);
+            if (!res.ok && (res.status === 403 || res.status === 502)) {
+              res.body?.cancel().catch(() => {});
+              res = await curlFetch(playlistUrl, reqHeaders, timeoutSignal);
+            }
+          } catch (impitErr) {
+            if (signal?.aborted || timeoutSignal.aborted) throw impitErr;
+            res = await curlFetch(playlistUrl, reqHeaders, timeoutSignal);
+          }
+        } else {
+          res = await curlFetch(playlistUrl, reqHeaders, timeoutSignal);
+        }
         if (!res.ok) {
           throw new Error(`Upstream playlist fetch failed: HTTP ${res.status}`);
         }
@@ -172,11 +194,10 @@ export class PlaylistHarvesterService {
         }
         return text.includes("#EXTM3U") ? text : `#EXTM3U\n${text}`;
       } catch (e) {
-        if (
-          signal?.aborted ||
-          (e as Error).name === "AbortError" ||
-          attempt === maxAttempts - 1
-        ) {
+        if (signal?.aborted) {
+          throw e;
+        }
+        if (attempt === maxAttempts - 1) {
           this.failedPlaylistCache.set(playlistUrl, true, 60000);
           throw e;
         }
@@ -186,6 +207,9 @@ export class PlaylistHarvesterService {
           "PlaylistHarvester",
         );
         await Bun.sleep(BACKOFF_MS[attempt] ?? 2500);
+        if (signal?.aborted) {
+          throw new DOMException("The operation was aborted", "AbortError");
+        }
       }
     }
     this.failedPlaylistCache.set(playlistUrl, true, 60000);
@@ -200,23 +224,36 @@ export class PlaylistHarvesterService {
     signal?: AbortSignal,
   ): Promise<boolean> {
     try {
-      const timeoutSignal = AbortSignal.timeout(3000);
-      const combined = signal
-        ? AbortSignal.any([signal, timeoutSignal])
-        : timeoutSignal;
+      const combined = withTimeoutSignal(3000, signal);
       let res = await fetch(segUrl, {
         method: "HEAD",
         headers,
         signal: combined,
       });
-      if (res.status === 405) {
-        res = await fetch(segUrl, {
-          method: "GET",
-          headers: { ...headers, Range: "bytes=0-1" },
+      res.body?.cancel().catch(() => {});
+      if (res.status >= 200 && res.status < 400) {
+        return true;
+      }
+      if (res.status === 404 || res.status === 410) {
+        return false;
+      }
+      if (
+        res.status === 400 ||
+        res.status === 403 ||
+        res.status === 405 ||
+        res.status === 501 ||
+        res.status === 502 ||
+        res.status === 503
+      ) {
+        res = await smartFetch(segUrl, {
+          headers,
+          range: "bytes=0-1",
           signal: combined,
         });
+        res.body?.cancel().catch(() => {});
+        return res.status >= 200 && res.status < 400;
       }
-      return res.status >= 200 && res.status < 400;
+      return false;
     } catch {
       return true;
     }
@@ -229,8 +266,9 @@ export class PlaylistHarvesterService {
     const headers = this.pickForwardableHeaders(payload.video.headers);
     const visited = new Set<string>();
     const unplayableVariants = new Set<string>();
+    const pendingBackground: Array<{ url: string; depth: number }> = [];
     let okCount = 0;
-    let mediaOkCount = 0;
+    let videoMediaOkCount = 0;
     let totalBytes = 0;
     let budgetExceeded = false;
     const body = payload.video.body || "";
@@ -241,29 +279,38 @@ export class PlaylistHarvesterService {
         payload.duration = Math.round(dur);
       }
     }
-    const deadline = Date.now() + PlaylistHarvesterService.HARVEST_BUDGET_MS;
+    const budgetSignal = withTimeoutSignal(
+      PlaylistHarvesterService.HARVEST_BUDGET_MS,
+      signal,
+    );
 
     const harvestOne = async (
       url: string,
       bodyText: string | null,
       depth: number,
       isBackground: boolean = false,
+      isAudio: boolean = false,
     ): Promise<void> => {
-      if (visited.has(url) || visited.size >= 10) return;
+      if (visited.has(url) || visited.size >= 16) return;
       if (!isBackground && signal?.aborted) return;
-      if (!isBackground && Date.now() > deadline) {
+      if (!isBackground && budgetSignal.aborted) {
         budgetExceeded = true;
         return;
       }
       visited.add(url);
+      if (isBackground && payload.variantUrls && !payload.variantUrls.includes(url)) {
+        payload.variantUrls.push(url);
+      }
 
-      const activeSignal = isBackground ? undefined : signal;
+      const activeSignal = isBackground ? undefined : budgetSignal;
       let text = bodyText;
       if (text === null) {
         try {
           text = await this.fetchPlaylistText(url, headers, activeSignal, 2);
         } catch (e) {
-          if (activeSignal?.aborted || (e as Error).name === "AbortError") {
+          if (signal?.aborted) return;
+          if (!isBackground && budgetSignal.aborted) {
+            budgetExceeded = true;
             return;
           }
           logger.warn(
@@ -292,7 +339,11 @@ export class PlaylistHarvesterService {
             headers,
             activeSignal,
           );
-          if (activeSignal?.aborted) return;
+          if (signal?.aborted) return;
+          if (!isBackground && budgetSignal.aborted) {
+            budgetExceeded = true;
+            return;
+          }
           if (!playable) {
             logger.warn(
               `Variant playlist segment check failed (unplayable upstream): ${url.slice(0, 100)}`,
@@ -303,7 +354,9 @@ export class PlaylistHarvesterService {
             return;
           }
         }
-        mediaOkCount++;
+        if (!isAudio) {
+          videoMediaOkCount++;
+        }
         const dur = extractDurationFromMediaPlaylist(text);
         if (dur > 0 && (!payload.duration || dur > payload.duration)) {
           payload.duration = Math.round(dur);
@@ -317,8 +370,7 @@ export class PlaylistHarvesterService {
       totalBytes += text.length;
 
       if (text.includes("#EXT-X-STREAM-INF") && depth < 2) {
-        const priorityChildren: string[] = [];
-        const backgroundChildren: string[] = [];
+        const audioChildren: string[] = [];
         const parsedVariants: {
           url: string;
           score: number;
@@ -331,11 +383,13 @@ export class PlaylistHarvesterService {
         for (const line of text.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (trimmed.startsWith("#EXT-X-MEDIA:")) {
-            const uri = trimmed.match(/URI="([^"]+)"/i)?.[1];
-            if (uri) {
-              try {
-                priorityChildren.push(resolveUrlWithBaseParams(uri, url));
-              } catch {}
+            if (/TYPE=AUDIO/i.test(trimmed)) {
+              const uri = trimmed.match(/URI="([^"]+)"/i)?.[1];
+              if (uri) {
+                try {
+                  audioChildren.push(resolveUrlWithBaseParams(uri, url));
+                } catch {}
+              }
             }
             continue;
           }
@@ -371,32 +425,30 @@ export class PlaylistHarvesterService {
 
         finalParsed.sort((a, b) => b.score - a.score);
         const topVariants = finalParsed.slice(0, 2);
-        for (const v of topVariants) {
-          priorityChildren.push(v.url);
-        }
+        const priorityChildren: Array<{ url: string; isAudio: boolean }> = [
+          ...topVariants.map((v) => ({ url: v.url, isAudio: false })),
+          ...audioChildren.slice(0, 3).map((u) => ({ url: u, isAudio: true })),
+        ];
         const lowerVariants = finalParsed.slice(
           2,
           PlaylistHarvesterService.MAX_VARIANTS_PER_VOD,
         );
         for (const v of lowerVariants) {
-          backgroundChildren.push(v.url);
+          pendingBackground.push({ url: v.url, depth: depth + 1 });
         }
 
-        for (const childUrl of priorityChildren) {
-          if (activeSignal?.aborted) break;
-          await harvestOne(childUrl, null, depth + 1);
-          if (activeSignal?.aborted) break;
-          await Bun.sleep(150);
-        }
-
-        if (backgroundChildren.length > 0 && !activeSignal?.aborted) {
-          void (async () => {
-            for (const childUrl of backgroundChildren) {
-              await Bun.sleep(250);
-              await harvestOne(childUrl, null, depth + 1, true).catch(() => {});
-            }
-          })();
-        }
+        const prioritySem = new Semaphore(4);
+        await Promise.all(
+          priorityChildren.map((child) =>
+            prioritySem
+              .run(
+                () =>
+                  harvestOne(child.url, null, depth + 1, false, child.isAudio),
+                activeSignal,
+              )
+              .catch(() => {}),
+          ),
+        );
       }
     };
 
@@ -406,7 +458,7 @@ export class PlaylistHarvesterService {
       await harvestOne(payload.video.url, null, 0);
     }
 
-    if (isMaster && mediaOkCount === 0) {
+    if (isMaster && videoMediaOkCount === 0) {
       logger.warn(
         `Master playlist has variants declared but 0 media variants succeeded harvest for: ${payload.video.url.slice(0, 100)}`,
         "PlaylistHarvester",
@@ -418,6 +470,17 @@ export class PlaylistHarvesterService {
       payload.unplayableVariantUrls = unplayableVariants;
     }
     payload.variantUrls = Array.from(new Set([...visited]));
+
+    if (pendingBackground.length > 0 && !signal?.aborted) {
+      const bgSem = new Semaphore(2);
+      void Promise.all(
+        pendingBackground.map((item) =>
+          bgSem
+            .run(() => harvestOne(item.url, null, item.depth, true, false))
+            .catch(() => {}),
+        ),
+      );
+    }
     logger.info(
       `Harvested ${okCount}/${visited.size} playlist(s) (${Math.round(totalBytes / 1024)}KB${budgetExceeded ? ", budget exceeded — rest fetch live" : ""}) for: ${payload.video.url.slice(0, 100)}`,
       "PlaylistHarvester",

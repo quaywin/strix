@@ -5,7 +5,7 @@ import {
   scraperEngine,
 } from "../ScraperEngine";
 import { logger } from "../../logger";
-import { smartFetch } from "../../utils/http";
+import { smartFetch, withTimeoutSignal } from "../../utils/http";
 
 export interface ExtractedStream {
   url: string;
@@ -137,175 +137,240 @@ export class CinejoyExtractor {
     const type = (watchMatch?.[1] as "movie" | "tv") ?? "movie";
     const tmdbId = Number(watchMatch?.[2] ?? 0);
 
-    return scraperEngine.runWithScrapeSlot(async () => {
-      const context = await provider.acquireContext();
-      const page = await context.newPage();
-      const popups = new Set<typeof page>();
-      page.on("popup", (popup) => {
-        popups.add(popup);
-        popup.close().catch(() => {}).finally(() => popups.delete(popup));
-      });
-
-      try {
-        let masterUrl: string | null = null;
-        let resolveMaster: ((url: string) => void) | null = null;
-        const masterPromise = new Promise<string>((res) => {
-          resolveMaster = res;
+    const slotResult = await scraperEngine.runWithScrapeSlot<{
+      url: string;
+      body?: string;
+    }>(
+      async () => {
+        const context = await provider.acquireContext();
+        const page = await context.newPage();
+        const popups = new Set<typeof page>();
+        page.on("popup", (popup) => {
+          popups.add(popup);
+          popup.close().catch(() => {}).finally(() => popups.delete(popup));
         });
 
-        // Single page-scoped route: stub TMDB and block heavy static assets,
-        // media chunks, and ad trackers so Chromium doesn't waste RAM/bandwidth.
-        await page.route("**/*", (route) => {
-          const req = route.request();
-          const reqUrl = req.url();
-          if (/^https:\/\/api\.themoviedb\.org\//.test(reqUrl)) {
-            return route
-              .fulfill({
-                status: 200,
-                contentType: "application/json",
-                body: JSON.stringify(tmdbStub(tmdbId, type)),
-              })
-              .catch(() => {});
-          }
-          if (MASTER_RE.test(reqUrl)) {
-            return route.continue().catch(() => {});
-          }
-          if (masterUrl || signal?.aborted) {
-            return route.abort().catch(() => {});
-          }
-          const typeRes = req.resourceType();
-          const lower = reqUrl.toLowerCase();
-          if (
-            typeRes === "image" ||
-            typeRes === "font" ||
-            typeRes === "stylesheet" ||
-            MEDIA_CHUNK_REGEX.test(lower) ||
-            AD_TRACKER_REGEX.test(lower)
-          ) {
-            return route.abort().catch(() => {});
-          }
-          return route.continue().catch(() => {});
-        });
+        try {
+          let masterUrl: string | null = null;
+          let resolveMaster: ((url: string) => void) | null = null;
+          const masterPromise = new Promise<string>((res) => {
+            resolveMaster = res;
+          });
 
-        page.on("request", (req) => {
-          if (!masterUrl && MASTER_RE.test(req.url())) {
-            masterUrl = req.url();
-            resolveMaster?.(masterUrl);
-          }
-        });
+          let masterBody: string | undefined;
+          let bodyDone = false;
+          let resolveBodyWait: (() => void) | null = null;
+          const bodyWaitPromise = new Promise<void>((res) => {
+            resolveBodyWait = res;
+          });
 
-        const waitOrMaster = async (maxMs: number): Promise<boolean> => {
-          if (masterUrl) return true;
-          if (signal?.aborted) return false;
-          let timerId: NodeJS.Timeout | undefined;
-          let onAbort: (() => void) | undefined;
-          try {
-            return await new Promise<boolean>((resolve) => {
-              timerId = setTimeout(() => resolve(false), maxMs);
-              masterPromise.then(() => resolve(true));
-              if (signal) {
-                onAbort = () => resolve(false);
-                signal.addEventListener("abort", onAbort, { once: true });
-              }
-            });
-          } finally {
-            if (timerId !== undefined) clearTimeout(timerId);
-            if (signal && onAbort) {
-              signal.removeEventListener("abort", onAbort);
+          // Single page-scoped route: stub TMDB and block heavy static assets,
+          // media chunks, and ad trackers so Chromium doesn't waste RAM/bandwidth.
+          await page.route("**/*", (route) => {
+            const req = route.request();
+            const reqUrl = req.url();
+            if (/^https:\/\/api\.themoviedb\.org\//.test(reqUrl)) {
+              return route
+                .fulfill({
+                  status: 200,
+                  contentType: "application/json",
+                  body: JSON.stringify(tmdbStub(tmdbId, type)),
+                })
+                .catch(() => {});
             }
-          }
-        };
+            if (MASTER_RE.test(reqUrl)) {
+              return route.continue().catch(() => {});
+            }
+            if (masterUrl || signal?.aborted) {
+              return route.abort().catch(() => {});
+            }
+            const typeRes = req.resourceType();
+            const lower = reqUrl.toLowerCase();
+            if (
+              typeRes === "image" ||
+              typeRes === "font" ||
+              typeRes === "stylesheet" ||
+              MEDIA_CHUNK_REGEX.test(lower) ||
+              AD_TRACKER_REGEX.test(lower)
+            ) {
+              return route.abort().catch(() => {});
+            }
+            return route.continue().catch(() => {});
+          });
 
-      const t0 = Date.now();
-      logger.info(
-        `cinejoy: opening ${path} in headless browser`,
-        "CinejoyExtractor",
-      );
-      await page.goto(CINEJOY_ORIGIN + path, {
-        timeout: PAGE_LOAD_TIMEOUT_MS,
-        waitUntil: "commit",
-      });
+          page.on("request", (req) => {
+            if (!masterUrl && MASTER_RE.test(req.url())) {
+              masterUrl = req.url();
+              resolveMaster?.(masterUrl);
+            }
+          });
 
-      let errorRetries = 0;
-      let nudge = false;
-      while (!masterUrl && Date.now() - t0 < RESOLVE_TIMEOUT_MS) {
-        if (signal?.aborted) {
-          throw new DOMException("The operation was aborted", "AbortError");
-        }
-        // Yield immediately the moment master.m3u8 arrives, avoiding rigid 2s sleep blocks
-        const found = await waitOrMaster(1500);
-        if (found || masterUrl) break;
+          page.on("response", (res) => {
+            if (!MASTER_RE.test(res.url()) || bodyDone) return;
+            const status = res.status();
+            if (status >= 200 && status < 300) {
+              res
+                .text()
+                .then((txt) => {
+                  if (txt && txt.includes("#EXTM3U")) {
+                    masterBody = txt;
+                  }
+                })
+                .catch(() => {})
+                .finally(() => {
+                  bodyDone = true;
+                  resolveBodyWait?.();
+                });
+            } else if (status >= 400) {
+              bodyDone = true;
+              resolveBodyWait?.();
+            }
+          });
 
-        const st = await page
-          .evaluate(() => ({
-            // cinejoy's own client-side TMDB fetches fail on reset-prone
-            // networks (api.themoviedb.org SNI resets); the SPA then shows
-            // "Oops! We couldn't find this" — its Try Again re-runs resolve.
-            errState:
-              (document.body?.innerText ?? "").includes("couldn't find this"),
-            hasVideo: Boolean(document.querySelector("video")),
-          }))
-          .catch(() => ({ errState: false, hasVideo: false }));
+          const waitOrMaster = async (maxMs: number): Promise<boolean> => {
+            if (masterUrl) return true;
+            if (signal?.aborted) return false;
+            let timerId: NodeJS.Timeout | undefined;
+            let onAbort: (() => void) | undefined;
+            try {
+              return await new Promise<boolean>((resolve) => {
+                timerId = setTimeout(() => resolve(false), maxMs);
+                masterPromise.then(() => resolve(true));
+                if (signal) {
+                  onAbort = () => resolve(false);
+                  signal.addEventListener("abort", onAbort, { once: true });
+                }
+              });
+            } finally {
+              if (timerId !== undefined) clearTimeout(timerId);
+              if (signal && onAbort) {
+                signal.removeEventListener("abort", onAbort);
+              }
+            }
+          };
 
-        if (st.errState && errorRetries < MAX_ERROR_RETRIES) {
-          errorRetries++;
+          const t0 = Date.now();
           logger.info(
-            `cinejoy: page error state, retrying (${errorRetries}/${MAX_ERROR_RETRIES})`,
+            `cinejoy: opening ${path} in headless browser`,
             "CinejoyExtractor",
           );
-          await page
-            .getByRole("button", { name: "Try Again" })
-            .click({ timeout: 3000 })
-            .catch(() => {});
-          await waitOrMaster(ERROR_RETRY_COOLDOWN_MS);
-          continue;
-        }
+          await page.goto(CINEJOY_ORIGIN + path, {
+            timeout: PAGE_LOAD_TIMEOUT_MS,
+            waitUntil: "commit",
+          });
 
-        // Trusted-event play nudge: the player may need one interaction on a
-        // fresh profile. Only the video element / viewport center — blind
-        // clicking hit nav buttons and navigated away during probing.
-        if (!masterUrl && (nudge = !nudge)) {
-          await page
-            .locator("video")
-            .first()
-            .click({ timeout: 2000, force: true })
-            .catch(() => {});
-          if (!masterUrl && !st.hasVideo) {
-            await page.mouse.click(640, 360).catch(() => {});
+          let errorRetries = 0;
+          let nudge = false;
+          while (!masterUrl && Date.now() - t0 < RESOLVE_TIMEOUT_MS) {
+            if (signal?.aborted) {
+              throw new DOMException("The operation was aborted", "AbortError");
+            }
+            // Yield immediately the moment master.m3u8 arrives, avoiding rigid 2s sleep blocks
+            const found = await waitOrMaster(1500);
+            if (found || masterUrl) break;
+
+            const st = await page
+              .evaluate(() => ({
+                // cinejoy's own client-side TMDB fetches fail on reset-prone
+                // networks (api.themoviedb.org SNI resets); the SPA then shows
+                // "Oops! We couldn't find this" — its Try Again re-runs resolve.
+                errState: (document.body?.innerText ?? "").includes(
+                  "couldn't find this",
+                ),
+                hasVideo: Boolean(document.querySelector("video")),
+              }))
+              .catch(() => ({ errState: false, hasVideo: false }));
+
+            if (st.errState && errorRetries < MAX_ERROR_RETRIES) {
+              errorRetries++;
+              logger.info(
+                `cinejoy: page error state, retrying (${errorRetries}/${MAX_ERROR_RETRIES})`,
+                "CinejoyExtractor",
+              );
+              await page
+                .getByRole("button", { name: "Try Again" })
+                .click({ timeout: 3000 })
+                .catch(() => {});
+              await waitOrMaster(ERROR_RETRY_COOLDOWN_MS);
+              continue;
+            }
+
+            // Trusted-event play nudge: the player may need one interaction on a
+            // fresh profile. Only the video element / viewport center — blind
+            // clicking hit nav buttons and navigated away during probing.
+            if (!masterUrl && (nudge = !nudge)) {
+              await page
+                .locator("video")
+                .first()
+                .click({ timeout: 2000, force: true })
+                .catch(() => {});
+              if (!masterUrl && !st.hasVideo) {
+                await page.mouse.click(640, 360).catch(() => {});
+              }
+            }
           }
+
+          if (!masterUrl) {
+            throw new Error(
+              `cinejoy: no master.m3u8 captured within ${Math.round(RESOLVE_TIMEOUT_MS / 1000)}s`,
+            );
+          }
+
+          // Give the in-flight browser response a short window to capture the
+          // master body so we avoid a duplicate smartFetch whenever possible.
+          if (!bodyDone && !signal?.aborted) {
+            let timerId: NodeJS.Timeout | undefined;
+            let onAbort: (() => void) | undefined;
+            try {
+              await new Promise<void>((resolve) => {
+                timerId = setTimeout(resolve, 2500);
+                bodyWaitPromise.then(resolve);
+                if (signal) {
+                  onAbort = () => resolve();
+                  signal.addEventListener("abort", onAbort, { once: true });
+                }
+              });
+            } finally {
+              if (timerId !== undefined) clearTimeout(timerId);
+              if (signal && onAbort) {
+                signal.removeEventListener("abort", onAbort);
+              }
+            }
+          }
+
+          logger.info(
+            `cinejoy: resolved master in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${masterUrl}`,
+            "CinejoyExtractor",
+          );
+          return { url: masterUrl, body: masterBody };
+        } finally {
+          for (const p of popups) {
+            if (!p.isClosed()) await p.close().catch(() => {});
+          }
+          popups.clear();
+          await page.close().catch(() => {});
+          await provider.releaseContext();
         }
-      }
+      },
+      signal,
+      "vod",
+    );
 
-      if (!masterUrl) {
-        throw new Error(
-          `cinejoy: no master.m3u8 captured within ${Math.round(RESOLVE_TIMEOUT_MS / 1000)}s`,
-        );
-      }
+    const headers = {
+      // lightspeed.st rejects requests without the site Origin (plain
+      // curl → 404 "Removed"); nebula-family hosts ignore headers. Both
+      // values match what the page's own player sends.
+      origin: CINEJOY_ORIGIN,
+      referer: CINEJOY_ORIGIN + path,
+    };
 
-      logger.info(
-        `cinejoy: resolved master in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${masterUrl}`,
-        "CinejoyExtractor",
-      );
-      const headers = {
-        // lightspeed.st rejects requests without the site Origin (plain
-        // curl → 404 "Removed"); nebula-family hosts ignore headers. Both
-        // values match what the page's own player sends.
-        origin: CINEJOY_ORIGIN,
-        referer: CINEJOY_ORIGIN + path,
-      };
-
-      // Capture the master body while we're here: consumers need it for
-      // rendition parsing and to classify the stream without a second
-      // upstream fetch. Non-fatal — URL-only results still play.
-      let body: string | undefined;
+    // Fallback fetch outside the browser semaphore slot when Chromium didn't capture the body.
+    let body = slotResult.body;
+    if (!body) {
       try {
-        const timeoutSignal = AbortSignal.timeout(8000);
-        const combinedSignal = signal
-          ? AbortSignal.any([signal, timeoutSignal])
-          : timeoutSignal;
-        const res = await smartFetch(masterUrl, {
+        const res = await smartFetch(slotResult.url, {
           headers: { ...headers, "accept-encoding": "identity" },
-          signal: combinedSignal,
+          signal: withTimeoutSignal(8000, signal),
         });
         if (res.ok) {
           body = await res.text();
@@ -316,16 +381,8 @@ export class CinejoyExtractor {
           "CinejoyExtractor",
         );
       }
+    }
 
-        return { url: masterUrl, headers, body };
-      } finally {
-        for (const p of popups) {
-          if (!p.isClosed()) await p.close().catch(() => {});
-        }
-        popups.clear();
-        await page.close().catch(() => {});
-        await provider.releaseContext();
-      }
-    }, signal);
+    return { url: slotResult.url, headers, body };
   }
 }

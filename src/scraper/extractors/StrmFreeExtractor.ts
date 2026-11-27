@@ -1,4 +1,4 @@
-import { DEFAULT_USER_AGENT } from "../../utils/http";
+import { DEFAULT_USER_AGENT, withTimeoutSignal } from "../../utils/http";
 
 export interface ExtractedStream {
   url: string;
@@ -16,7 +16,10 @@ export class StrmFreeExtractor {
   /**
    * Extract m3u8 stream URL directly via HTTP without launching a browser.
    */
-  static async extract(embedUrl: string): Promise<ExtractedStream> {
+  static async extract(
+    embedUrl: string,
+    signal?: AbortSignal,
+  ): Promise<ExtractedStream> {
     const parsedUrl = new URL(embedUrl);
     const origin = parsedUrl.origin;
 
@@ -29,7 +32,7 @@ export class StrmFreeExtractor {
         "Accept":
           "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       },
-      signal: AbortSignal.timeout(8000),
+      signal: withTimeoutSignal(8000, signal),
     });
 
     if (!pageRes.ok) {
@@ -84,7 +87,7 @@ export class StrmFreeExtractor {
         "Referer": embedUrl,
         "Accept": "application/json, text/plain, */*",
       },
-      signal: AbortSignal.timeout(5000),
+      signal: withTimeoutSignal(5000, signal),
     });
 
     if (!keyRes.ok) {

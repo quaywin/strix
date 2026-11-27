@@ -212,7 +212,7 @@ export class PlaywrightBrowserProvider {
       "--disable-gpu",
       "--disable-software-rasterizer",
       "--mute-audio",
-      "--renderer-process-limit=2",
+      `--renderer-process-limit=${Math.max(2, CONFIG.SCRAPER.MAX_CONCURRENT)}`,
       "--disable-accelerated-video-decode",
       "--disable-webrtc",
       "--disk-cache-size=10485760", // Cap disk cache to 10MB

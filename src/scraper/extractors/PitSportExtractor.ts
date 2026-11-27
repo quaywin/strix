@@ -1,3 +1,4 @@
+import { withTimeoutSignal } from "../../utils/http";
 import type { ExtractedStream } from "./StrmFreeExtractor";
 
 export class PitSportExtractor {
@@ -13,7 +14,10 @@ export class PitSportExtractor {
    * Extracts the underlying embed or stream URL directly via PitSport's SvelteKit JSON API.
    * Eliminates the need to load the pitsport SPA bundle in Chromium.
    */
-  static async extract(targetUrl: string): Promise<ExtractedStream | null> {
+  static async extract(
+    targetUrl: string,
+    signal?: AbortSignal,
+  ): Promise<ExtractedStream | null> {
     const match = targetUrl.match(/\/programs\/(\d+)/i);
     if (!match || !match[1]) {
       return null;
@@ -32,7 +36,7 @@ export class PitSportExtractor {
         "Origin": origin,
         "Accept": "application/json, text/plain, */*",
       },
-      signal: AbortSignal.timeout(6000),
+      signal: withTimeoutSignal(6000, signal),
     });
 
     if (!res.ok) {

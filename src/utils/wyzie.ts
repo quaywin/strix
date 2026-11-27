@@ -1,4 +1,5 @@
 import type { RawSubtitleCandidate } from "./subtitles";
+import { withTimeoutSignal } from "./http";
 
 /**
  * Wyzie Subtitles (sub.wyzie.io) fallback client. The /search endpoint takes
@@ -50,7 +51,7 @@ export async function fetchWyzieSubtitles(
 
   const res = await fetch(`${WYZIE_API_BASE}/search?${params}`, {
     headers: { accept: "application/json" },
-    signal: opts.signal ?? AbortSignal.timeout(8000),
+    signal: withTimeoutSignal(8000, opts.signal),
   });
   if (!res.ok) return [];
 

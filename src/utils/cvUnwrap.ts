@@ -1,4 +1,8 @@
+import { promisify } from "node:util";
 import zlib from "node:zlib";
+
+const inflateAsync = promisify(zlib.inflate);
+const gunzipAsync = promisify(zlib.gunzip);
 
 // Markers used by Cinevid / TikTok-CDN packing
 const MARKER_TIKTIKPX = new Uint8Array([84, 73, 75, 84, 73, 75, 80, 88]); // "TIKTIKPX"
@@ -89,16 +93,33 @@ export function trimToTsPackets(buf: Uint8Array): Uint8Array {
 }
 
 /**
- * Searches for a subarray needle inside a haystack buffer.
+ * Checks if a byte buffer starts with an ISO BMFF / fMP4 box signature
+ * (`ftyp`, `styp`, `moof`, `sidx`, `moov` at bytes 4..7).
+ */
+export function isFmp4Segment(buf: Uint8Array): boolean {
+  if (buf.length < 8) return false;
+  const b4 = buf[4]!;
+  const b5 = buf[5]!;
+  const b6 = buf[6]!;
+  const b7 = buf[7]!;
+  return (
+    (b4 === 0x66 && b5 === 0x74 && b6 === 0x79 && b7 === 0x70) || // ftyp
+    (b4 === 0x73 && b5 === 0x74 && b6 === 0x79 && b7 === 0x70) || // styp
+    (b4 === 0x6d && b5 === 0x6f && b6 === 0x6f && b7 === 0x66) || // moof
+    (b4 === 0x73 && b5 === 0x69 && b6 === 0x64 && b7 === 0x78) || // sidx
+    (b4 === 0x6d && b5 === 0x6f && b6 === 0x6f && b7 === 0x76) // moov
+  );
+}
+
+/**
+ * Searches for a subarray needle inside a haystack buffer using native Buffer.indexOf.
  */
 function indexOfSubarray(haystack: Uint8Array, needle: Uint8Array): number {
-  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
-    for (let j = 0; j < needle.length; j++) {
-      if (haystack[i + j] !== needle[j]) continue outer;
-    }
-    return i;
-  }
-  return -1;
+  return Buffer.from(
+    haystack.buffer,
+    haystack.byteOffset,
+    haystack.byteLength,
+  ).indexOf(needle);
 }
 
 /**
@@ -171,10 +192,12 @@ function unwrapPngChunks(data: Uint8Array): Uint8Array | null {
   return null;
 }
 
-/**
- * Extracts and defilters pixel bytes from a PNG's IDAT chunks.
- */
-function defilterPngIdat(pngData: Uint8Array): Uint8Array | null {
+function parsePngIdatHeader(pngData: Uint8Array): {
+  width: number;
+  height: number;
+  colorType: number;
+  compressedIdat: Uint8Array;
+} | null {
   if (!isPng(pngData)) return null;
 
   let offset = 8;
@@ -225,7 +248,6 @@ function defilterPngIdat(pngData: Uint8Array): Uint8Array | null {
     return null;
   }
 
-  // Concatenate all IDAT chunks
   const compressedIdat = new Uint8Array(totalIdatLength);
   let pos = 0;
   for (const chunk of idatChunks) {
@@ -233,14 +255,15 @@ function defilterPngIdat(pngData: Uint8Array): Uint8Array | null {
     pos += chunk.length;
   }
 
-  // Decompress IDAT with zlib deflate
-  let inflated: Uint8Array;
-  try {
-    inflated = zlib.inflateSync(compressedIdat);
-  } catch (_) {
-    return null;
-  }
+  return { width, height, colorType, compressedIdat };
+}
 
+function defilterInflatedPixels(
+  inflated: Uint8Array,
+  width: number,
+  height: number,
+  colorType: number,
+): Uint8Array | null {
   const bpp = colorType === 6 ? 4 : 3;
   const stride = width * bpp;
   const expectedLength = height * (1 + stride);
@@ -252,10 +275,10 @@ function defilterPngIdat(pngData: Uint8Array): Uint8Array | null {
   let inPos = 0;
   let outPos = 0;
   let prevRow = new Uint8Array(stride);
+  let currRow = new Uint8Array(stride);
 
   for (let row = 0; row < height; row++) {
     const filterType = inflated[inPos++]!;
-    const currRow = new Uint8Array(stride);
 
     for (let x = 0; x < stride; x++) {
       const val = inflated[inPos + x]!;
@@ -286,7 +309,6 @@ function defilterPngIdat(pngData: Uint8Array): Uint8Array | null {
       currRow[x] = filt & 0xff;
     }
     inPos += stride;
-    prevRow = currRow;
 
     if (colorType === 2) {
       // Direct copy for RGB
@@ -300,28 +322,77 @@ function defilterPngIdat(pngData: Uint8Array): Uint8Array | null {
         outPixels[outPos++] = currRow[x + 2]!;
       }
     }
+
+    const tmp = prevRow;
+    prevRow = currRow;
+    currRow = tmp;
   }
 
   return outPixels;
 }
 
 /**
- * Extracts payload packed via TIKTIKPX inside PNG IDAT pixels.
+ * Extracts and defilters pixel bytes from a PNG's IDAT chunks.
  */
-function extractTikTikPx(pngData: Uint8Array): Uint8Array | null {
-  const pixels = defilterPngIdat(pngData);
-  if (!pixels || pixels.length < 12) return null;
+function defilterPngIdat(pngData: Uint8Array): Uint8Array | null {
+  const parsed = parsePngIdatHeader(pngData);
+  if (!parsed) return null;
 
+  let inflated: Uint8Array;
+  try {
+    inflated = zlib.inflateSync(parsed.compressedIdat);
+  } catch (_) {
+    return null;
+  }
+
+  return defilterInflatedPixels(
+    inflated,
+    parsed.width,
+    parsed.height,
+    parsed.colorType,
+  );
+}
+
+async function defilterPngIdatAsync(
+  pngData: Uint8Array,
+): Promise<Uint8Array | null> {
+  const parsed = parsePngIdatHeader(pngData);
+  if (!parsed) return null;
+
+  let inflated: Uint8Array;
+  try {
+    inflated = new Uint8Array(await inflateAsync(parsed.compressedIdat));
+  } catch (_) {
+    return null;
+  }
+
+  return defilterInflatedPixels(
+    inflated,
+    parsed.width,
+    parsed.height,
+    parsed.colorType,
+  );
+}
+
+function parseTikTikPxHeader(pixels: Uint8Array | null): Uint8Array | null {
+  if (!pixels || pixels.length < 12) return null;
   for (let i = 0; i < 8; i++) {
     if (pixels[i] !== MARKER_TIKTIKPX[i]) return null;
   }
-
   const payloadLen = readUInt32BE(pixels, 8);
   if (payloadLen <= 0 || 12 + payloadLen > pixels.length) return null;
-
   const payload = pixels.subarray(12, 12 + payloadLen);
   // Verify gzip magic bytes (0x1f, 0x8b)
   if (payload[0] !== 0x1f || payload[1] !== 0x8b) return null;
+  return payload;
+}
+
+/**
+ * Extracts payload packed via TIKTIKPX inside PNG IDAT pixels.
+ */
+function extractTikTikPx(pngData: Uint8Array): Uint8Array | null {
+  const payload = parseTikTikPxHeader(defilterPngIdat(pngData));
+  if (!payload) return null;
 
   try {
     const decompressed = zlib.gunzipSync(payload);
@@ -333,17 +404,29 @@ function extractTikTikPx(pngData: Uint8Array): Uint8Array | null {
   return null;
 }
 
-/**
- * Extracts MPEG-TS segments disguised in PNG compressed international text chunks (iTXt).
- * Seen on Matchora / TikTok CDN repackers where TS packets are base64-encoded, zlib-compressed,
- * and chunked into sequential `iTXt` metadata records (e.g. payload-0001 ... payload-0NNN).
- */
-function unwrapPngITXt(pngData: Uint8Array): Uint8Array | null {
-  if (!isPng(pngData) || pngData.length < 16) return null;
+async function extractTikTikPxAsync(
+  pngData: Uint8Array,
+): Promise<Uint8Array | null> {
+  const payload = parseTikTikPxHeader(await defilterPngIdatAsync(pngData));
+  if (!payload) return null;
+
+  try {
+    const decompressed = new Uint8Array(await gunzipAsync(payload));
+    if (isMpegTsStream(decompressed, 0)) {
+      return trimToTsPackets(decompressed);
+    }
+  } catch (_) {}
+
+  return null;
+}
+
+function parsePngITXtEntries(
+  pngData: Uint8Array,
+): Array<{ compFlag: number; textBytes: Uint8Array }> {
+  if (!isPng(pngData) || pngData.length < 16) return [];
 
   let offset = 8;
-  const parts: Uint8Array[] = [];
-  let totalPartsLength = 0;
+  const entries: Array<{ compFlag: number; textBytes: Uint8Array }> = [];
 
   while (offset + 8 <= pngData.length) {
     const size = readUInt32BE(pngData, offset);
@@ -371,23 +454,20 @@ function unwrapPngITXt(pngData: Uint8Array): Uint8Array | null {
         while (p < payload.length && payload[p] !== 0) p++;
         p++; // Skip null byte for transKeyword
 
-        const textBytes = payload.subarray(p);
-        if (compFlag === 1) {
-          try {
-            const decompressed = zlib.inflateSync(textBytes);
-            parts.push(decompressed);
-            totalPartsLength += decompressed.length;
-          } catch (_) {}
-        } else {
-          parts.push(textBytes);
-          totalPartsLength += textBytes.length;
-        }
+        entries.push({ compFlag, textBytes: payload.subarray(p) });
       }
     }
 
     offset += 12 + size; // 4 (len) + 4 (type) + size + 4 (crc)
   }
 
+  return entries;
+}
+
+function finalizeITXtParts(
+  parts: Uint8Array[],
+  totalPartsLength: number,
+): Uint8Array | null {
   if (parts.length === 0 || totalPartsLength === 0) {
     return null;
   }
@@ -421,6 +501,64 @@ function unwrapPngITXt(pngData: Uint8Array): Uint8Array | null {
   } catch (_) {}
 
   return null;
+}
+
+/**
+ * Extracts MPEG-TS segments disguised in PNG compressed international text chunks (iTXt).
+ * Seen on Matchora / TikTok CDN repackers where TS packets are base64-encoded, zlib-compressed,
+ * and chunked into sequential `iTXt` metadata records (e.g. payload-0001 ... payload-0NNN).
+ */
+function unwrapPngITXt(pngData: Uint8Array): Uint8Array | null {
+  const entries = parsePngITXtEntries(pngData);
+  if (entries.length === 0) return null;
+
+  const parts: Uint8Array[] = [];
+  let totalPartsLength = 0;
+  for (const entry of entries) {
+    if (entry.compFlag === 1) {
+      try {
+        const decompressed = zlib.inflateSync(entry.textBytes);
+        parts.push(decompressed);
+        totalPartsLength += decompressed.length;
+      } catch (_) {}
+    } else {
+      parts.push(entry.textBytes);
+      totalPartsLength += entry.textBytes.length;
+    }
+  }
+
+  return finalizeITXtParts(parts, totalPartsLength);
+}
+
+async function unwrapPngITXtAsync(
+  pngData: Uint8Array,
+): Promise<Uint8Array | null> {
+  const entries = parsePngITXtEntries(pngData);
+  if (entries.length === 0) return null;
+
+  const parts = await Promise.all(
+    entries.map(async (entry) => {
+      if (entry.compFlag === 1) {
+        try {
+          return new Uint8Array(await inflateAsync(entry.textBytes));
+        } catch (_) {
+          return null;
+        }
+      }
+      return entry.textBytes;
+    }),
+  );
+
+  const validParts: Uint8Array[] = [];
+  let totalPartsLength = 0;
+  for (const part of parts) {
+    if (part && part.length > 0) {
+      validParts.push(part);
+      totalPartsLength += part.length;
+    }
+  }
+
+  return finalizeITXtParts(validParts, totalPartsLength);
 }
 
 /**
@@ -480,8 +618,8 @@ export function hasDisguisedMediaSegments(m3u8Content: string): boolean {
  */
 export function needsUnwrap(data: Uint8Array): boolean {
   if (data.length === 0) return false;
-  // If it already starts with MPEG-TS sync byte 0x47 and has valid packets, it's raw TS
-  if (isMpegTsStream(data, 0)) {
+  // If it already starts with MPEG-TS sync byte 0x47 or fMP4 box, skip marker scans
+  if (isMpegTsStream(data, 0) || isFmp4Segment(data)) {
     return false;
   }
   return (
@@ -553,6 +691,61 @@ export function unwrapChunk(data: Uint8Array): Uint8Array {
   } catch (_) {
     // If unwrapping fails for any reason, return the original data safely
   }
+
+  return data;
+}
+
+/**
+ * Async variant of `unwrapChunk` that offloads zlib inflate/gunzip to libuv
+ * worker threads so large PNG/gzip chunks do not stall the event loop.
+ */
+export async function unwrapChunkAsync(data: Uint8Array): Promise<Uint8Array> {
+  if (!needsUnwrap(data)) {
+    return data;
+  }
+
+  try {
+    if (isWebP(data)) {
+      const webpTs = unwrapWebP(data);
+      if (webpTs) return webpTs;
+    }
+
+    if (isPng(data)) {
+      const pngChunkTs = unwrapPngChunks(data);
+      if (pngChunkTs) return pngChunkTs;
+
+      const pngITXtTs = await unwrapPngITXtAsync(data);
+      if (pngITXtTs) return pngITXtTs;
+
+      const pngPxTs = await extractTikTikPxAsync(data);
+      if (pngPxTs) return pngPxTs;
+    }
+
+    const rawIdx = indexOfSubarray(data, MARKER_TIKTIKRAW);
+    if (rawIdx >= 0) {
+      const payload = data.subarray(rawIdx + MARKER_TIKTIKRAW.length);
+      if (isMpegTsStream(payload, 0)) {
+        return trimToTsPackets(payload);
+      }
+    }
+
+    const gzIdx = indexOfSubarray(data, MARKER_TIKTIKTSGZ);
+    if (gzIdx >= 0) {
+      const payload = data.subarray(gzIdx + MARKER_TIKTIKTSGZ.length);
+      try {
+        const decompressed = new Uint8Array(await gunzipAsync(payload));
+        if (isMpegTsStream(decompressed, 0)) {
+          return trimToTsPackets(decompressed);
+        }
+      } catch (_) {}
+    }
+
+    for (let i = 0; i + TS_PACKET_SIZE <= data.length; i++) {
+      if (isMpegTsStream(data, i)) {
+        return trimToTsPackets(data.subarray(i));
+      }
+    }
+  } catch (_) {}
 
   return data;
 }

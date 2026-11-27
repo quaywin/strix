@@ -2,7 +2,13 @@ import { CONFIG } from "../config";
 import { logger } from "../logger";
 import { isM3u8StreamUrl } from "../scraper/ScraperEngine";
 import { NoSourceFoundError, scraperService } from "../services/scraper.service";
-import { getHeader, getRequestOrigin, smartFetch } from "../utils/http";
+import {
+  createReaderPassthroughStream,
+  getHeader,
+  getRequestOrigin,
+  readPeekChunks,
+  smartFetch,
+} from "../utils/http";
 import { proxyChunkUrl, rewriteM3u8Playlist } from "../utils/m3u8";
 import { hasDisguisedMediaSegments } from "../utils/cvUnwrap";
 import { rejectInvalidUrl } from "./helpers";
@@ -274,6 +280,10 @@ export const handleScrapeStream = async (
       const contentLength = upstream.headers.get("Content-Length");
       if (contentLength) headers.set("Content-Length", contentLength);
 
+      const MAX_STREAM_TEXT_BYTES = 8 * 1024 * 1024;
+      const upstreamContentLength = Number(contentLength || 0);
+      const isLargeBinary = upstreamContentLength > MAX_STREAM_TEXT_BYTES;
+
       const contentTypeLower = contentType?.toLowerCase() || "";
       const isMpegUrlType =
         contentTypeLower.includes("mpegurl") ||
@@ -284,10 +294,11 @@ export const handleScrapeStream = async (
           contentTypeLower.startsWith("audio/") ||
           /\.(mp4|mkv|webm|ts|m4s)($|\?)/i.test(streamUrl));
 
-      let isM3u8 = (isKnownM3u8 || isMpegUrlType) && !isBinaryVideoType;
+      let isM3u8 =
+        (isKnownM3u8 || isMpegUrlType) && !isBinaryVideoType && !isLargeBinary;
       let text: string | null = null;
 
-      if (isM3u8 || !isBinaryVideoType) {
+      if (isM3u8) {
         try {
           text = await upstream.text();
           if (text.trim().startsWith("#EXTM3U")) {
@@ -314,6 +325,89 @@ export const handleScrapeStream = async (
           text = await upstream.text();
           if (text.trim().startsWith("#EXTM3U")) {
             isM3u8 = true;
+          }
+        }
+      } else if (!isBinaryVideoType && !isLargeBinary) {
+        if (!upstream.body) {
+          text = await upstream.text();
+        } else {
+          const reader = upstream.body.getReader();
+          const {
+            chunks: peekChunks,
+            headBuf,
+            totalBytes: peekBytes,
+            done: streamDone,
+          } = await readPeekChunks(reader, 512);
+
+          if (peekBytes === 0) {
+            text = "";
+          } else {
+            const headText = new TextDecoder()
+              .decode(headBuf)
+              .replace(/^\uFEFF/, "")
+              .trimStart()
+              .toLowerCase();
+            const looksLikeText =
+              headText.startsWith("#extm3u") ||
+              headText.startsWith("<!doctype") ||
+              headText.startsWith("<html") ||
+              headText.startsWith("<meta");
+
+            if (!looksLikeText) {
+              // Binary stream (e.g. raw MPEG-TS or fMP4 with octet-stream/missing Content-Type):
+              // stream directly without buffering into RAM to prevent OOM.
+              return {
+                response: new Response(
+                  createReaderPassthroughStream(peekChunks, reader, streamDone),
+                  {
+                    status: upstream.status,
+                    headers,
+                  },
+                ),
+                fromCache,
+                extractedAt,
+              };
+            }
+
+            if (streamDone) {
+              text = new TextDecoder().decode(headBuf);
+            } else {
+              const chunks: Uint8Array[] = [...peekChunks];
+              let totalBytes = peekBytes;
+              let drainDone = false;
+              while (totalBytes <= MAX_STREAM_TEXT_BYTES) {
+                const { value, done } = await reader.read();
+                if (done) {
+                  drainDone = true;
+                  break;
+                }
+                if (value && value.byteLength > 0) {
+                  chunks.push(value);
+                  totalBytes += value.byteLength;
+                }
+              }
+              if (totalBytes > MAX_STREAM_TEXT_BYTES) {
+                return {
+                  response: new Response(
+                    createReaderPassthroughStream(chunks, reader, drainDone),
+                    {
+                      status: upstream.status,
+                      headers,
+                    },
+                  ),
+                  fromCache,
+                  extractedAt,
+                };
+              }
+
+              const combined = new Uint8Array(totalBytes);
+              let pos = 0;
+              for (const c of chunks) {
+                combined.set(c, pos);
+                pos += c.byteLength;
+              }
+              text = new TextDecoder().decode(combined);
+            }
           }
         }
       }

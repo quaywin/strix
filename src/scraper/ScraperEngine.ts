@@ -253,16 +253,27 @@ interface ScrapeSession {
 export class ScraperEngine {
   private browserProvider = PlaywrightBrowserProvider.shared;
   private semaphore = new Semaphore(CONFIG.SCRAPER.MAX_CONCURRENT);
+  private vodSemaphore = new Semaphore(
+    Math.max(1, CONFIG.SCRAPER.MAX_CONCURRENT - 1),
+  );
 
   /**
    * Runs a browser-backed task under the shared scrape concurrency semaphore.
    * Used by specialized browser extractors (e.g. CinejoyExtractor) so all
-   * Chromium tabs respect MAX_CONCURRENT_SCRAPES.
+   * Chromium tabs respect MAX_CONCURRENT_SCRAPES while reserving a slot for
+   * fast live-stream scrapes when MAX_CONCURRENT >= 2.
    */
   async runWithScrapeSlot<T>(
     task: () => Promise<T>,
     signal?: AbortSignal,
+    priority: "live" | "vod" = "vod",
   ): Promise<T> {
+    if (priority === "vod") {
+      return this.vodSemaphore.run(
+        () => this.semaphore.run(task, signal),
+        signal,
+      );
+    }
     return this.semaphore.run(task, signal);
   }
 
@@ -286,8 +297,12 @@ export class ScraperEngine {
       responseWaitMs: number;
       /** When provided, skips the response-promise wait if a stream was captured. */
       hasCapturedStream?: () => boolean;
-      registerHandlers: (session: ScrapeSession) => void;
+      registerHandlers: (session: ScrapeSession) => Promise<void> | void;
       processFrame: (frame: Frame, session: ScrapeSession) => Promise<void>;
+      onTick?: (
+        session: ScrapeSession,
+        processedFrameCount: number,
+      ) => Promise<void> | void;
     },
     assemble: () => T,
   ): Promise<T> {
@@ -397,15 +412,36 @@ export class ScraperEngine {
       // Background loop: click play controls / inspect frames every 500ms
       (async () => {
         while (!isDone && page && !page.isClosed()) {
+          let processedCount = 0;
           try {
-            const frames = page.frames();
-            await Promise.all(
-              frames.map((frame) =>
-                opts.processFrame(frame, session).catch(() => {}),
-              ),
-            );
+            const mainFrame = page.mainFrame();
+            const frames = page.frames().filter((f) => {
+              if (f.isDetached()) return false;
+              if (
+                loaderUrl &&
+                f === mainFrame &&
+                (f.url() === "about:blank" ||
+                  f.url().includes("/strix-embed-loader.html"))
+              ) {
+                return false;
+              }
+              return true;
+            });
+            processedCount = frames.length;
+            if (frames.length > 0) {
+              await Promise.all(
+                frames.map((frame) =>
+                  opts.processFrame(frame, session).catch(() => {}),
+                ),
+              );
+            }
           } catch (_) {
             // Ignore frame list retrieval errors
+          }
+          if (!isDone && opts.onTick) {
+            await Promise.resolve(opts.onTick(session, processedCount)).catch(
+              () => {},
+            );
           }
           await Promise.race([trackedSleep(500), donePromise]);
         }
@@ -530,16 +566,16 @@ export class ScraperEngine {
           responseWaitMs: 2000,
           hasCapturedStream: () =>
             Array.from(requestsMap.values()).some((r) =>
-              resolveM3u8Body
+              resolveM3u8Body && isM3u8StreamUrl(r.url)
                 ? Boolean(r.body?.includes("#EXTM3U"))
                 : r.body?.includes("#EXTM3U") ||
                   isM3u8StreamUrl(r.url) ||
                   isMpdStreamUrl(r.url),
             ),
-          registerHandlers: (session) => {
+          registerHandlers: async (session) => {
             // Block ads, trackers, images, fonts, and actual video/audio chunks.
             // Keep stylesheets enabled so player layout and getComputedStyle remain intact.
-            session.page.route("**/*", (route) => {
+            await session.page.route("**/*", (route) => {
               const req = route.request();
               const type = req.resourceType();
               const reqUrl = req.url().toLowerCase();
@@ -713,7 +749,7 @@ export class ScraperEngine {
               }
             });
           },
-          processFrame: async (frame, s) => {
+          processFrame: async (frame) => {
             // Poll and click play buttons; nudge player APIs
             await frame.evaluate((selectors: string[]) => {
               const btns = document.querySelectorAll(selectors.join(", "));
@@ -747,7 +783,8 @@ export class ScraperEngine {
                 }
               } catch (_) {}
             }, STREAM_CLICK_SELECTORS);
-
+          },
+          onTick: async (s) => {
             // Trusted mouse click fallback for players that require Event.isTrusted
             const now = Date.now();
             if (
@@ -804,11 +841,12 @@ export class ScraperEngine {
       );
     }
 
-    return this.semaphore.run(async () => {
+    return this.runWithScrapeSlot(async () => {
       let capturedVideo: RequestData | null = null;
       let domVideoFallback: RequestData | null = null;
       let stagedFallbackVideo: RequestData | null = null;
       let hasServerMenu = false;
+      let serverMenuFrame: Frame | null = null;
       let menuProbeCount = 0;
       let preferredServerAttempted = false;
       let preferredServerChecking = false;
@@ -816,7 +854,7 @@ export class ScraperEngine {
       let preferredServerSwitchedAt = 0;
       let sessionStartedAt = 0;
       let upstreamSourceApiFailed = false;
-      // Server-cycling state (shared across frames; only one frame acts per interval)
+      // Server-cycling state (scoped to the frame hosting ServerMenu)
       let cycleStartedAt = 0;
       let lastCycleAt = 0;
       let cycleIndex = 0;
@@ -857,9 +895,16 @@ export class ScraperEngine {
           signal,
           // Drain window that lets the m3u8 body attach to the captured video
           responseWaitMs: 1000,
-          registerHandlers: (s) => {
+          hasCapturedStream: () =>
+            Boolean(
+              capturedVideo &&
+                (capturedVideo.body ||
+                  (!isM3u8StreamUrl(capturedVideo.url) &&
+                    !isMpdStreamUrl(capturedVideo.url))),
+            ),
+          registerHandlers: async (s) => {
             sessionStartedAt = Date.now();
-            s.page.route("**/*", (route) => {
+            await s.page.route("**/*", (route) => {
               const req = route.request();
               const type = req.resourceType();
               const reqUrl = req.url().toLowerCase();
@@ -1000,9 +1045,13 @@ export class ScraperEngine {
               const isKnownM3u8 = isM3u8StreamUrl(resUrl);
               const isKnownMpd = isMpdStreamUrl(resUrl) || contentType.includes("dash+xml");
               const isJson = contentType.includes("application/json");
+              const isIgnoredNonPlaylist =
+                isJson ||
+                contentType.includes("application/wasm") ||
+                contentType.includes("text/vtt");
               const isFetchOrXhr =
                 (rType === "fetch" || rType === "xhr" || rType === "media") &&
-                !isJson;
+                !isIgnoredNonPlaylist;
               const isCandidate =
                 isKnownM3u8 ||
                 isKnownMpd ||
@@ -1086,73 +1135,153 @@ export class ScraperEngine {
             });
           },
           processFrame: async (frame, s) => {
-            // 1. Fail-fast on DOM error messages indicating no media / deleted file / 404
-            if (!capturedVideo && !stagedFallbackVideo) {
-              const notFoundState = await frame
-                .evaluate(() => {
-                  const text = (document.body?.innerText || "").toUpperCase();
-                  if (
-                    text.includes("MEDIA NOT FOUND") ||
-                    text.includes("VIDEO NOT FOUND") ||
-                    text.includes("FILE WAS DELETED") ||
-                    text.includes("CONTENT NOT FOUND") ||
-                    text.includes("NO STREAM AVAILABLE") ||
-                    text.includes("VIDEO HAS BEEN REMOVED")
-                  ) {
-                    return "media_not_found";
-                  }
-                  const title = (document.title || "").toLowerCase();
-                  if (title.includes("404 not found") || title === "not found") {
-                    return "title_not_found";
-                  }
-                  return null;
-                })
-                .catch(() => null);
+            const checkNotFound = !capturedVideo && !stagedFallbackVideo;
+            const checkVidnest =
+              url.includes("vidnest.fun") && !capturedVideo && !stagedFallbackVideo;
+            const checkMenu =
+              !preferredServerAttempted &&
+              !preferredServerChecking &&
+              !capturedVideo;
 
-              if (notFoundState) {
-                console.log(
-                  `[SCRAPER-VOD] Fail-fast: detected upstream not-found indicator ("${notFoundState}") for ${url}`,
-                );
-                s.markDone();
-                return;
-              }
+            const evalRes = await frame
+              .evaluate(
+                (args: {
+                  selectors: string[];
+                  checkNotFound: boolean;
+                  checkVidnest: boolean;
+                  checkMenu: boolean;
+                }) => {
+                  let notFoundState: string | null = null;
+                  let isStuckFetching = false;
+                  let upperText: string | null = null;
+                  const getUpperText = () => {
+                    if (upperText === null) {
+                      upperText = (document.body?.innerText || "").toUpperCase();
+                    }
+                    return upperText;
+                  };
+
+                  if (args.checkNotFound) {
+                    const text = getUpperText();
+                    if (
+                      text.includes("MEDIA NOT FOUND") ||
+                      text.includes("VIDEO NOT FOUND") ||
+                      text.includes("FILE WAS DELETED") ||
+                      text.includes("CONTENT NOT FOUND") ||
+                      text.includes("NO STREAM AVAILABLE") ||
+                      text.includes("VIDEO HAS BEEN REMOVED")
+                    ) {
+                      notFoundState = "media_not_found";
+                    } else {
+                      const title = (document.title || "").toLowerCase();
+                      if (title.includes("404 not found") || title === "not found") {
+                        notFoundState = "title_not_found";
+                      }
+                    }
+                  }
+
+                  if (args.checkVidnest && !notFoundState) {
+                    const hasLoading = Boolean(
+                      document.querySelector('[class*="LoadingState"]'),
+                    );
+                    const text = getUpperText();
+                    const hasFetching = text.includes("FETCHING, ONE MOMENT");
+                    const hasVideo = Boolean(document.querySelector("video"));
+                    const hasServerMenu = Boolean(
+                      document.querySelector('[class*="ServerMenu"]'),
+                    );
+                    const hasPlayer = Boolean(
+                      document.querySelector(
+                        "#player, .jwplayer, .art-video-player, iframe",
+                      ),
+                    );
+                    isStuckFetching =
+                      (hasLoading || hasFetching) &&
+                      !hasVideo &&
+                      !hasServerMenu &&
+                      !hasPlayer;
+                  }
+
+                  const hasMenu = args.checkMenu
+                    ? Boolean(document.querySelector('[class*="ServerMenu"]'))
+                    : false;
+
+                  if (notFoundState || isStuckFetching) {
+                    return {
+                      notFoundState,
+                      isStuckFetching,
+                      hasMenu,
+                      videoSrc: "",
+                    };
+                  }
+
+                  // Click play controls; nudge player APIs
+                  const btns = document.querySelectorAll(
+                    args.selectors.join(", "),
+                  );
+                  btns.forEach((btn) => {
+                    if (btn && typeof (btn as HTMLElement).click === "function") {
+                      const style = window.getComputedStyle(btn);
+                      if (
+                        style.display !== "none" &&
+                        style.visibility !== "hidden"
+                      ) {
+                        (btn as HTMLElement).click();
+                      }
+                    }
+                  });
+
+                  try {
+                    const win = window as any;
+                    if (typeof win.jwplayer === "function") {
+                      const jw =
+                        win.jwplayer("player") ||
+                        win.jwplayer("jwplayer") ||
+                        win.jwplayer();
+                      if (jw && typeof jw.play === "function") {
+                        const state =
+                          typeof jw.getState === "function" ? jw.getState() : "";
+                        if (state !== "playing" && state !== "buffering") {
+                          jw.play();
+                        }
+                      }
+                    }
+                  } catch (_) {}
+
+                  const videoEl = document.querySelector("video");
+                  const src = videoEl?.currentSrc || videoEl?.src || "";
+                  const videoSrc =
+                    src.startsWith("http") && !src.startsWith("blob:") ? src : "";
+
+                  return { notFoundState, isStuckFetching, hasMenu, videoSrc };
+                },
+                {
+                  selectors: VOD_CLICK_SELECTORS,
+                  checkNotFound,
+                  checkVidnest,
+                  checkMenu,
+                },
+              )
+              .catch(() => null);
+
+            if (!evalRes) return;
+
+            // 1. Fail-fast on DOM error messages indicating no media / deleted file / 404
+            if (checkNotFound && evalRes.notFoundState) {
+              console.log(
+                `[SCRAPER-VOD] Fail-fast: detected upstream not-found indicator ("${evalRes.notFoundState}") for ${url}`,
+              );
+              s.markDone();
+              return;
             }
 
             // 2. Fail-fast on Vidnest when upstream source API failed or page is stuck in loading
-            if (
-              url.includes("vidnest.fun") &&
-              !capturedVideo &&
-              !stagedFallbackVideo
-            ) {
-              const elapsed = sessionStartedAt > 0 ? Date.now() - sessionStartedAt : 0;
-              const isStuckFetching = await frame
-                .evaluate(() => {
-                  const hasLoading = Boolean(
-                    document.querySelector('[class*="LoadingState"]'),
-                  );
-                  const text = (document.body?.innerText || "").toUpperCase();
-                  const hasFetching = text.includes("FETCHING, ONE MOMENT");
-                  const hasVideo = Boolean(document.querySelector("video"));
-                  const hasServerMenu = Boolean(
-                    document.querySelector('[class*="ServerMenu"]'),
-                  );
-                  const hasPlayer = Boolean(
-                    document.querySelector(
-                      "#player, .jwplayer, .art-video-player, iframe",
-                    ),
-                  );
-                  return (
-                    (hasLoading || hasFetching) &&
-                    !hasVideo &&
-                    !hasServerMenu &&
-                    !hasPlayer
-                  );
-                })
-                .catch(() => false);
-
+            if (checkVidnest && evalRes.isStuckFetching) {
+              const elapsed =
+                sessionStartedAt > 0 ? Date.now() - sessionStartedAt : 0;
               if (
-                isStuckFetching &&
-                ((upstreamSourceApiFailed && elapsed >= 3000) || elapsed >= 6000)
+                (upstreamSourceApiFailed && elapsed >= 3000) ||
+                elapsed >= 6000
               ) {
                 console.log(
                   `[SCRAPER-VOD] Fail-fast: Vidnest upstream source unavailable (stuck loading, apiFailed: ${upstreamSourceApiFailed}, elapsed: ${elapsed}ms) for ${url}`,
@@ -1164,46 +1293,67 @@ export class ScraperEngine {
 
             // Proactive high-quality server selection:
             // Check if embed has a ServerMenu. If so, proactively switch to top preferred server (Zeta, Prime, Upcloud...)
-            if (!preferredServerAttempted && !preferredServerChecking && !capturedVideo) {
-              const hasMenu = await frame
-                .evaluate(() =>
-                  Boolean(document.querySelector('[class*="ServerMenu"]')),
-                )
-                .catch(() => false);
+            if (
+              checkMenu &&
+              evalRes.hasMenu &&
+              !preferredServerAttempted &&
+              !preferredServerChecking &&
+              !capturedVideo
+            ) {
+              hasServerMenu = true;
+              serverMenuFrame = frame;
+              preferredServerChecking = true;
+              try {
+                // Open menu if closed
+                await frame
+                  .evaluate(() => {
+                    const menuButton = document.querySelector(
+                      '[class*="ServerMenu"][class*="menuButton"]',
+                    ) as HTMLElement | null;
+                    const menuContent = document.querySelector(
+                      '[class*="ServerMenu"][class*="menuContent"]',
+                    );
+                    if (
+                      menuButton &&
+                      (!menuContent ||
+                        menuContent.getBoundingClientRect().width === 0)
+                    ) {
+                      menuButton.click();
+                    }
+                  })
+                  .catch(() => {});
 
-              if (hasMenu) {
-                hasServerMenu = true;
-              } else {
-                menuProbeCount++;
-              }
+                // Small delay to allow menu animation/mounting
+                await s.trackedSleep(400);
 
-              if (hasMenu && !preferredServerAttempted && !preferredServerChecking) {
-                preferredServerChecking = true;
-                try {
-                  // Open menu if closed
-                  await frame
-                    .evaluate(() => {
-                      const menuButton = document.querySelector(
-                        '[class*="ServerMenu"][class*="menuButton"]',
-                      ) as HTMLElement | null;
-                      const menuContent = document.querySelector(
-                        '[class*="ServerMenu"][class*="menuContent"]',
+                const targetIdx = await frame
+                  .evaluate((keywords: string[]) => {
+                    const radios = Array.from(
+                      document.querySelectorAll('[class*="ServerMenu"]'),
+                    ).filter((el) => {
+                      const cls = String((el as HTMLElement).className);
+                      return (
+                        cls.includes("radio") &&
+                        !cls.includes("Label") &&
+                        !cls.includes("Group") &&
+                        !cls.includes("Sub") &&
+                        !cls.includes("Disabled")
                       );
-                      if (
-                        menuButton &&
-                        (!menuContent ||
-                          menuContent.getBoundingClientRect().width === 0)
-                      ) {
-                        menuButton.click();
-                      }
-                    })
-                    .catch(() => {});
+                    }) as HTMLElement[];
 
-                  // Small delay to allow menu animation/mounting
-                  await s.trackedSleep(400);
+                    for (const kw of keywords) {
+                      const idx = radios.findIndex((r) =>
+                        (r.innerText || "").toLowerCase().includes(kw),
+                      );
+                      if (idx !== -1) return idx;
+                    }
+                    return -1;
+                  }, serverKeywords)
+                  .catch(() => -1);
 
-                  const targetIdx = await frame
-                    .evaluate((keywords: string[]) => {
+                if (targetIdx > 0) {
+                  const switched = await frame
+                    .evaluate((idx: number) => {
                       const radios = Array.from(
                         document.querySelectorAll('[class*="ServerMenu"]'),
                       ).filter((el) => {
@@ -1216,119 +1366,83 @@ export class ScraperEngine {
                           !cls.includes("Disabled")
                         );
                       }) as HTMLElement[];
+                      const target = radios[idx];
+                      if (!target) return false;
 
-                      for (const kw of keywords) {
-                        const idx = radios.findIndex((r) =>
-                          (r.innerText || "").toLowerCase().includes(kw),
-                        );
-                        if (idx !== -1) return idx;
-                      }
-                      return -1;
-                    }, serverKeywords)
-                    .catch(() => -1);
-
-                  if (targetIdx > 0) {
-                    const switched = await frame
-                      .evaluate((idx: number) => {
-                        const radios = Array.from(
-                          document.querySelectorAll('[class*="ServerMenu"]'),
-                        ).filter((el) => {
-                          const cls = String((el as HTMLElement).className);
-                          return (
-                            cls.includes("radio") &&
-                            !cls.includes("Label") &&
-                            !cls.includes("Group") &&
-                            !cls.includes("Sub") &&
-                            !cls.includes("Disabled")
-                          );
-                        }) as HTMLElement[];
-                        const target = radios[idx];
-                        if (!target) return false;
-
-                        const eventOpts = {
-                          bubbles: true,
-                          cancelable: true,
-                          button: 0,
-                          buttons: 1,
-                        };
-                        target.dispatchEvent(
-                          new PointerEvent("pointerdown", {
-                            ...eventOpts,
-                            pointerId: 1,
-                            pointerType: "mouse",
-                            isPrimary: true,
-                          } as PointerEventInit),
-                        );
-                        target.dispatchEvent(new MouseEvent("mousedown", eventOpts));
-                        target.dispatchEvent(
-                          new PointerEvent("pointerup", {
-                            ...eventOpts,
-                            pointerId: 1,
-                            pointerType: "mouse",
-                            isPrimary: true,
-                          } as PointerEventInit),
-                        );
-                        target.dispatchEvent(new MouseEvent("mouseup", eventOpts));
-                        target.click();
-                        return (target.innerText || "").split("\n")[0]?.trim() || "";
-                      }, targetIdx)
-                      .catch(() => "");
-
-                    if (switched) {
-                      preferredServerName = switched;
-                      preferredServerSwitchedAt = Date.now();
-                      stagedFallbackVideo = null;
-                      console.log(
-                        `[SCRAPER-VOD] Switched to preferred high-quality server: "${switched}" (radio #${targetIdx})`,
+                      const eventOpts = {
+                        bubbles: true,
+                        cancelable: true,
+                        button: 0,
+                        buttons: 1,
+                      };
+                      target.dispatchEvent(
+                        new PointerEvent("pointerdown", {
+                          ...eventOpts,
+                          pointerId: 1,
+                          pointerType: "mouse",
+                          isPrimary: true,
+                        } as PointerEventInit),
                       );
-                      lastCycleAt = Date.now();
-                      s.trackedTimeout(() => {
-                        if (!s.isDone() && !capturedVideo && stagedFallbackVideo) {
-                          capturedVideo = stagedFallbackVideo;
-                          console.log(
-                            `[SCRAPER-VOD] Timeout waiting for 1080p from switched server; accepting staged stream`,
-                          );
-                          s.markDone();
-                        }
-                      }, 6000);
-                    }
-                  } else if (targetIdx === 0) {
+                      target.dispatchEvent(new MouseEvent("mousedown", eventOpts));
+                      target.dispatchEvent(
+                        new PointerEvent("pointerup", {
+                          ...eventOpts,
+                          pointerId: 1,
+                          pointerType: "mouse",
+                          isPrimary: true,
+                        } as PointerEventInit),
+                      );
+                      target.dispatchEvent(new MouseEvent("mouseup", eventOpts));
+                      target.click();
+                      return (target.innerText || "").split("\n")[0]?.trim() || "";
+                    }, targetIdx)
+                    .catch(() => "");
+
+                  if (switched) {
+                    preferredServerName = switched;
+                    preferredServerSwitchedAt = Date.now();
+                    stagedFallbackVideo = null;
                     console.log(
-                      `[SCRAPER-VOD] Default server is already a preferred server (radio #0)`,
+                      `[SCRAPER-VOD] Switched to preferred high-quality server: "${switched}" (radio #${targetIdx})`,
                     );
-                    if (!capturedVideo && stagedFallbackVideo) {
-                      capturedVideo = stagedFallbackVideo;
-                      console.log(
-                        `[SCRAPER-VOD] Default server is already preferred; accepting staged stream immediately`,
-                      );
-                      s.markDone();
-                    }
+                    lastCycleAt = Date.now();
+                    s.trackedTimeout(() => {
+                      if (!s.isDone() && !capturedVideo && stagedFallbackVideo) {
+                        capturedVideo = stagedFallbackVideo;
+                        console.log(
+                          `[SCRAPER-VOD] Timeout waiting for 1080p from switched server; accepting staged stream`,
+                        );
+                        s.markDone();
+                      }
+                    }, 6000);
                   }
-                } finally {
-                  preferredServerAttempted = true;
-                  preferredServerChecking = false;
+                } else if (targetIdx === 0) {
+                  console.log(
+                    `[SCRAPER-VOD] Default server is already a preferred server (radio #0)`,
+                  );
+                  if (!capturedVideo && stagedFallbackVideo) {
+                    capturedVideo = stagedFallbackVideo;
+                    console.log(
+                      `[SCRAPER-VOD] Default server is already preferred; accepting staged stream immediately`,
+                    );
+                    s.markDone();
+                  }
                 }
+              } finally {
+                preferredServerAttempted = true;
+                preferredServerChecking = false;
               }
             }
 
-            // If we have a staged stream, but we are no longer waiting for any preferred server,
-            // commit the staged stream immediately so we don't stall for the fallback timeout.
-            if (!capturedVideo && stagedFallbackVideo && !isWaitingForPreferred()) {
-              capturedVideo = stagedFallbackVideo;
-              console.log(
-                `[SCRAPER-VOD] No preferred server pending; accepting staged fallback immediately`,
-              );
-              s.markDone();
-            }
-
             // Stall recovery: cycle the embed's server picker when nothing loads.
-            // Timed from the first frame tick so the default server gets its
-            // SERVER_CYCLE_START_MS grace period before we start switching.
+            // Scoped strictly to `serverMenuFrame` so sibling/wrapper frames cannot steal `lastCycleAt`.
             const now = Date.now();
-            if (!cycleStartedAt) cycleStartedAt = now;
             if (
               hasServerMenu &&
+              serverMenuFrame === frame &&
+              !preferredServerChecking &&
               !capturedVideo &&
+              cycleStartedAt > 0 &&
               now - cycleStartedAt >= SERVER_CYCLE_START_MS &&
               now - lastCycleAt >= SERVER_CYCLE_INTERVAL_MS
             ) {
@@ -1355,51 +1469,53 @@ export class ScraperEngine {
               await s.trackedSleep(SERVER_MENU_OPEN_WAIT_MS);
               // 3) Dispatch a full pointer sequence on the next server radio.
               //    Start at index 1 — index 0 is the default server that already stalled.
-              const switched = await frame.evaluate((idx: number) => {
-                const radios = Array.from(
-                  document.querySelectorAll('[class*="ServerMenu"]'),
-                ).filter((el) => {
-                  const cls = String(el.className);
-                  // Only the radio rows, not the group/label/sub-label shells
-                  return (
-                    cls.includes("radio") &&
-                    !cls.includes("Label") &&
-                    !cls.includes("Group") &&
-                    !cls.includes("Sub")
-                  );
-                }) as HTMLElement[];
-                const skipDefault = radios.length > 1 ? 1 : 0;
-                const target =
-                  radios[skipDefault + (idx % (radios.length - skipDefault))];
-                if (!target) return false;
+              const switched = await frame
+                .evaluate((idx: number) => {
+                  const radios = Array.from(
+                    document.querySelectorAll('[class*="ServerMenu"]'),
+                  ).filter((el) => {
+                    const cls = String(el.className);
+                    // Only the radio rows, not the group/label/sub-label shells
+                    return (
+                      cls.includes("radio") &&
+                      !cls.includes("Label") &&
+                      !cls.includes("Group") &&
+                      !cls.includes("Sub")
+                    );
+                  }) as HTMLElement[];
+                  const skipDefault = radios.length > 1 ? 1 : 0;
+                  const target =
+                    radios[skipDefault + (idx % (radios.length - skipDefault))];
+                  if (!target) return false;
 
-                const eventOpts = {
-                  bubbles: true,
-                  cancelable: true,
-                  button: 0,
-                  buttons: 1,
-                };
-                target.dispatchEvent(
-                  new PointerEvent("pointerdown", {
-                    ...eventOpts,
-                    pointerId: 1,
-                    pointerType: "mouse",
-                    isPrimary: true,
-                  } as PointerEventInit),
-                );
-                target.dispatchEvent(new MouseEvent("mousedown", eventOpts));
-                target.dispatchEvent(
-                  new PointerEvent("pointerup", {
-                    ...eventOpts,
-                    pointerId: 1,
-                    pointerType: "mouse",
-                    isPrimary: true,
-                  } as PointerEventInit),
-                );
-                target.dispatchEvent(new MouseEvent("mouseup", eventOpts));
-                target.click();
-                return true;
-              }, cycleIndex);
+                  const eventOpts = {
+                    bubbles: true,
+                    cancelable: true,
+                    button: 0,
+                    buttons: 1,
+                  };
+                  target.dispatchEvent(
+                    new PointerEvent("pointerdown", {
+                      ...eventOpts,
+                      pointerId: 1,
+                      pointerType: "mouse",
+                      isPrimary: true,
+                    } as PointerEventInit),
+                  );
+                  target.dispatchEvent(new MouseEvent("mousedown", eventOpts));
+                  target.dispatchEvent(
+                    new PointerEvent("pointerup", {
+                      ...eventOpts,
+                      pointerId: 1,
+                      pointerType: "mouse",
+                      isPrimary: true,
+                    } as PointerEventInit),
+                  );
+                  target.dispatchEvent(new MouseEvent("mouseup", eventOpts));
+                  target.click();
+                  return true;
+                }, cycleIndex)
+                .catch(() => false);
               if (switched) {
                 cycleIndex++;
                 console.log(
@@ -1408,47 +1524,17 @@ export class ScraperEngine {
               }
             }
 
-            // Click play controls; observe the DOM video src as a fallback capture
-            const videoSrc = await frame.evaluate((selectors: string[]) => {
-              const btns = document.querySelectorAll(selectors.join(", "));
-              btns.forEach((btn) => {
-                if (btn && typeof (btn as HTMLElement).click === "function") {
-                  const style = window.getComputedStyle(btn);
-                  if (style.display !== "none" && style.visibility !== "hidden") {
-                    (btn as HTMLElement).click();
-                  }
-                }
-              });
-
-              // Trigger player APIs
-              try {
-                const win = window as any;
-                if (typeof win.jwplayer === "function") {
-                  const jw = win.jwplayer("player") || win.jwplayer("jwplayer") || win.jwplayer();
-                  if (jw && typeof jw.play === "function") {
-                    const state = typeof jw.getState === "function" ? jw.getState() : "";
-                    if (state !== "playing" && state !== "buffering") {
-                      jw.play();
-                    }
-                  }
-                }
-              } catch (_) {}
-
-              const videoEl = document.querySelector("video");
-              const src = videoEl?.currentSrc || videoEl?.src || "";
-              return src.startsWith("http") && !src.startsWith("blob:") ? src : "";
-            }, VOD_CLICK_SELECTORS);
-
-            if (!capturedVideo && !domVideoFallback && videoSrc) {
+            // Observe DOM video src as a fallback capture
+            if (!capturedVideo && !domVideoFallback && evalRes.videoSrc) {
               domVideoFallback = {
-                url: videoSrc,
+                url: evalRes.videoSrc,
                 method: "GET",
                 headers: {},
                 resource_type: "media",
                 post_data: null,
               };
               console.log(
-                `[SCRAPER-VOD] Observed video src from DOM: ${videoSrc}`,
+                `[SCRAPER-VOD] Observed video src from DOM: ${evalRes.videoSrc}`,
               );
 
               // On single-server players without a ServerMenu, the presence of videoSrc
@@ -1472,6 +1558,33 @@ export class ScraperEngine {
                   s.markDone();
                 }
               }, 5000);
+            }
+          },
+          onTick: async (s, processedFrameCount) => {
+            if (
+              processedFrameCount > 0 &&
+              !hasServerMenu &&
+              !preferredServerAttempted &&
+              !preferredServerChecking &&
+              !capturedVideo
+            ) {
+              menuProbeCount++;
+            }
+
+            // If we have a staged stream, but we are no longer waiting for any preferred server,
+            // commit the staged stream immediately so we don't stall for the fallback timeout.
+            if (!capturedVideo && stagedFallbackVideo && !isWaitingForPreferred()) {
+              capturedVideo = stagedFallbackVideo;
+              console.log(
+                `[SCRAPER-VOD] No preferred server pending; accepting staged fallback immediately`,
+              );
+              s.markDone();
+              return;
+            }
+
+            const now = Date.now();
+            if (!cycleStartedAt && processedFrameCount > 0) {
+              cycleStartedAt = now;
             }
 
             // Trusted mouse click fallback when player requires Event.isTrusted
