@@ -1,15 +1,25 @@
+import { canonicalizeLanguageCode } from "./utils/subtitles";
+
 /**
- * Parses SUBTITLE_LANGUAGES ("vi,en" | "*") into a filter spec.
- * Empty/unset defaults to Vietnamese + English.
+ * Parses SUBTITLE_LANGUAGES ("vi,en" | "*") into a canonicalized filter & priority list.
+ * Empty/unset defaults to Vietnamese + English ("vi,en").
  */
 function parseSubtitleLanguages(): string[] | "*" {
   const raw = (process.env.SUBTITLE_LANGUAGES ?? "vi,en").trim();
   if (raw === "*") return "*";
-  const codes = raw
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
+  const codes: string[] = [];
+  for (const part of raw.split(",")) {
+    const code = canonicalizeLanguageCode(part);
+    if (code && !codes.includes(code)) {
+      codes.push(code);
+    }
+  }
   return codes.length > 0 ? codes : "*";
+}
+
+function parseDefaultSubtitleLanguage(): string {
+  const raw = (process.env.SUBTITLE_DEFAULT_LANGUAGE ?? "").trim();
+  return raw ? canonicalizeLanguageCode(raw) : "";
 }
 
 function parseAudioSyncMode(): "verify" | "fallback" | "off" {
@@ -94,9 +104,10 @@ export const CONFIG = {
     10,
   ),
   // Subtitle languages to probe and expose to players ("vi,en" | "*").
-  // Restricting the list also shrinks the caption-cache probe on each
-  // fresh scrape (one request per language).
+  // Ordering determines default track selection and prefetch/sync priority.
   SUBTITLE_LANGUAGES: parseSubtitleLanguages(),
+  // Optional override for default track selection (useful when SUBTITLE_LANGUAGES="*").
+  SUBTITLE_DEFAULT_LANGUAGE: parseDefaultSubtitleLanguage(),
   // Wyzie fallback (L2): consulted when the vdrk caption cache has no
   // subtitles for a title. Returns direct SRT links — no key on the file
   // URLs themselves, only on the search call. Empty key disables L2.
@@ -135,3 +146,39 @@ export const CONFIG = {
     process.env.NODE_ENV === "test" ||
     typeof (globalThis as any).describe === "function",
 };
+
+/**
+ * Returns the canonical subtitle language priority list derived from
+ * `SUBTITLE_DEFAULT_LANGUAGE` (if set) followed by `SUBTITLE_LANGUAGES` order.
+ * Falls back to `["vi", "en"]` when `SUBTITLE_LANGUAGES` is `"*"` without a default.
+ */
+export function getSubtitleLanguagePriority(
+  languages: string[] | "*" = CONFIG.SUBTITLE_LANGUAGES,
+  defaultLang: string = CONFIG.SUBTITLE_DEFAULT_LANGUAGE,
+): string[] {
+  const priority: string[] = [];
+  const pushUnique = (raw?: string) => {
+    const code = canonicalizeLanguageCode(raw);
+    if (code && !priority.includes(code)) {
+      priority.push(code);
+    }
+  };
+
+  pushUnique(defaultLang);
+  if (Array.isArray(languages)) {
+    for (const l of languages) {
+      pushUnique(l);
+    }
+  }
+
+  if (languages === "*" || (Array.isArray(languages) && languages.length === 0)) {
+    if (priority.length > 0) {
+      pushUnique("en");
+    } else {
+      pushUnique("vi");
+      pushUnique("en");
+    }
+  }
+
+  return priority;
+}

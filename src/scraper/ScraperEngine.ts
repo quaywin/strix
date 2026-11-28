@@ -44,6 +44,26 @@ export function isEmbedPlayerUrl(url: string): boolean {
 }
 
 /**
+ * Filters non-dialogue WebVTT/BIF/trickplay tracks (thumbnails, sprite sheets,
+ * standalone chapters/previews) without dropping movie titles containing "Chapter"
+ * or "Preview".
+ */
+export function isNonDialogueSubtitleUrl(rawUrl: string): boolean {
+  if (
+    /(?:^|[/_.-])(?:thumb(?:nail)?s?|sprites?|storyboards?|trickplay)(?:[/_.-]|$)/i.test(
+      rawUrl,
+    ) ||
+    /\.bif($|\?)/i.test(rawUrl)
+  ) {
+    return true;
+  }
+  return (
+    /\/(?:chapters?|previews?)\//i.test(rawUrl) ||
+    /\/(?:chapters?|previews?)(?:[_-]?\d+)?\.(?:vtt|srt)($|\?)/i.test(rawUrl)
+  );
+}
+
+/**
  * Validates whether a URL is a genuine .m3u8 playlist stream rather than
  * a tracking beacon, analytics image, or an embed player container.
  */
@@ -856,6 +876,7 @@ export class ScraperEngine {
         string,
         NonNullable<RequestData["subtitles"]>[number]
       >();
+      let priorServerSubtitles: NonNullable<RequestData["subtitles"]> = [];
       let hasServerMenu = false;
       let serverMenuFrame: Frame | null = null;
       let menuProbeCount = 0;
@@ -982,10 +1003,7 @@ export class ScraperEngine {
               const isSubMime =
                 contentType.includes("text/vtt") ||
                 contentType.includes("application/x-subrip");
-              const isNonDialogueVtt =
-                /(?:^|[/_.-])(?:thumb(?:nail)?s?|sprite|storyboard|preview|chapters?|bif|trickplay)(?:[/_.-]|$)/i.test(
-                  resUrl,
-                );
+              const isNonDialogueVtt = isNonDialogueSubtitleUrl(resUrl);
               const isChunkedHlsSubSeg =
                 /(?:seg|segment|chunk|part|frag|sub|caption)[_-]?\d+\.vtt($|\?)/i.test(
                   resUrl,
@@ -1292,6 +1310,9 @@ export class ScraperEngine {
             if (!evalRes) return;
 
             for (const tr of evalRes.tracks || []) {
+              if (isNonDialogueSubtitleUrl(tr.url)) {
+                continue;
+              }
               if (capturedSubtitles.size >= 12 && !capturedSubtitles.has(tr.url)) {
                 break;
               }
@@ -1427,6 +1448,11 @@ export class ScraperEngine {
                     preferredServerName = switched;
                     preferredServerSwitchedAt = Date.now();
                     stagedFallbackVideo = null;
+                    if (capturedSubtitles.size > 0) {
+                      priorServerSubtitles = Array.from(
+                        capturedSubtitles.values(),
+                      );
+                    }
                     capturedSubtitles.clear();
                     console.log(
                       `[SCRAPER-VOD] Switched to preferred high-quality server: "${switched}" (radio #${targetIdx})`,
@@ -1544,6 +1570,9 @@ export class ScraperEngine {
                 .catch(() => false);
               if (switched) {
                 cycleIndex++;
+                if (capturedSubtitles.size > 0) {
+                  priorServerSubtitles = Array.from(capturedSubtitles.values());
+                }
                 capturedSubtitles.clear();
                 console.log(
                   `[SCRAPER-VOD] No stream yet — cycling embed server (option #${cycleIndex})`,
@@ -1650,8 +1679,12 @@ export class ScraperEngine {
           }
           if (capturedVideo) {
             capturedVideo.hasServerMenu = hasServerMenu;
-            if (capturedSubtitles.size > 0) {
-              capturedVideo.subtitles = Array.from(capturedSubtitles.values());
+            const effectiveSubtitles =
+              capturedSubtitles.size > 0
+                ? Array.from(capturedSubtitles.values())
+                : priorServerSubtitles;
+            if (effectiveSubtitles.length > 0) {
+              capturedVideo.subtitles = effectiveSubtitles;
             }
           }
 

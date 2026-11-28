@@ -1,4 +1,7 @@
-import type { RawSubtitleCandidate } from "./subtitles";
+import {
+  canonicalizeLanguageCode,
+  type RawSubtitleCandidate,
+} from "./subtitles";
 
 /**
  * Subtitle source for embed players of the vidnest family (vidnest.fun and
@@ -99,10 +102,24 @@ export function buildVdrkSubtitleCandidates(
         ? `${SUB_CACHE_BASE}/tv/${identity.tmdbId}/${identity.season}/${identity.episode}`
         : `${SUB_CACHE_BASE}/tv/${identity.tmdbId}`;
 
-  const languages =
-    !allowedCodes || allowedCodes === "*"
-      ? SUB_CACHE_LANGUAGES
-      : SUB_CACHE_LANGUAGES.filter((l) => allowedCodes.includes(l.code));
+  const byCode = new Map(SUB_CACHE_LANGUAGES.map((l) => [l.code, l]));
+  let languages: typeof SUB_CACHE_LANGUAGES;
+  if (!allowedCodes || allowedCodes === "*") {
+    languages = SUB_CACHE_LANGUAGES;
+  } else {
+    const ordered: Array<{ file: string; code: string }> = [];
+    const seen = new Set<string>();
+    for (const raw of allowedCodes) {
+      const code = canonicalizeLanguageCode(raw);
+      if (!code || seen.has(code)) continue;
+      const entry = byCode.get(code);
+      if (entry) {
+        seen.add(code);
+        ordered.push(entry);
+      }
+    }
+    languages = ordered;
+  }
 
   return languages.map((lang) => ({
     url: `${base}/${lang.file}.vtt`,

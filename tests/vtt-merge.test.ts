@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { getSubtitleLanguagePriority } from "../src/config";
+import { isNonDialogueSubtitleUrl } from "../src/scraper/ScraperEngine";
 import {
   buildMasterPlaylistWithSubtitles,
   parseHlsSubtitleRenditions,
@@ -8,11 +10,14 @@ import {
   parseEmbedVideoIdentity,
 } from "../src/utils/embedSubtitles";
 import {
+  applyVttTimestampMap,
   canonicalizeLanguageCode,
   decodeSubtitleBuffer,
+  inferLanguageFromUrl,
   maybeFixMojibake,
   mergeHlsVttSegments,
   filterTracksByLanguages,
+  normalizeSubtitleTracks,
   secondsToVttTimestamp,
   srtToVtt,
   vttTimestampToSeconds,
@@ -520,5 +525,89 @@ describe("SRT sanitization, language canonicalization & encoding detection", () 
     const rebasedExplicit = mergeHlsVttSegments([seg0, seg1], { baseOffsetSec: 10 });
     expect(rebasedExplicit).toContain("00:00:00.500 --> 00:00:02.000");
     expect(rebasedExplicit).toContain("00:00:07.000 --> 00:00:09.000");
+  });
+
+  it("preserves reversed-order MPEGTS/LOCAL and non-zero LOCAL in applyVttTimestampMap when mpegts is omitted", () => {
+    const reversed = [
+      "WEBVTT",
+      "X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000",
+      "",
+      "00:00:01.000 --> 00:00:02.000",
+      "Hello",
+    ].join("\n");
+    expect(applyVttTimestampMap(reversed)).toBe(
+      "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000\n\n00:00:01.000 --> 00:00:02.000\nHello",
+    );
+    expect(applyVttTimestampMap(reversed, 450000)).toBe(
+      "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:450000\n\n00:00:01.000 --> 00:00:02.000\nHello",
+    );
+
+    const nonZeroLocal = [
+      "WEBVTT",
+      "X-TIMESTAMP-MAP=LOCAL:00:01:00.000,MPEGTS:5400000",
+      "",
+      "00:01:01.000 --> 00:01:02.000",
+      "Later",
+    ].join("\n");
+    expect(applyVttTimestampMap(nonZeroLocal)).toBe(nonZeroLocal);
+  });
+
+  it("infers subtitle language from query params and filenames before directory tokens", () => {
+    expect(
+      inferLanguageFromUrl("https://sub.wyzie.io/c/abc/id/1962120?format=srt&lang=vi&id=1368166"),
+    ).toEqual({ code: "vi", label: "Vietnamese" });
+    expect(inferLanguageFromUrl("https://cdn.example.com/id/12345/en.vtt")).toEqual({
+      code: "en",
+      label: "English",
+    });
+    expect(inferLanguageFromUrl("https://cdn.example.com/subs/vietnamese.vtt")).toEqual({
+      code: "vi",
+      label: "Vietnamese",
+    });
+  });
+
+  it("filters non-dialogue VTTs without false-positiving on Chapter/Preview movie titles", () => {
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/thumbnails.vtt")).toBe(true);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/sprite_0.vtt")).toBe(true);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/storyboard.vtt")).toBe(true);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/trickplay.vtt")).toBe(true);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/chapters.vtt")).toBe(true);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/chapters/en.vtt")).toBe(true);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/preview.vtt")).toBe(true);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/John.Wick.Chapter.4.2023.WEBRip.vtt")).toBe(false);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/It.Chapter.Two.en.vtt")).toBe(false);
+    expect(isNonDialogueSubtitleUrl("https://cdn.example.com/The.Preview.2024.vi.vtt")).toBe(false);
+  });
+
+  it("derives subtitle priority from SUBTITLE_LANGUAGES and SUBTITLE_DEFAULT_LANGUAGE without hardcoding vi", () => {
+    expect(getSubtitleLanguagePriority(["vi", "en"], "")).toEqual(["vi", "en"]);
+    expect(getSubtitleLanguagePriority(["es", "en"], "")).toEqual(["es", "en"]);
+    expect(getSubtitleLanguagePriority("*", "fr")).toEqual(["fr", "en"]);
+    expect(getSubtitleLanguagePriority(["en", "es"], "es")).toEqual(["es", "en"]);
+    expect(getSubtitleLanguagePriority("*", "")).toEqual(["vi", "en"]);
+
+    const vdrkOrdered = buildVdrkSubtitleCandidates(
+      "https://vidnest.fun/movie/299534",
+      ["es", "en"],
+    );
+    expect(vdrkOrdered.map((c) => c.language)).toEqual(["es", "en"]);
+
+    const vdrkAliased = buildVdrkSubtitleCandidates(
+      "https://vidnest.fun/movie/299534",
+      ["vn", "eng"],
+    );
+    expect(vdrkAliased.map((c) => c.language)).toEqual(["vi", "en"]);
+
+    const customDefaultTracks = normalizeSubtitleTracks(
+      [
+        { url: "https://cdn.example.com/en.vtt", language: "en" },
+        { url: "https://cdn.example.com/es.vtt", language: "es" },
+      ],
+      "http://localhost:5005",
+      undefined,
+      ["es", "en"],
+    );
+    expect(customDefaultTracks.find((t) => t.language === "es")?.default).toBe(true);
+    expect(customDefaultTracks.find((t) => t.language === "en")?.default).toBe(false);
   });
 });

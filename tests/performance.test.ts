@@ -431,6 +431,35 @@ describe("VideoScraperService & SubtitleService optimizations", () => {
     }
   });
 
+  it("prefetchDefaultSubtitles follows custom CONFIG.SUBTITLE_LANGUAGES order instead of hardcoded vi,en", async () => {
+    const subService = new SubtitleService();
+    const requestedUrls: string[] = [];
+    const origGet = subService.getSubtitle.bind(subService);
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    CONFIG.SUBTITLE_LANGUAGES = ["es", "en"];
+    subService.getSubtitle = async (u) => {
+      requestedUrls.push(u);
+      return "WEBVTT\n\n";
+    };
+
+    try {
+      subService.prefetchDefaultSubtitles([
+        { url: "https://cdn.example.com/vi.srt", language: "vi", format: "srt" },
+        { url: "https://cdn.example.com/en-1.srt", language: "en", format: "srt" },
+        { url: "https://cdn.example.com/es-1.srt", language: "es", format: "srt" },
+      ]);
+
+      await Bun.sleep(10);
+      expect(requestedUrls).toEqual([
+        "https://cdn.example.com/es-1.srt",
+        "https://cdn.example.com/en-1.srt",
+      ]);
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      subService.getSubtitle = origGet;
+    }
+  });
+
   it("runs harvestVariantPlaylists concurrently with subtitle discovery", async () => {
     const events: string[] = [];
     const server = Bun.serve({

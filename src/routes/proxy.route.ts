@@ -185,6 +185,25 @@ function rememberHost(set: Set<string>, host: string): void {
   set.add(host);
 }
 
+const SENSITIVE_LOG_PARAM_RE = /^(?:api[_-]?key|key|tok|token|sig|signature|auth)$/i;
+
+/** Masks common API/token query parameters before writing a URL to logs. */
+function sanitizeUrlForLog(rawUrl: string, maxLen: number = 90): string {
+  try {
+    const parsed = new URL(rawUrl);
+    for (const [k] of parsed.searchParams) {
+      if (SENSITIVE_LOG_PARAM_RE.test(k)) {
+        parsed.searchParams.set(k, "***");
+      }
+    }
+    return parsed.toString().slice(0, maxLen);
+  } catch {
+    return rawUrl
+      .replace(/([?&](?:api[_-]?key|key|tok|token|sig|signature|auth)=)[^&]*/gi, "$1***")
+      .slice(0, maxLen);
+  }
+}
+
 export const proxySubHandler = async (
   query: {
     url?: string;
@@ -210,9 +229,10 @@ export const proxySubHandler = async (
       headers: { "Content-Type": "application/json" },
     });
   }
+  const safeSubUrl = sanitizeUrlForLog(subUrl);
   const invalidSubRes = rejectInvalidUrl(subUrl);
   if (invalidSubRes) {
-    logger.warn(`ProxySub 400 invalid url (ua=${reqUa}) for: ${subUrl.slice(0, 90)}`, "ProxySub");
+    logger.warn(`ProxySub 400 invalid url (ua=${reqUa}) for: ${safeSubUrl}`, "ProxySub");
     return invalidSubRes;
   }
 
@@ -327,7 +347,7 @@ export const proxySubHandler = async (
         "#EXT-X-ENDLIST",
       ].join("\n");
       logger.info(
-        `ProxySub playlist 200 (${playlist.length}B, dur=${totalDuration}s, mpegts=${resolvedMpegts ?? 0}, ${Date.now() - startedAt}ms, ua=${reqUa}) for: ${subUrl.slice(0, 90)}`,
+        `ProxySub playlist 200 (${playlist.length}B, dur=${totalDuration}s, mpegts=${resolvedMpegts ?? 0}, ${Date.now() - startedAt}ms, ua=${reqUa}) for: ${safeSubUrl}`,
         "ProxySub",
       );
       return new Response(playlist, {
@@ -377,7 +397,7 @@ export const proxySubHandler = async (
         : 120;
 
     logger.info(
-      `ProxySub vtt 200 (${vttOut.length}B, mpegts=${resolvedMpegts ?? 0}, range=${reqRange || "none"}, ${Date.now() - startedAt}ms, ua=${reqUa}) for: ${subUrl.slice(0, 90)}`,
+      `ProxySub vtt 200 (${vttOut.length}B, mpegts=${resolvedMpegts ?? 0}, range=${reqRange || "none"}, ${Date.now() - startedAt}ms, ua=${reqUa}) for: ${safeSubUrl}`,
       "ProxySub",
     );
     return new Response(vttOut, {
@@ -392,13 +412,13 @@ export const proxySubHandler = async (
   } catch (e: any) {
     if (request.signal?.aborted || e.name === "AbortError") {
       logger.warn(
-        `ProxySub 499 (${Date.now() - startedAt}ms, ua=${reqUa}, err=aborted) for: ${subUrl.slice(0, 90)}`,
+        `ProxySub 499 (${Date.now() - startedAt}ms, ua=${reqUa}, err=aborted) for: ${safeSubUrl}`,
         "ProxySub",
       );
       return new Response(null, { status: 499 });
     }
     logger.warn(
-      `ProxySub 502 (${Date.now() - startedAt}ms, ua=${reqUa}, err=${e?.message || "unknown"}) for: ${subUrl.slice(0, 90)}`,
+      `ProxySub 502 (${Date.now() - startedAt}ms, ua=${reqUa}, err=${e?.message || "unknown"}) for: ${safeSubUrl}`,
       "ProxySub",
     );
     return new Response(
@@ -660,6 +680,14 @@ function resolveDefaultContentType(
       (isAudioMedia && sniffedContentType === "audio/mp4"))
   ) {
     return sniffedContentType;
+  }
+  if (isAudioMedia && isDisguisedOrGenericContentType(upstreamContentType)) {
+    if (/\.(m4s|mp4|m4a)(\?|%|$)/i.test(chunkUrl)) {
+      return "audio/mp4";
+    }
+    if (/\.aac(\?|%|$)/i.test(chunkUrl)) {
+      return "audio/aac";
+    }
   }
   if (upstreamContentType) return upstreamContentType;
   return chunkUrl.includes(".key") || chunkUrl.includes("/key")
@@ -1003,6 +1031,18 @@ async function processUpstreamChunk(
       subBytes = subRes.rawBytes;
     }
     let subText = decodeSubtitleBuffer(subBytes).trimStart();
+    if (/^<(?:!doctype|html)\b/i.test(subText)) {
+      return {
+        kind: "error",
+        status: 502,
+        contentType: "application/json",
+        bodyBytes: new TextEncoder().encode(
+          JSON.stringify({
+            error: "Upstream returned HTML instead of subtitle segment",
+          }),
+        ),
+      };
+    }
     if (!/^WEBVTT/i.test(subText)) {
       subText = srtToVtt(subText);
     } else if (!subText.startsWith("WEBVTT")) {

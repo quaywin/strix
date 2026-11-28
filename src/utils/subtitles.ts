@@ -491,6 +491,64 @@ export function srtToVtt(content: string): string {
 }
 
 /**
+ * Infers a canonical language code + human-readable label from a subtitle URL:
+ * query params (`?lang=` / `?language=`) first, then filename, then full pathname.
+ */
+export function inferLanguageFromUrl(
+  rawUrl: string,
+): { code: string; label: string } | null {
+  try {
+    const parsed = new URL(rawUrl);
+
+    const queryLang = (
+      parsed.searchParams.get("lang") ||
+      parsed.searchParams.get("language") ||
+      ""
+    )
+      .trim()
+      .toLowerCase();
+    if (queryLang) {
+      const direct = LANGUAGE_LOOKUP[queryLang];
+      if (direct) return { code: direct.code, label: direct.label };
+      const canon = canonicalizeLanguageCode(queryLang);
+      if (canon && LANGUAGE_LOOKUP[canon]) {
+        return {
+          code: LANGUAGE_LOOKUP[canon].code,
+          label: LANGUAGE_LOOKUP[canon].label,
+        };
+      }
+    }
+
+    const pathname = parsed.pathname.toLowerCase();
+    const lastSeg = pathname.split("/").filter(Boolean).pop() || "";
+    const matchTarget = (target: string): { code: string; label: string } | null => {
+      if (!target) return null;
+      const entries = Object.entries(LANGUAGE_LOOKUP);
+      for (const [, val] of entries) {
+        const labelRegex = new RegExp(
+          `(?:^|[._/-])${val.label.toLowerCase()}(?:[._/-]|$)`,
+          "i",
+        );
+        if (labelRegex.test(target)) {
+          return { code: val.code, label: val.label };
+        }
+      }
+      for (const [key, val] of entries) {
+        const keyRegex = new RegExp(`(?:^|[._/-])${key}(?:[._/-]|$)`, "i");
+        if (keyRegex.test(target)) {
+          return { code: val.code, label: val.label };
+        }
+      }
+      return null;
+    };
+
+    return matchTarget(lastSeg) ?? matchTarget(pathname);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Infers language code (ISO 639-1 / BCP 47) and human-readable label from candidate metadata or URL.
  */
 export function inferSubtitleMetadata(
@@ -548,22 +606,13 @@ export function inferSubtitleMetadata(
     }
   }
 
-  // 3. Fallback: Parse from URL filename or path segments
+  // 3. Fallback: Parse from URL query / filename / path segments
   if (!detectedCode || !detectedLabel) {
-    try {
-      const parsed = new URL(url);
-      const pathname = parsed.pathname.toLowerCase();
-      // Match common patterns like /en.vtt, _vi.vtt, -vietnamese.vtt, /English.vtt
-      for (const [key, val] of Object.entries(LANGUAGE_LOOKUP)) {
-        const regex = new RegExp(`(?:^|[._/-])${key}(?:[._/-]|$)`, "i");
-        const labelRegex = new RegExp(`(?:^|[._/-])${val.label.toLowerCase()}(?:[._/-]|$)`, "i");
-        if (regex.test(pathname) || labelRegex.test(pathname)) {
-          if (!detectedCode) detectedCode = val.code;
-          if (!detectedLabel) detectedLabel = val.label;
-          break;
-        }
-      }
-    } catch (_) {}
+    const fromUrl = inferLanguageFromUrl(url);
+    if (fromUrl) {
+      if (!detectedCode) detectedCode = fromUrl.code;
+      if (!detectedLabel) detectedLabel = fromUrl.label;
+    }
   }
 
   const finalCode = detectedCode || "und";
@@ -754,15 +803,18 @@ export function applyVttTimestampMap(vtt: string, mpegts?: number): string {
     ? headerRaw.replace(/\r\n|\r/g, "\n")
     : headerRaw;
 
-  const existingMatch = headerNorm.match(
-    /^X-TIMESTAMP-MAP[:=]\s*LOCAL:(?:0|00:00:00(?:\.000)?),\s*MPEGTS:(\d+)/im,
-  );
+  const existingLineMatch = headerNorm.match(/^X-TIMESTAMP-MAP[:=]\s*(.+)$/im);
+  const existingBody = existingLineMatch?.[1] ?? "";
+  const existingLocalRaw = existingBody.match(/\bLOCAL:([^\s,]+)/i)?.[1];
+  const existingMpegtsRaw = existingBody.match(/\bMPEGTS:(\d+)/i)?.[1];
 
+  let targetLocal = "00:00:00.000";
   let targetMpegts = 0;
   if (mpegts !== undefined && Number.isFinite(mpegts) && mpegts >= 0) {
     targetMpegts = Math.round(mpegts);
-  } else if (existingMatch?.[1]) {
-    targetMpegts = parseInt(existingMatch[1], 10);
+  } else if (existingLocalRaw && existingMpegtsRaw) {
+    targetLocal = existingLocalRaw === "0" ? "00:00:00.000" : existingLocalRaw;
+    targetMpegts = parseInt(existingMpegtsRaw, 10);
   }
 
   const headerLines = headerNorm
@@ -773,7 +825,7 @@ export function applyVttTimestampMap(vtt: string, mpegts?: number): string {
   const remainingHeaderLines = headerLines.slice(1);
   const nextHeader = [
     webvttLine,
-    `X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:${targetMpegts}`,
+    `X-TIMESTAMP-MAP=LOCAL:${targetLocal},MPEGTS:${targetMpegts}`,
     ...remainingHeaderLines,
   ].join("\n");
 
@@ -970,20 +1022,26 @@ export function filterTracksByLanguages(
   allowed: string[] | "*",
 ): SubtitleTrack[] {
   if (allowed === "*" || allowed.length === 0) return tracks;
-  const set = new Set(allowed);
-  return tracks.filter((t) => set.has(t.language.toLowerCase()));
+  const set = new Set(
+    allowed.map((l) => canonicalizeLanguageCode(l) || l.toLowerCase()),
+  );
+  return tracks.filter((t) => {
+    const canon = canonicalizeLanguageCode(t.language);
+    return (canon && set.has(canon)) || set.has(t.language.toLowerCase());
+  });
 }
 
 /**
  * Normalizes an array of raw subtitle candidates:
  * - Deduplicates identical URLs
  * - Infers metadata
- * - Ensures exactly one default track (prefers Vietnamese if present, else English, else first track)
+ * - Ensures exactly one default track (follows `preferredLanguages` order, else first track)
  */
 export function normalizeSubtitleTracks(
   candidates: RawSubtitleCandidate[],
   requestOrigin: string,
   pageUrl?: string,
+  preferredLanguages: readonly string[] = ["vi", "en"],
 ): SubtitleTrack[] {
   const seenUrls = new Set<string>();
   const uniqueCandidates: RawSubtitleCandidate[] = [];
@@ -1007,14 +1065,20 @@ export function normalizeSubtitleTracks(
   // Check if any track is marked default
   const hasDefault = tracks.some((t) => t.default);
   if (!hasDefault) {
-    // Prefer Vietnamese or English as default
-    const viTrack = tracks.find((t) => t.language === "vi");
-    const enTrack = tracks.find((t) => t.language === "en");
-    if (viTrack) {
-      viTrack.default = true;
-    } else if (enTrack) {
-      enTrack.default = true;
-    } else if (tracks[0]) {
+    let pickedDefault = false;
+    for (const lang of preferredLanguages) {
+      const targetCode = canonicalizeLanguageCode(lang);
+      if (!targetCode) continue;
+      const match = tracks.find(
+        (t) => canonicalizeLanguageCode(t.language) === targetCode,
+      );
+      if (match) {
+        match.default = true;
+        pickedDefault = true;
+        break;
+      }
+    }
+    if (!pickedDefault && tracks[0]) {
       tracks[0].default = true;
     }
   } else {

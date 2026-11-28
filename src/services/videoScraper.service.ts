@@ -1,4 +1,4 @@
-import { CONFIG } from "../config";
+import { CONFIG, getSubtitleLanguagePriority } from "../config";
 import { logger } from "../logger";
 import { scraperEngine } from "../scraper/ScraperEngine";
 import { parseEmbedVideoIdentity } from "../utils/embedSubtitles";
@@ -17,7 +17,9 @@ import { isSubdlSubtitleUrl } from "../utils/subdl";
 import {
   canonicalizeLanguageCode,
   filterTracksByLanguages,
+  inferLanguageFromUrl,
   isWyzieSubtitleUrl,
+  languageDisplayName,
   missingLanguages,
   scoreSubtitleRelease,
   type RawSubtitleCandidate,
@@ -82,50 +84,92 @@ type CapturedSubItem = {
 };
 
 function dedupeCapturedSubtitles(subs: CapturedSubItem[]): RawSubtitleCandidate[] {
-  const byLang = new Map<string, { item: CapturedSubItem; score: number }>();
-  let unknownPicked: CapturedSubItem | null = null;
+  const byLang = new Map<
+    string,
+    Array<{
+      item: CapturedSubItem;
+      inferredLabel?: string;
+      score: number;
+      index: number;
+    }>
+  >();
+  const unknowns: CapturedSubItem[] = [];
+  const seenUnknownUrls = new Set<string>();
 
-  for (const s of subs) {
-    const code = canonicalizeLanguageCode(s.language || s.label);
+  for (let i = 0; i < subs.length; i++) {
+    const s = subs[i]!;
+    const decodedHint = decodeSubtitleUrlHint(s.url);
+    let code = canonicalizeLanguageCode(s.language || s.label);
+    let inferredLabel: string | undefined;
+
     if (!code) {
-      if (!unknownPicked) unknownPicked = s;
+      const fromUrl = inferLanguageFromUrl(s.url);
+      if (fromUrl) {
+        code = fromUrl.code;
+        inferredLabel = fromUrl.label;
+      } else if (decodedHint !== s.url) {
+        const decodedTail = decodedHint.slice(s.url.length + 1);
+        const tokenMatch = decodedTail.match(/[._-]([a-z]{2,3})\.(?:vtt|srt)\s*$/i);
+        const token = tokenMatch?.[1];
+        const label = token ? languageDisplayName(token) : undefined;
+        if (token && label) {
+          code = canonicalizeLanguageCode(token);
+          inferredLabel = label;
+        }
+      }
+    }
+
+    if (!code) {
+      if (!seenUnknownUrls.has(s.url) && unknowns.length < 3) {
+        seenUnknownUrls.add(s.url);
+        unknowns.push(s);
+      }
       continue;
     }
-    const hint = `${s.label || ""} ${decodeSubtitleUrlHint(s.url)}`;
+
+    const hint = `${s.label || ""} ${decodedHint}`;
     const score = scoreSubtitleRelease({
       release: hint,
       url: s.url,
       format: s.format,
       isExactLanguage: true,
     });
-    const prev = byLang.get(code);
-    if (!prev || score > prev.score) {
-      byLang.set(code, {
-        item: prev?.item.isDefault && !s.isDefault ? { ...s, isDefault: true } : s,
-        score,
-      });
-    } else if (s.isDefault && !prev.item.isDefault) {
-      prev.item = { ...prev.item, isDefault: true };
-    }
+    const bucket = byLang.get(code) ?? [];
+    bucket.push({ item: s, inferredLabel, score, index: i });
+    byLang.set(code, bucket);
   }
 
   const out: RawSubtitleCandidate[] = [];
-  for (const { item } of byLang.values()) {
+  for (const [code, bucket] of byLang.entries()) {
+    bucket.sort((a, b) => b.score - a.score || a.index - b.index);
+    const winner = bucket[0]!;
+    const isDefault = bucket.some((entry) => entry.item.isDefault);
+    const backupUrls: string[] = [];
+    const seenBackup = new Set<string>([winner.item.url]);
+    for (let i = 1; i < bucket.length && backupUrls.length < 3; i++) {
+      const backupUrl = bucket[i]!.item.url;
+      if (!seenBackup.has(backupUrl)) {
+        seenBackup.add(backupUrl);
+        backupUrls.push(backupUrl);
+      }
+    }
     out.push({
-      url: item.url,
-      label: item.label,
-      language: item.language,
-      format: item.format,
-      isDefault: item.isDefault,
+      url: winner.item.url,
+      label: winner.item.label || winner.inferredLabel,
+      language: winner.item.language || code,
+      format: winner.item.format,
+      isDefault,
+      ...(backupUrls.length > 0 ? { backupUrls } : {}),
     });
   }
-  if (unknownPicked) {
+
+  for (const u of unknowns) {
     out.push({
-      url: unknownPicked.url,
-      label: unknownPicked.label,
-      language: unknownPicked.language,
-      format: unknownPicked.format,
-      isDefault: unknownPicked.isDefault,
+      url: u.url,
+      label: u.label,
+      language: u.language,
+      format: u.format,
+      isDefault: u.isDefault,
     });
   }
   return out;
@@ -593,10 +637,7 @@ export class VideoScraperService {
     const pickRenditionsToProbe = (
       candidates: RawSubtitleCandidate[],
     ): RawSubtitleCandidate[] => {
-      const configuredOrder =
-        CONFIG.SUBTITLE_LANGUAGES === "*" || CONFIG.SUBTITLE_LANGUAGES.length === 0
-          ? ["vi", "en"]
-          : CONFIG.SUBTITLE_LANGUAGES;
+      const configuredOrder = getSubtitleLanguagePriority();
       const priorityRank = (c: RawSubtitleCandidate): number => {
         const code = canonicalizeLanguageCode(c.language || c.label);
         const idx = code ? configuredOrder.indexOf(code) : -1;

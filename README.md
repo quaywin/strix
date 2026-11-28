@@ -166,7 +166,8 @@ Many modern streaming providers disguise video segments as image files (`.png` /
 | `VOD_CACHE_TTL_MS` | `21600000` (6 hrs) | Cache TTL in milliseconds for resolved VOD movie streams and playlists. |
 | `SUBTITLE_CACHE_TTL_MS` | `21600000` (6 hrs) | Cache TTL in milliseconds for converted WebVTT subtitles. |
 | `STREAM_REVALIDATE_MS` | `45000` | Liveness check interval to refresh expiring signed CDN stream tokens. |
-| `SUBTITLE_LANGUAGES` | `vi,en` | Comma-separated language codes to probe and expose (`vi,en` or `*` for all). |
+| `SUBTITLE_LANGUAGES` | `vi,en` | Comma-separated language codes to probe and expose (`vi,en`, `es,en`, `ja,en`, or `*` for all). Order sets default & prefetch priority. |
+| `SUBTITLE_DEFAULT_LANGUAGE` | *empty* | Optional default language override (especially useful when `SUBTITLE_LANGUAGES=*`). |
 | `WYZIE_API_KEY` | *empty* | Optional Wyzie subtitle fallback API key (L2). |
 | `SUBDL_API_KEY` | *empty* | Optional SubDL subtitle fallback API key (L3). |
 | `SUBTITLE_AUTO_SYNC` | `true` | Auto-align Wyzie subtitle tracks against an in-sync reference via cue-onset cross correlation. `false` serves tracks untouched. |

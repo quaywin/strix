@@ -2281,4 +2281,233 @@ describe("/scrape-video Endpoint", () => {
       cdn.stop(true);
     }
   });
+
+  it("preserves network-captured multi-language/opaque subtitles with backupUrls, audio/mp4 on generic .m4s, reversed MPEGTS map, and 502 on HTML 200 sub segments", async () => {
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        }
+        if (p === "/v.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:6.0,\n/seg.ts\n");
+        }
+        if (p === "/seg.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        if (p === "/subs/en.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nEnglish line\n");
+        }
+        if (p === "/subs/vi.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nTiếng Việt\n");
+        }
+        if (p === "/subs/WEBRip.en.srt") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (p === "/subs/BluRay.en.srt") {
+          return new Response("1\n00:00:01,000 --> 00:00:02,000\nFallback BluRay\n");
+        }
+        if (p === "/track-a.vtt" || p === "/track-b.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nOpaque track\n");
+        }
+        if (p === "/audio-octet.m4s") {
+          return new Response(new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x66]) as BodyInit, {
+            headers: { "Content-Type": "application/octet-stream" },
+          });
+        }
+        if (p === "/audio-empty-ct.m4s") {
+          return new Response(new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x66]) as BodyInit);
+        }
+        if (p === "/reversed-sub-seg") {
+          return new Response(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:00:01.000 --> 00:00:02.000\nSynced\n",
+            { headers: { "Content-Type": "text/plain" } },
+          );
+        }
+        if (p === "/html-200-sub-seg") {
+          return new Response("<!DOCTYPE html><html><body>Access denied</body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        return new Response("ok");
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/watch/p0-p1-regression`;
+    const prevSubLangs = CONFIG.SUBTITLE_LANGUAGES;
+    CONFIG.SUBTITLE_LANGUAGES = "*";
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    videoScraperService.invalidateCache(pageUrl);
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: pageUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+      subtitles: [
+        // Network-captured subtitles without label or language
+        { url: `http://localhost:${cdn.port}/subs/WEBRip.en.srt`, format: "srt" },
+        { url: `http://localhost:${cdn.port}/subs/BluRay.en.srt`, format: "srt" },
+        { url: `http://localhost:${cdn.port}/subs/vi.vtt`, format: "vtt" },
+        { url: `http://localhost:${cdn.port}/track-a.vtt`, format: "vtt" },
+        { url: `http://localhost:${cdn.port}/track-b.vtt`, format: "vtt" },
+      ],
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      const res = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+
+      // Inferred vi + en plus both distinct opaque unknown tracks preserved
+      expect(res.subtitles.some((s) => s.language === "vi")).toBe(true);
+      expect(res.subtitles.some((s) => s.language === "en")).toBe(true);
+      expect(res.subtitles.some((s) => s.url.endsWith("/track-a.vtt"))).toBe(true);
+      expect(res.subtitles.some((s) => s.url.endsWith("/track-b.vtt"))).toBe(true);
+
+      // Primary WEBRip returns 404, backupUrls falls back to BluRay cleanly
+      const enSub = res.subtitles.find((s) => s.language === "en")!;
+      expect(enSub.url).toContain("WEBRip.en.srt");
+      const fallbackVtt = await videoScraperService.getSubtitle(enSub.url, pageUrl);
+      expect(fallbackVtt).toContain("Fallback BluRay");
+
+      // Generic octet-stream and empty Content-Type on .m4s audio serve audio/mp4
+      const octetRes = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.mp4?url=${encodeURIComponent(`http://localhost:${cdn.port}/audio-octet.m4s`)}&media=audio`,
+        ),
+      );
+      expect(octetRes.status).toBe(200);
+      expect(octetRes.headers.get("Content-Type")).toBe("audio/mp4");
+
+      const emptyCtRes = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.mp4?url=${encodeURIComponent(`http://localhost:${cdn.port}/audio-empty-ct.m4s`)}&media=audio`,
+        ),
+      );
+      expect(emptyCtRes.status).toBe(200);
+      expect(emptyCtRes.headers.get("Content-Type")).toBe("audio/mp4");
+
+      // Reversed X-TIMESTAMP-MAP preserves MPEGTS:900000; HTML 200 sub returns 502
+      const revSubRes = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.vtt?url=${encodeURIComponent(`http://localhost:${cdn.port}/reversed-sub-seg`)}&media=sub`,
+        ),
+      );
+      expect(revSubRes.status).toBe(200);
+      expect(revSubRes.headers.get("Content-Type")).toBe("text/vtt; charset=utf-8");
+      const revSubText = await revSubRes.text();
+      expect(revSubText).toContain("X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000");
+
+      const htmlSubRes = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.vtt?url=${encodeURIComponent(`http://localhost:${cdn.port}/html-200-sub-seg`)}&media=sub`,
+        ),
+      );
+      expect(htmlSubRes.status).toBe(502);
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevSubLangs;
+      scraperEngine.collectVideo = origCollect;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      cdn.stop(true);
+    }
+  });
+
+  it("selects default subtitle track from CONFIG.SUBTITLE_LANGUAGES or CONFIG.SUBTITLE_DEFAULT_LANGUAGE", async () => {
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        }
+        if (p === "/v.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:6.0,\n/seg.ts\n");
+        }
+        if (p === "/seg.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        if (p === "/en.vtt" || p === "/es.vtt" || p === "/vi.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n");
+        }
+        return new Response("ok");
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/watch/custom-sub-default`;
+    const prevSubLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevDefaultLang = CONFIG.SUBTITLE_DEFAULT_LANGUAGE;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: pageUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+      subtitles: [
+        { url: `http://localhost:${cdn.port}/en.vtt`, label: "English", language: "en", format: "vtt" },
+        { url: `http://localhost:${cdn.port}/es.vtt`, label: "Spanish", language: "es", format: "vtt" },
+        { url: `http://localhost:${cdn.port}/vi.vtt`, label: "Vietnamese", language: "vi", format: "vtt" },
+      ],
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      CONFIG.SUBTITLE_LANGUAGES = ["es", "en"];
+      CONFIG.SUBTITLE_DEFAULT_LANGUAGE = "";
+      videoScraperService.invalidateCache(pageUrl);
+      const resOrdered = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      expect(resOrdered.subtitles.map((s) => s.language)).toEqual(["en", "es"]);
+      expect(resOrdered.subtitles.find((s) => s.language === "es")?.default).toBe(true);
+      expect(resOrdered.subtitles.find((s) => s.language === "en")?.default).toBe(false);
+      expect(resOrdered.masterPlaylist).toMatch(
+        /#EXT-X-MEDIA:TYPE=SUBTITLES[^\n]*NAME="Spanish",DEFAULT=YES[^\n]*LANGUAGE="es"/,
+      );
+      expect(resOrdered.masterPlaylist).toMatch(
+        /#EXT-X-MEDIA:TYPE=SUBTITLES[^\n]*NAME="English",DEFAULT=NO[^\n]*LANGUAGE="en"/,
+      );
+
+      CONFIG.SUBTITLE_LANGUAGES = "*";
+      CONFIG.SUBTITLE_DEFAULT_LANGUAGE = "es";
+      videoScraperService.invalidateCache(pageUrl);
+      const resWildcard = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      expect(resWildcard.subtitles.length).toBe(3);
+      expect(resWildcard.subtitles.find((s) => s.language === "es")?.default).toBe(true);
+      expect(resWildcard.subtitles.find((s) => s.language === "vi")?.default).toBe(false);
+      expect(resWildcard.masterPlaylist).toMatch(
+        /#EXT-X-MEDIA:TYPE=SUBTITLES[^\n]*NAME="Spanish",DEFAULT=YES[^\n]*LANGUAGE="es"/,
+      );
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevSubLangs;
+      CONFIG.SUBTITLE_DEFAULT_LANGUAGE = prevDefaultLang;
+      scraperEngine.collectVideo = origCollect;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      cdn.stop(true);
+    }
+  });
 });

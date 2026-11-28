@@ -1,4 +1,4 @@
-import { CONFIG } from "../config";
+import { CONFIG, getSubtitleLanguagePriority } from "../config";
 import { logger } from "../logger";
 import { extractAudioSpeechClusters } from "../utils/audioVad";
 import {
@@ -21,6 +21,7 @@ import {
   extractDurationFromVtt,
   isVdrkSubtitleUrl,
   isWyzieSubtitleUrl,
+  languageDisplayName,
   maybeFixMojibake,
   mergeHlsVttSegments,
   normalizeSubtitleTracks,
@@ -345,10 +346,16 @@ export class SubtitleService {
     candidates: RawSubtitleCandidate[],
     requestOrigin: string,
     pageUrl?: string,
+    preferredLanguages?: readonly string[],
   ): SubtitleTrack[] {
     try {
       this.registerCandidateMetadata(candidates);
-      return normalizeSubtitleTracks(candidates, requestOrigin, pageUrl);
+      return normalizeSubtitleTracks(
+        candidates,
+        requestOrigin,
+        pageUrl,
+        preferredLanguages ?? getSubtitleLanguagePriority(),
+      );
     } catch (err) {
       logger.warn(
         `Subtitle candidate normalization failed: ${err instanceof Error ? err.message : err}`,
@@ -673,18 +680,25 @@ export class SubtitleService {
     );
     if (directOnly.length === 0) return;
 
-    // Pick at most one track per language in priority order ("vi" then "en") so
-    // multiple English variants cannot crowd out Vietnamese prefetching.
+    // Pick at most one track per language following configured priority order (top 2)
+    // so multiple variants of one language cannot crowd out the remaining slot.
     const targets: RawSubtitleCandidate[] = [];
     const seenUrls = new Set<string>();
-    for (const targetLang of ["vi", "en"]) {
+    const priorityLangs = getSubtitleLanguagePriority().slice(0, 2);
+    for (const targetLang of priorityLangs) {
+      const displayName = languageDisplayName(targetLang)?.toLowerCase();
+      const codeRe = new RegExp(
+        `\\b${targetLang.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
+        "i",
+      );
       const match = directOnly.find((c) => {
         const code = canonicalizeLanguageCode(c.language || c.label);
         if (code === targetLang) return true;
         const tag = candidateLangTag(c);
-        return targetLang === "vi"
-          ? /vietnamese|\bvi\b/.test(tag)
-          : /english|\ben\b/.test(tag);
+        return (
+          codeRe.test(tag) ||
+          (displayName ? tag.includes(displayName) : false)
+        );
       });
       if (match && !seenUrls.has(match.url)) {
         seenUrls.add(match.url);
@@ -741,11 +755,11 @@ export class SubtitleService {
   }
 
   private targetPriority(c: RawSubtitleCandidate): number {
-    if (c.isDefault) return 3;
+    const order = getSubtitleLanguagePriority();
+    if (c.isDefault) return order.length + 1;
     const code = canonicalizeLanguageCode(c.language || c.label);
-    if (code === "vi") return 2;
-    if (code === "en") return 1;
-    return 0;
+    const idx = code ? order.indexOf(code) : -1;
+    return idx >= 0 ? order.length - idx : 0;
   }
 
   protected extractAudioClusters(
