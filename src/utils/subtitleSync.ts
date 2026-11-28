@@ -927,6 +927,47 @@ function scanBestMcc(
   return { identityMcc, bestScale, bestOffset, bestMcc, bestTp };
 }
 
+const AUDIO_NORMAL_SCALES = [1.0, 24 / 23.976, 23.976 / 24];
+const AUDIO_PAL_SCALES = [25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25];
+const AUDIO_SCALE_CLAMP: [number, number] = [0.95, 1.055];
+
+function isAudioScalePlausible(
+  scale: number,
+  maxCueEnd: number,
+  videoDuration?: number,
+): boolean {
+  if (!videoDuration || videoDuration <= 300) return true;
+  if (maxCueEnd <= videoDuration * 0.55) return true;
+  const scaledEnd = maxCueEnd * scale;
+  return scaledEnd >= videoDuration * 0.78 && scaledEnd <= videoDuration * 1.12;
+}
+
+function scanAudioWithPalHysteresis(
+  raster: RasterizedClusters,
+  subMask: Uint8Array,
+  windowSec: number,
+  maxCueEnd: number,
+  videoDuration?: number,
+): {
+  identityMcc: number;
+  bestScale: number;
+  bestOffset: number;
+  bestMcc: number;
+  bestTp: number;
+} {
+  const normalBest = scanBestMcc(raster, subMask, AUDIO_NORMAL_SCALES, windowSec);
+  const palBest = scanBestMcc(raster, subMask, AUDIO_PAL_SCALES, windowSec);
+
+  if (
+    palBest.bestMcc >= normalBest.bestMcc + 0.12 &&
+    palBest.bestMcc >= 0.48 &&
+    isAudioScalePlausible(palBest.bestScale, maxCueEnd, videoDuration)
+  ) {
+    return palBest;
+  }
+  return normalBest;
+}
+
 /**
  * Aligns a target WebVTT track directly against sampled audio speech-activity
  * clusters using Matthews Correlation Coefficient (MCC) across 100ms bins.
@@ -934,7 +975,7 @@ function scanBestMcc(
 export function alignSpeechActivity(
   clusters: SpeechCluster[],
   targetVtt: string,
-  opts: { windowSec?: number } = {},
+  opts: { windowSec?: number; videoDuration?: number } = {},
 ): AlignmentResult {
   const cues = extractCueTimings(targetVtt);
   if (cues.length < MIN_CUES) {
@@ -954,7 +995,13 @@ export function alignSpeechActivity(
     Math.max(maxCueEnd, maxClusterEnd) + windowSec + 30,
   );
 
-  const scan = scanBestMcc(raster, subMask, SCALE_CANDIDATES, windowSec);
+  const scan = scanAudioWithPalHysteresis(
+    raster,
+    subMask,
+    windowSec,
+    maxCueEnd,
+    opts.videoDuration,
+  );
   let { bestScale, bestOffset, bestMcc, bestTp } = scan;
   const { identityMcc } = scan;
 
@@ -990,20 +1037,29 @@ export function alignSpeechActivity(
       clusterPoints[clusterPoints.length - 1]!.r - clusterPoints[0]!.r;
     if (pointSpan >= MIN_SPREAD_S) {
       const linearFit = fitPairs(clusterPoints, bestScale, 2.0);
-      const fitEval = computeSpeechMccRange(
-        raster.audioBins,
-        raster.audioBinTimes,
-        0,
-        raster.audioBins.length,
-        subMask,
-        linearFit.scale,
-        linearFit.offset,
+      const clampedScale = Math.min(
+        AUDIO_SCALE_CLAMP[1],
+        Math.max(AUDIO_SCALE_CLAMP[0], linearFit.scale),
       );
-      if (fitEval.mcc >= bestMcc - 0.02) {
-        bestScale = linearFit.scale;
-        bestOffset = linearFit.offset;
-        bestMcc = fitEval.mcc;
-        bestTp = fitEval.tp;
+      const jumpedToPal =
+        Math.abs(bestScale - 1) <= 0.01 && Math.abs(clampedScale - 1) > 0.01;
+      if (isAudioScalePlausible(clampedScale, maxCueEnd, opts.videoDuration)) {
+        const fitEval = computeSpeechMccRange(
+          raster.audioBins,
+          raster.audioBinTimes,
+          0,
+          raster.audioBins.length,
+          subMask,
+          clampedScale,
+          linearFit.offset,
+        );
+        const minAcceptMcc = jumpedToPal ? bestMcc + 0.1 : bestMcc - 0.01;
+        if (fitEval.mcc >= minAcceptMcc) {
+          bestScale = clampedScale;
+          bestOffset = linearFit.offset;
+          bestMcc = fitEval.mcc;
+          bestTp = fitEval.tp;
+        }
       }
     }
   }
@@ -1028,9 +1084,11 @@ export function alignSpeechActivity(
     if (cMcc >= 0.22) supportingClusters++;
   }
 
+  const requiredClusters =
+    validClusters >= 4 ? 3 : Math.min(2, validClusters);
   if (
     bestMcc < 0.35 ||
-    (validClusters > 0 && supportingClusters < Math.min(2, validClusters))
+    (validClusters > 0 && supportingClusters < requiredClusters)
   ) {
     return { ok: false, reason: "low_confidence" };
   }
@@ -1064,7 +1122,7 @@ export function alignSpeechActivity(
 export function verifySpeechAlignment(
   clusters: SpeechCluster[],
   refVtt: string,
-  opts: { windowSec?: number } = {},
+  opts: { windowSec?: number; videoDuration?: number } = {},
 ): AudioVerifyResult {
   const raster = rasterizeClusters(clusters);
   if (raster.totalSpeechBins < 40 || raster.totalSilenceBins < 40) {
@@ -1096,13 +1154,14 @@ export function verifySpeechAlignment(
     Math.max(maxCueEnd, maxClusterEnd) + windowSec + 30,
   );
 
-  const verifyScales = [1.0, 24 / 23.976, 23.976 / 24, 25 / 23.976, 23.976 / 25];
-  const { identityMcc, bestScale, bestOffset, bestMcc } = scanBestMcc(
-    raster,
-    subMask,
-    verifyScales,
-    windowSec,
-  );
+  const { identityMcc, bestScale, bestOffset, bestMcc } =
+    scanAudioWithPalHysteresis(
+      raster,
+      subMask,
+      windowSec,
+      maxCueEnd,
+      opts.videoDuration,
+    );
 
   if (
     identityMcc >= 0.28 &&

@@ -45,7 +45,7 @@ describe("audioVad cluster selection and fallback VAD", () => {
     const verifyClusters = selectAudioSampleClusters(segments, guideCues, "verify");
     expect(verifyClusters.length).toBe(2);
     const verifyTotalSegs = verifyClusters.reduce((s, c) => s + c.length, 0);
-    expect(verifyTotalSegs).toBeLessThanOrEqual(6);
+    expect(verifyTotalSegs).toBeLessThanOrEqual(8);
     for (const c of verifyClusters) {
       expect(c[0]!.startTime).toBeGreaterThanOrEqual(200);
       expect(c[c.length - 1]!.startTime).toBeLessThan(3600 * 0.88 + 30);
@@ -54,9 +54,48 @@ describe("audioVad cluster selection and fallback VAD", () => {
     const fullClusters = selectAudioSampleClusters(segments, guideCues, "full");
     expect(fullClusters.length).toBe(5);
     const fullTotalSegs = fullClusters.reduce((s, c) => s + c.length, 0);
-    expect(fullTotalSegs).toBeLessThanOrEqual(18);
+    expect(fullTotalSegs).toBeLessThanOrEqual(22);
     expect(fullClusters[0]![0]!.startTime).toBeGreaterThanOrEqual(200);
     expect(fullClusters[4]![0]!.startTime).toBeGreaterThan(2200);
+  });
+
+  it("prefers balanced 50% speech/silence dialogue windows over 98% wall-to-wall monologues and allocates 28-32s clusters for audio-only", () => {
+    // 4s audio-only segments over 3600s movie (900 segs)
+    const segments: HlsSegmentEntry[] = Array.from({ length: 900 }, (_, i) => ({
+      url: `https://cdn.example.com/seg-${i}.png`,
+      duration: 4,
+      startTime: i * 4,
+      sequence: i,
+    }));
+
+    const cues: Array<{ start: number; end: number }> = [];
+    // Inside zone 0 [216..825]: create a continuous wall-to-wall monologue at [300..360] (98% duty)
+    for (let t = 300; t < 358; t += 2.0) {
+      cues.push({ start: t, end: t + 1.96 });
+    }
+    // ...and a balanced alternating dialogue scene at [520..580] (50% duty, 2s on / 2s off -> 15 transitions)
+    for (let t = 520; t < 580; t += 4.0) {
+      cues.push({ start: t, end: t + 2.0 });
+    }
+    // Add balanced dialogue across later zones too
+    for (const base of [1000, 1600, 2200, 2800]) {
+      for (let t = base; t < base + 60; t += 4.0) {
+        cues.push({ start: t, end: t + 2.0 });
+      }
+    }
+
+    const pickedAudioOnly = selectAudioSampleClusters(segments, cues, "full", {
+      isAudioOnly: true,
+    });
+    expect(pickedAudioOnly.length).toBe(5);
+    const z0 = pickedAudioOnly[0]!;
+    const z0Start = z0[0]!.startTime;
+    const z0Dur = z0.reduce((s, x) => s + x.duration, 0);
+    // Must pick the balanced dialogue around ~520s rather than wall-to-wall monologue around ~300s
+    expect(z0Start).toBeGreaterThanOrEqual(480);
+    expect(z0Start).toBeLessThanOrEqual(560);
+    // For audio-only 4s segments, cluster targets ~28s (7-8 segments)
+    expect(z0Dur).toBeGreaterThanOrEqual(24);
   });
 
   it("detectSpeechEnergyFallback separates voiced band energy bursts from silence", () => {

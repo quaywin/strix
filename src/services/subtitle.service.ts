@@ -750,6 +750,7 @@ export class SubtitleService {
 
     const verify = verifySpeechAlignment(extracted.clusters, refVtt, {
       windowSec: CONFIG.SUBTITLE_SYNC_WINDOW_S,
+      videoDuration: ctx.duration,
     });
     this.audioVerifyCache.set(cacheKey, verify, CONFIG.SUBTITLE_CACHE_TTL_MS);
     logger.info(
@@ -793,12 +794,14 @@ export class SubtitleService {
     clusters: SpeechCluster[],
     engine: string,
     scope: string,
+    videoDuration?: number,
   ): Promise<boolean> {
     const targetVtt = await this.getRawSubtitle(target.url).catch(() => null);
     if (!targetVtt) return false;
 
     const result = alignSpeechActivity(clusters, targetVtt, {
       windowSec: CONFIG.SUBTITLE_SYNC_WINDOW_S,
+      videoDuration,
     });
     const shortUrl = target.url.slice(0, 90);
     if (!result.ok) {
@@ -1007,6 +1010,7 @@ export class SubtitleService {
                 audioData.clusters,
                 audioData.engine,
                 embedUrl,
+                ctx.duration,
               ).catch(() => false);
               finishTarget(target.url);
             }

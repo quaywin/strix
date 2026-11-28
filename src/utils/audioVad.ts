@@ -40,6 +40,71 @@ function getAudioJobSemaphore(): Semaphore {
 }
 
 /**
+ * Scores a subtitle window by alternating speech/silence rhythm rather than raw
+ * cue count so MCC avoids wall-to-wall monologues (>80% speech) and silent gaps.
+ */
+export function scoreDialogueWindow(
+  cues: Array<{ start: number; end: number }>,
+  winStart: number,
+  winEnd: number,
+): number {
+  const span = winEnd - winStart;
+  if (span <= 0 || cues.length === 0) return 0;
+
+  let coveredSec = 0;
+  let mergedStart = -1;
+  let mergedEnd = -1;
+  let transitions = 0;
+  let lastEnd = -1;
+
+  for (let i = 0; i < cues.length; i++) {
+    const c = cues[i]!;
+    if (c.end <= winStart) continue;
+    if (c.start >= winEnd) break;
+
+    const s = Math.max(winStart, c.start);
+    const e = Math.min(winEnd, c.end);
+    if (e <= s) continue;
+
+    if (lastEnd < 0 || s - lastEnd >= 0.35) {
+      transitions++;
+    }
+    lastEnd = Math.max(lastEnd, e);
+
+    if (mergedStart < 0) {
+      mergedStart = s;
+      mergedEnd = e;
+    } else if (s <= mergedEnd) {
+      mergedEnd = Math.max(mergedEnd, e);
+    } else {
+      coveredSec += mergedEnd - mergedStart;
+      mergedStart = s;
+      mergedEnd = e;
+    }
+  }
+  if (mergedStart >= 0) {
+    coveredSec += mergedEnd - mergedStart;
+  }
+  if (transitions === 0 || coveredSec <= 0) return 0;
+
+  const duty = coveredSec / span;
+  let score = transitions * Math.max(0.2, 1 - Math.abs(duty - 0.48) * 1.4);
+  if (duty > 0.78) {
+    score *= 0.25;
+  } else if (duty < 0.12) {
+    score *= 0.2;
+  }
+  return score;
+}
+
+const CLUSTER_BUDGETS = {
+  audioVerify: { targetSec: 24, maxSec: 32, maxClusterSegs: 7, maxTotalSegs: 14 },
+  audioFull: { targetSec: 28, maxSec: 36, maxClusterSegs: 8, maxTotalSegs: 40 },
+  muxedVerify: { targetSec: 20, maxSec: 28, maxClusterSegs: 4, maxTotalSegs: 8 },
+  muxedFull: { targetSec: 22, maxSec: 30, maxClusterSegs: 5, maxTotalSegs: 22 },
+} as const;
+
+/**
  * Selects dialogue-rich contiguous segment clusters distributed across the
  * main movie body (explicitly skipping opening intro and end credits).
  */
@@ -47,12 +112,26 @@ export function selectAudioSampleClusters(
   segments: HlsSegmentEntry[],
   guideCues: Array<{ start: number; end: number }>,
   mode: "verify" | "full",
+  opts?: { isAudioOnly?: boolean },
 ): HlsSegmentEntry[][] {
   if (segments.length === 0) return [];
 
   const last = segments[segments.length - 1]!;
   const totalDuration = last.startTime + last.duration;
   if (totalDuration <= 0) return [];
+
+  const isAudioOnly = Boolean(opts?.isAudioOnly);
+  const budget = isAudioOnly
+    ? mode === "verify"
+      ? CLUSTER_BUDGETS.audioVerify
+      : CLUSTER_BUDGETS.audioFull
+    : mode === "verify"
+      ? CLUSTER_BUDGETS.muxedVerify
+      : CLUSTER_BUDGETS.muxedFull;
+
+  const sortedCues = guideCues
+    .slice()
+    .sort((a, b) => a.start - b.start || a.end - b.end);
 
   const minTime =
     totalDuration >= 600
@@ -63,19 +142,11 @@ export function selectAudioSampleClusters(
   const maxTime = totalDuration >= 120 ? totalDuration * 0.88 : totalDuration;
   const bodySpan = Math.max(20, maxTime - minTime);
 
-  const countCuesInRange = (a: number, b: number): number => {
-    let count = 0;
-    for (const c of guideCues) {
-      if (c.end >= a && c.start <= b) count++;
-    }
-    return count;
-  };
-
   const buildClusterAt = (
     startIdx: number,
-    targetSec: number = 20,
-    maxSegs: number = 4,
-    maxSec: number = 28,
+    targetSec: number,
+    maxSegs: number,
+    maxSec: number,
   ): HlsSegmentEntry[] => {
     const out: HlsSegmentEntry[] = [];
     let dur = 0;
@@ -108,14 +179,13 @@ export function selectAudioSampleClusters(
           to: minTime + ((k + 1) * bodySpan) / 5,
         }));
 
-  const maxTotalSegs = mode === "verify" ? 6 : 18;
   const usedIndices = new Set<number>();
   const clusters: HlsSegmentEntry[][] = [];
   let totalPickedSegs = 0;
 
   for (let zoneIdx = 0; zoneIdx < zones.length; zoneIdx++) {
     const zone = zones[zoneIdx]!;
-    if (totalPickedSegs >= maxTotalSegs) break;
+    if (totalPickedSegs >= budget.maxTotalSegs) break;
     const candidates: number[] = [];
     for (let i = 0; i < segments.length; i++) {
       const s = segments[i]!;
@@ -145,14 +215,14 @@ export function selectAudioSampleClusters(
     let bestScore = -1;
     for (const idx of candidates) {
       const t0 = segments[idx]!.startTime;
-      let score: number;
-      if (mode === "verify") {
-        const hits = countCuesInRange(t0, t0 + 20);
-        score = hits >= 4 && hits <= 12 ? 100 + hits : hits;
-      } else {
-        // Wide ±30s neighborhood tolerates shifted external subtitle tracks
-        score = countCuesInRange(Math.max(0, t0 - 20), t0 + 40);
-      }
+      const score =
+        mode === "verify"
+          ? scoreDialogueWindow(sortedCues, t0, t0 + budget.targetSec)
+          : scoreDialogueWindow(
+              sortedCues,
+              Math.max(0, t0 - 15),
+              t0 + budget.targetSec + 15,
+            );
       // Slight bias away from boundaries when tied
       const zoneMid = (zone.from + zone.to) * 0.5;
       const centerBonus = Math.max(0, 1 - Math.abs(t0 - zoneMid) / bodySpan);
@@ -163,11 +233,16 @@ export function selectAudioSampleClusters(
       }
     }
 
-    const remainingBudget = maxTotalSegs - totalPickedSegs;
+    const remainingBudget = budget.maxTotalSegs - totalPickedSegs;
     const remainingZones = zones.length - zoneIdx;
     const fairShare = Math.max(2, Math.floor(remainingBudget / remainingZones));
-    const maxClusterSegs = Math.min(mode === "verify" ? 3 : 4, fairShare, remainingBudget);
-    const cluster = buildClusterAt(bestStartIdx, 18, maxClusterSegs, 28);
+    const maxClusterSegs = Math.min(budget.maxClusterSegs, fairShare, remainingBudget);
+    const cluster = buildClusterAt(
+      bestStartIdx,
+      budget.targetSec,
+      maxClusterSegs,
+      budget.maxSec,
+    );
     if (cluster.length === 0) continue;
 
     // Ensure no overlap with previously claimed indices
@@ -663,6 +738,7 @@ export async function extractAudioSpeechClusters(params: {
       segments,
       params.guideCues,
       params.mode,
+      { isAudioOnly: candidate.isAudioOnly },
     );
     if (chosenClusters.length === 0) return null;
 
@@ -686,8 +762,9 @@ export async function extractAudioSpeechClusters(params: {
       if (!p) {
         p = fetchBoundedBytes(mapUrl, headers, 1024 * 1024, params.signal)
           .then((b) => {
-            if (b) fetchedBytes += b.byteLength;
-            return b;
+            if (!b) return null;
+            fetchedBytes += b.byteLength;
+            return unwrapChunkAsync(b);
           })
           .catch(() => null);
         mapCache.set(mapUrl, p);

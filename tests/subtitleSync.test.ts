@@ -568,4 +568,83 @@ describe("Level 2 speech-activity MCC alignment & verifySpeechAlignment", () => 
     );
     expect(vSilent.status).toBe("inconclusive");
   });
+
+  it("never picks 0.80/1.25 NTSC-29.97 scales, recovers 24/23.976 on 9392s movie, and guards PAL scales with hysteresis + videoDuration", () => {
+    // Cinejoy scenario: 9392s 23.976fps movie vs 24fps Wyzie subs (ratio = 24/23.976 = 1.001001, offset ≈ 0s)
+    // plus one noisy/music-heavy cluster
+    const cineOnsets = dialogueOnsets(60, 9380, 260, 404);
+    const fpsRatio24To23976 = 24 / 23.976; // 1.001001 (sub at t * (23.976/24) needs t * (24/23.976))
+    const targetSub = vtt(
+      cineOnsets.map((t) => [t / fpsRatio24To23976, t / fpsRatio24To23976 + 2]),
+    );
+
+    const cineClusters: SpeechCluster[] = [1650, 2350, 4680, 5820, 7030].map(
+      (w0, idx) => ({
+        windowStart: w0,
+        windowEnd: w0 + 28,
+        segments:
+          idx === 1
+            ? [
+                // Cluster 1 saturated with non-dialogue noise + 1 gap
+                { start: w0, end: w0 + 22 },
+                { start: w0 + 25, end: w0 + 28 },
+              ]
+            : cineOnsets
+                .filter((t) => t + 2 > w0 && t < w0 + 28)
+                .map((t) => ({
+                  start: Math.max(w0, t),
+                  end: Math.min(w0 + 28, t + 2),
+                })),
+      }),
+    );
+
+    const res24 = alignSpeechActivity(cineClusters, targetSub, {
+      windowSec: 180,
+      videoDuration: 9392,
+    });
+    expect(res24.ok).toBe(true);
+    if (!res24.ok) return;
+    expect(res24.transform.scale).toBeGreaterThanOrEqual(0.95);
+    expect(res24.transform.scale).toBeLessThanOrEqual(1.055);
+    expect(res24.transform.scale).toBeCloseTo(fpsRatio24To23976, 3);
+    expect(Math.abs(res24.transform.offset)).toBeLessThan(1.5);
+
+    // Genuine PAL speedup (25/23.976 = 1.0427) across 5 clean clusters with matching videoDuration
+    const palScale = 25 / 23.976;
+    const palVideoDur = 5400;
+    const palAudioOnsets = dialogueOnsets(60, 5300, 180, 505);
+    const palSub = vtt(
+      palAudioOnsets.map((t) => [t / palScale - 2.0, t / palScale]),
+    );
+    const palClusters: SpeechCluster[] = [400, 1200, 2400, 3600, 4600].map(
+      (w0) => ({
+        windowStart: w0,
+        windowEnd: w0 + 120,
+        segments: palAudioOnsets
+          .filter((t) => t + 2 > w0 && t < w0 + 120)
+          .map((t) => ({
+            start: Math.max(w0, t),
+            end: Math.min(w0 + 120, t + 2),
+          })),
+      }),
+    );
+
+    const palOk = alignSpeechActivity(palClusters, palSub, {
+      windowSec: 180,
+      videoDuration: palVideoDur,
+    });
+    expect(palOk.ok).toBe(true);
+    if (palOk.ok) {
+      expect(palOk.transform.scale).toBeCloseTo(palScale, 3);
+    }
+
+    // If videoDuration implies scaled subtitle ends far outside [0.78..1.12]*dur, reject bogus PAL scale
+    const palContradicted = alignSpeechActivity(palClusters, palSub, {
+      windowSec: 180,
+      videoDuration: 3000, // maxCueEnd*1.0427 = ~5300 > 3000*1.12 -> PAL rejected!
+    });
+    if (palContradicted.ok) {
+      expect(palContradicted.transform.scale).toBeLessThan(1.01);
+    }
+  });
 });
