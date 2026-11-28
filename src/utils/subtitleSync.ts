@@ -819,6 +819,7 @@ function computeSpeechMccRange(
   subMask: Uint8Array,
   scale: number,
   offset: number,
+  stride: number = 1,
 ): { mcc: number; tp: number } {
   let tp = 0;
   let tn = 0;
@@ -827,7 +828,7 @@ function computeSpeechMccRange(
   const maskLen = subMask.length;
   const invBin = 1 / SPEECH_BIN_S;
 
-  for (let i = startIdx; i < endIdx; i++) {
+  for (let i = startIdx; i < endIdx; i += stride) {
     const a = audioBins[i]!;
     const targetT = (audioBinTimes[i]! - offset) / scale;
     const subIdx = Math.floor(targetT * invBin);
@@ -861,6 +862,7 @@ function scanBestMcc(
   bestTp: number;
 } {
   const n = raster.audioBins.length;
+  const coarseStride = n >= 400 ? 2 : 1;
   const identityMcc = computeSpeechMccRange(
     raster.audioBins,
     raster.audioBinTimes,
@@ -869,13 +871,14 @@ function scanBestMcc(
     subMask,
     1.0,
     0.0,
+    1,
   ).mcc;
 
   const peaks: Array<{ scale: number; offset: number; mcc: number }> = [];
   for (const scale of scales) {
     let bestO = 0;
     let bestM = -2;
-    for (let o = -windowSec; o <= windowSec; o += 0.2) {
+    for (let o = -windowSec; o <= windowSec; o += 0.4) {
       const m = computeSpeechMccRange(
         raster.audioBins,
         raster.audioBinTimes,
@@ -884,6 +887,7 @@ function scanBestMcc(
         subMask,
         scale,
         o,
+        coarseStride,
       ).mcc;
       if (m > bestM) {
         bestM = m;
@@ -895,7 +899,7 @@ function scanBestMcc(
 
   peaks.sort((a, b) => b.mcc - a.mcc);
   const candidates = peaks.slice(0, 3);
-  if (!candidates.some((c) => Math.abs(c.scale - 1.0) < 1e-6 && Math.abs(c.offset) < 0.25)) {
+  if (!candidates.some((c) => Math.abs(c.scale - 1.0) < 1e-6 && Math.abs(c.offset) < 0.45)) {
     candidates.push({ scale: 1.0, offset: 0.0, mcc: identityMcc });
   }
 
@@ -914,6 +918,7 @@ function scanBestMcc(
         subMask,
         seed.scale,
         o,
+        1,
       );
       if (res.mcc > bestMcc) {
         bestMcc = res.mcc;
@@ -956,6 +961,9 @@ function scanAudioWithPalHysteresis(
   bestTp: number;
 } {
   const normalBest = scanBestMcc(raster, subMask, AUDIO_NORMAL_SCALES, windowSec);
+  if (normalBest.bestMcc >= 0.6) {
+    return normalBest;
+  }
   const palBest = scanBestMcc(raster, subMask, AUDIO_PAL_SCALES, windowSec);
 
   if (

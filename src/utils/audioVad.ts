@@ -19,12 +19,14 @@ const SILERO_MODEL_URL =
 const SAMPLE_RATE = 16000;
 const MAX_FFMPEG_PCM_BYTES = 4 * 1024 * 1024; // 65s of 16kHz float32 mono
 const MAX_SEGMENT_FETCH_BYTES = 8 * 1024 * 1024;
+const MODEL_RETRY_COOLDOWN_MS = 15 * 60 * 1000;
 
 let ffmpegUnavailable = false;
 let sileroUnavailable = false;
 let sileroVadInstance: any | null = null;
 let sileroInitPromise: Promise<any | null> | null = null;
 let modelDownloadPromise: Promise<string | null> | null = null;
+let modelDownloadFailedUntil = 0;
 
 const vadRunSemaphore = new Semaphore(1);
 let audioJobSemaphore: Semaphore | null = null;
@@ -105,6 +107,42 @@ const CLUSTER_BUDGETS = {
 } as const;
 
 /**
+ * Selects the longest contiguous sequence of non-empty downloaded segments
+ * inside a cluster so PTS/time anchoring never shifts across a failed middle/head fetch.
+ */
+export function selectContiguousClusterRun(
+  cluster: HlsSegmentEntry[],
+  parts: Array<Uint8Array | null>,
+): { startIndex: number; parts: Uint8Array[] } | null {
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+
+  for (let i = 0; i < cluster.length; i++) {
+    const p = parts[i];
+    if (p && p.byteLength > 0) {
+      if (curStart === -1) curStart = i;
+      curLen++;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+
+  if (bestStart < 0 || bestLen === 0) return null;
+  const outParts: Uint8Array[] = [];
+  for (let i = bestStart; i < bestStart + bestLen; i++) {
+    outParts.push(parts[i]!);
+  }
+  return { startIndex: bestStart, parts: outParts };
+}
+
+/**
  * Selects dialogue-rich contiguous segment clusters distributed across the
  * main movie body (explicitly skipping opening intro and end credits).
  */
@@ -112,7 +150,10 @@ export function selectAudioSampleClusters(
   segments: HlsSegmentEntry[],
   guideCues: Array<{ start: number; end: number }>,
   mode: "verify" | "full",
-  opts?: { isAudioOnly?: boolean },
+  opts?: {
+    isAudioOnly?: boolean;
+    skipRanges?: Array<{ start: number; end: number }>;
+  },
 ): HlsSegmentEntry[][] {
   if (segments.length === 0) return [];
 
@@ -179,13 +220,31 @@ export function selectAudioSampleClusters(
           to: minTime + ((k + 1) * bodySpan) / 5,
         }));
 
+  const skipRanges = opts?.skipRanges || [];
   const usedIndices = new Set<number>();
+  if (mode === "full" && skipRanges.length > 0) {
+    for (let i = 0; i < segments.length; i++) {
+      const segStart = segments[i]!.startTime;
+      const segEnd = segStart + segments[i]!.duration;
+      if (skipRanges.some((r) => segEnd > r.start && segStart < r.end)) {
+        usedIndices.add(i);
+      }
+    }
+  }
+
   const clusters: HlsSegmentEntry[][] = [];
   let totalPickedSegs = 0;
 
   for (let zoneIdx = 0; zoneIdx < zones.length; zoneIdx++) {
     const zone = zones[zoneIdx]!;
     if (totalPickedSegs >= budget.maxTotalSegs) break;
+    if (mode === "full" && skipRanges.length > 0) {
+      const coveredByExisting = skipRanges.some((r) => {
+        const mid = (r.start + r.end) * 0.5;
+        return mid >= zone.from - 30 && mid <= zone.to + 30;
+      });
+      if (coveredByExisting) continue;
+    }
     const candidates: number[] = [];
     for (let i = 0; i < segments.length; i++) {
       const s = segments[i]!;
@@ -306,7 +365,7 @@ export async function decodeAudioToPcm16k(
       {
         stdin: "pipe",
         stdout: "pipe",
-        stderr: "pipe",
+        stderr: "ignore",
       },
     );
   } catch (err: any) {
@@ -331,17 +390,20 @@ export async function decodeAudioToPcm16k(
   }, 10_000);
 
   try {
-    // Write input media bytes and close stdin
-    if (proc.stdin && typeof proc.stdin !== "number") {
-      proc.stdin.write(mediaBytes);
-      proc.stdin.end();
-    }
-
-    const stdoutStream = proc.stdout;
     const chunks: Uint8Array[] = [];
     let total = 0;
 
-    if (stdoutStream && typeof stdoutStream !== "number") {
+    const writeStdin = async () => {
+      if (!proc?.stdin || typeof proc.stdin === "number") return;
+      try {
+        proc.stdin.write(mediaBytes);
+        proc.stdin.end();
+      } catch {}
+    };
+
+    const readStdout = async () => {
+      const stdoutStream = proc?.stdout;
+      if (!stdoutStream || typeof stdoutStream === "number") return;
       const reader = stdoutStream.getReader();
       try {
         while (total < MAX_FFMPEG_PCM_BYTES) {
@@ -356,7 +418,9 @@ export async function decodeAudioToPcm16k(
       } finally {
         reader.cancel().catch(() => {});
       }
-    }
+    };
+
+    await Promise.all([writeStdin(), readStdout()]);
 
     const exitCode = await proc.exited;
     if (timedOut || signal?.aborted) return null;
@@ -497,6 +561,7 @@ async function ensureSileroVadModel(): Promise<string | null> {
     process.env.NODE_ENV === "test" ||
     typeof (globalThis as any).describe === "function";
   if (isTest) return null;
+  if (Date.now() < modelDownloadFailedUntil) return null;
 
   if (modelDownloadPromise) return modelDownloadPromise;
   modelDownloadPromise = (async () => {
@@ -507,14 +572,34 @@ async function ensureSileroVadModel(): Promise<string | null> {
       const res = await fetch(SILERO_MODEL_URL, {
         signal: AbortSignal.timeout(15_000),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        modelDownloadFailedUntil = Date.now() + MODEL_RETRY_COOLDOWN_MS;
+        logger.warn(
+          `Silero VAD model download failed (HTTP ${res.status}); cooling down 15m`,
+          "AudioVad",
+        );
+        return null;
+      }
       const bytes = new Uint8Array(await res.arrayBuffer());
-      if (bytes.byteLength < 500_000) return null;
+      if (bytes.byteLength < 500_000) {
+        modelDownloadFailedUntil = Date.now() + MODEL_RETRY_COOLDOWN_MS;
+        logger.warn(
+          `Silero VAD model download returned invalid payload (${bytes.byteLength}B); cooling down 15m`,
+          "AudioVad",
+        );
+        return null;
+      }
       fs.writeFileSync(tmp, bytes);
       fs.renameSync(tmp, dest);
+      modelDownloadFailedUntil = 0;
       logger.info(`Downloaded Silero VAD model to ${dest}`, "AudioVad");
       return dest;
-    } catch {
+    } catch (err) {
+      modelDownloadFailedUntil = Date.now() + MODEL_RETRY_COOLDOWN_MS;
+      logger.warn(
+        `Silero VAD model download error (${err instanceof Error ? err.message : err}); cooling down 15m`,
+        "AudioVad",
+      );
       try {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
       } catch {}
@@ -692,6 +777,7 @@ export async function extractAudioSpeechClusters(params: {
   getVariantBody?: (url: string) => string | undefined;
   guideCues: Array<{ start: number; end: number }>;
   mode: "verify" | "full";
+  existingClusters?: SpeechCluster[];
   signal?: AbortSignal;
 }): Promise<{
   clusters: SpeechCluster[];
@@ -734,13 +820,27 @@ export async function extractAudioSpeechClusters(params: {
     }
 
     const segments = parseMediaPlaylistSegments(mediaBody, candidate.url);
+    const skipRanges = params.existingClusters?.map((c) => ({
+      start: c.windowStart,
+      end: c.windowEnd,
+    }));
     const chosenClusters = selectAudioSampleClusters(
       segments,
       params.guideCues,
       params.mode,
-      { isAudioOnly: candidate.isAudioOnly },
+      { isAudioOnly: candidate.isAudioOnly, skipRanges },
     );
-    if (chosenClusters.length === 0) return null;
+    if (chosenClusters.length === 0) {
+      if (params.existingClusters && params.existingClusters.length > 0) {
+        return {
+          clusters: params.existingClusters,
+          engine: "silero-vad" as const,
+          playlistIsAudioOnly: candidate.isAudioOnly,
+          fetchedBytes: 0,
+        };
+      }
+      return null;
+    }
 
     const keyCache = new Map<string, Promise<Uint8Array | null>>();
     const mapCache = new Map<string, Promise<Uint8Array | null>>();
@@ -808,19 +908,16 @@ export async function extractAudioSpeechClusters(params: {
           ),
         );
 
-        const validParts = segParts.filter(
-          (p): p is Uint8Array => p !== null && p.byteLength > 0,
-        );
-        if (validParts.length === 0) return;
+        const run = selectContiguousClusterRun(cluster, segParts);
+        if (!run) return;
 
-        let anchorStart = cluster[0]!.startTime;
+        let anchorStart = cluster[run.startIndex]!.startTime;
         if (
           params.firstPts !== undefined &&
           Number.isFinite(params.firstPts) &&
-          params.firstPts >= 0 &&
-          segParts[0]
+          params.firstPts >= 0
         ) {
-          const segPts = extractFirstMpegTsPts(segParts[0]);
+          const segPts = extractFirstMpegTsPts(run.parts[0]!);
           if (segPts !== null) {
             const ptsSec =
               ((segPts - params.firstPts + 0x200000000) % 0x200000000) / 90000;
@@ -831,21 +928,21 @@ export async function extractAudioSpeechClusters(params: {
         }
 
         let initMapBytes: Uint8Array | null = null;
-        const firstMapUrl = cluster[0]?.mapUrl;
+        const firstMapUrl = cluster[run.startIndex]?.mapUrl;
         if (firstMapUrl) {
           initMapBytes = await getMap(firstMapUrl);
         }
 
         const totalClusterBytes =
           (initMapBytes?.byteLength ?? 0) +
-          validParts.reduce((s, p) => s + p.byteLength, 0);
+          run.parts.reduce((s, p) => s + p.byteLength, 0);
         const combined = new Uint8Array(totalClusterBytes);
         let pos = 0;
         if (initMapBytes) {
           combined.set(initMapBytes, pos);
           pos += initMapBytes.byteLength;
         }
-        for (const part of validParts) {
+        for (const part of run.parts) {
           combined.set(part, pos);
           pos += part.byteLength;
         }
@@ -864,10 +961,11 @@ export async function extractAudioSpeechClusters(params: {
       }),
     );
 
-    if (resultClusters.length === 0) return null;
-    resultClusters.sort((a, b) => a.windowStart - b.windowStart);
+    const mergedClusters = [...(params.existingClusters || []), ...resultClusters];
+    if (mergedClusters.length === 0) return null;
+    mergedClusters.sort((a, b) => a.windowStart - b.windowStart);
     return {
-      clusters: resultClusters,
+      clusters: mergedClusters,
       engine: engineUsed,
       playlistIsAudioOnly: candidate.isAudioOnly,
       fetchedBytes,

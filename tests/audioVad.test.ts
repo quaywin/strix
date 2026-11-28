@@ -3,6 +3,7 @@ import { SubtitleService } from "../src/services/subtitle.service";
 import {
   detectSpeechEnergyFallback,
   selectAudioSampleClusters,
+  selectContiguousClusterRun,
 } from "../src/utils/audioVad";
 import type { HlsSegmentEntry } from "../src/utils/hlsMedia";
 import { secondsToVttTimestamp } from "../src/utils/subtitles";
@@ -409,6 +410,176 @@ describe("SubtitleService Level 2 verify/fallback & scoped cache isolation", () 
       const noRefOut = await svc.getSubtitle(onlyViUrl, "https://vidnest.fun/movie/77777");
       expect(extractCalls).toBeGreaterThan(callsBeforeFallback);
       expect(extractCueTimings(noRefOut)[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("selectContiguousClusterRun drops leading null and never stitches across middle null gaps", () => {
+    const mkSeg = (i: number): HlsSegmentEntry => ({
+      url: `https://cdn.example.com/s-${i}.ts`,
+      duration: 4,
+      startTime: i * 4,
+      sequence: i,
+    });
+    const cluster = [mkSeg(10), mkSeg(11), mkSeg(12), mkSeg(13), mkSeg(14)];
+    const b1 = new Uint8Array([1]);
+    const b2 = new Uint8Array([2, 3]);
+    const b3 = new Uint8Array([4, 5, 6]);
+
+    // Leading null drops s-10 -> starts cleanly at index 1 (s-11)
+    expect(selectContiguousClusterRun(cluster.slice(0, 3), [null, b1, b2])).toEqual({
+      startIndex: 1,
+      parts: [b1, b2],
+    });
+
+    // Middle null splits [s-10] vs [s-12, s-13, s-14] -> picks longest contiguous run [s-12..s-14]
+    expect(
+      selectContiguousClusterRun(cluster, [b1, null, b1, b2, b3]),
+    ).toEqual({
+      startIndex: 2,
+      parts: [b1, b2, b3],
+    });
+
+    expect(selectContiguousClusterRun(cluster, [null, null, null, null, null])).toBeNull();
+  });
+
+  it("selectAudioSampleClusters skips covered zones when skipRanges is passed from verify", () => {
+    const segments: HlsSegmentEntry[] = Array.from({ length: 600 }, (_, i) => ({
+      url: `https://cdn.example.com/seg-${i}.ts`,
+      duration: 6,
+      startTime: i * 6,
+      sequence: i,
+    }));
+    const guideCues = buildPatternedCues(450, 3600).map((s) => ({
+      start: s,
+      end: s + 2.0,
+    }));
+
+    const verifyClusters = selectAudioSampleClusters(segments, guideCues, "verify");
+    expect(verifyClusters.length).toBe(2);
+    const skipRanges = verifyClusters.map((c) => ({
+      start: c[0]!.startTime,
+      end: c[c.length - 1]!.startTime + c[c.length - 1]!.duration,
+    }));
+
+    const fullRemaining = selectAudioSampleClusters(segments, guideCues, "full", {
+      skipRanges,
+    });
+    // Should skip the 2 zones already covered by verify and only pick up to 3 remaining zones
+    expect(fullRemaining.length).toBeGreaterThanOrEqual(2);
+    expect(fullRemaining.length).toBeLessThanOrEqual(4);
+    for (const c of fullRemaining) {
+      const s = c[0]!.startTime;
+      const e = c[c.length - 1]!.startTime + c[c.length - 1]!.duration;
+      for (const skip of skipRanges) {
+        expect(e <= skip.start || s >= skip.end).toBe(true);
+      }
+    }
+  });
+
+  it("waits for vdrk calibration even with broken DOM track, passes existingClusters on escalation, and promotes Audio-VAD backup", async () => {
+    const audioOnsets = buildPatternedCues(120, 4200);
+    const speechClusters = [350, 1100, 1900, 2700, 3500].map((w0) => ({
+      windowStart: w0,
+      windowEnd: w0 + 180,
+      segments: audioOnsets
+        .filter((t) => t + 2 > w0 && t < w0 + 180)
+        .map((t) => ({
+          start: Math.max(w0, t),
+          end: Math.min(w0 + 180, t + 2),
+        })),
+    }));
+
+    const vdrkBody = makeSpeechCuesVtt(
+      audioOnsets.map((t) => t + 10.0),
+      "VDRK-late",
+    );
+    const brokenNativeStub = makeSpeechCuesVtt([5, 10, 15], "Stub");
+    // Unrelated cues so primary Wyzie fails alignment with low_confidence
+    const badPrimaryVi = makeSpeechCuesVtt(
+      Array.from({ length: 40 }, (_, i) => 2000 + i * 17),
+      "Bad-vi",
+    );
+    const goodBackupVi = makeSpeechCuesVtt(
+      audioOnsets.map((t) => t - 3.0),
+      "Backup-good-vi",
+    );
+
+    const nativeStubUrl = "https://player.example.com/broken-sub.vtt";
+    const vdrkUrl = "https://cache.vdrk.site/v2/movie/88888/English.vtt";
+    const primaryViUrl = "https://sub.wyzie.io/c/bad-vi-88888.srt";
+    const backupViUrl = "https://sub.wyzie.io/c/good-backup-vi-88888.srt";
+    const embedUrl = "https://player.videasy.ws/embed/movie/88888";
+
+    const recordedCalls: Array<{ mode: "verify" | "full"; existingCount: number }> = [];
+    class InspectingSubtitleService extends SubtitleService {
+      protected override async extractAudioClusters(
+        params: Parameters<SubtitleService["extractAudioClusters"]>[0],
+      ) {
+        recordedCalls.push({
+          mode: params.mode,
+          existingCount: params.existingClusters?.length ?? 0,
+        });
+        if (params.mode === "verify") {
+          return {
+            clusters: speechClusters.slice(0, 2),
+            engine: "silero-vad" as const,
+            playlistIsAudioOnly: false,
+            fetchedBytes: 100_000,
+          };
+        }
+        return {
+          clusters: speechClusters,
+          engine: "silero-vad" as const,
+          playlistIsAudioOnly: false,
+          fetchedBytes: 150_000,
+        };
+      }
+    }
+
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === nativeStubUrl) return Promise.resolve(new Response(brokenNativeStub));
+      if (u === vdrkUrl) return Promise.resolve(new Response(vdrkBody));
+      if (u === primaryViUrl) return Promise.resolve(new Response(badPrimaryVi));
+      if (u === backupViUrl) return Promise.resolve(new Response(goodBackupVi));
+      return Promise.reject(new Error(`Unexpected fetch ${u}`));
+    }) as typeof fetch;
+
+    try {
+      const svc = new InspectingSubtitleService();
+      const candidates = [
+        { url: nativeStubUrl, language: "en", format: "vtt" as const },
+        { url: vdrkUrl, language: "en", format: "vtt" as const },
+        {
+          url: primaryViUrl,
+          language: "vi",
+          format: "srt" as const,
+          backupUrls: [backupViUrl],
+        },
+      ];
+      svc.normalizeCandidates(candidates, "http://localhost:5005", embedUrl);
+      svc.calibrateWyzieSubtitles(candidates, embedUrl, {
+        videoUrl: "https://cdn.example.com/88888/master.m3u8",
+        duration: 4500,
+        audioSyncMode: "verify",
+      });
+
+      // vdrk MUST wait through verify->full escalation (NOT finish prematurely on broken DOM stub!)
+      const [calibratedVdrk, calibratedVi] = await Promise.all([
+        svc.getSubtitle(vdrkUrl, embedUrl),
+        svc.getSubtitle(primaryViUrl, embedUrl),
+      ]);
+
+      expect(recordedCalls).toEqual([
+        { mode: "verify", existingCount: 0 },
+        { mode: "full", existingCount: 2 },
+      ]);
+      expect(extractCueTimings(calibratedVdrk)[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+      expect(calibratedVi).toContain("Backup-good-vi");
+      expect(extractCueTimings(calibratedVi)[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
     } finally {
       globalThis.fetch = realFetch;
     }

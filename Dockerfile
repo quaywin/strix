@@ -68,7 +68,8 @@ ENV PORT=5005 \
     NODE_ENV=production \
     CHROME_PATH=/usr/bin/chromium \
     USER_DATA_DIR=/app/user_data \
-    SILERO_VAD_MODEL_PATH=/app/models/silero_vad.onnx
+    SILERO_VAD_MODEL_PATH=/app/models/silero_vad.onnx \
+    LD_LIBRARY_PATH=/app/node_modules/sherpa-onnx-linux-x64:/app/node_modules/sherpa-onnx-linux-arm64
 
 EXPOSE 5005
 
