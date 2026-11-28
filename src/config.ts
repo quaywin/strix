@@ -22,15 +22,25 @@ function parseDefaultSubtitleLanguage(): string {
   return raw ? canonicalizeLanguageCode(raw) : "";
 }
 
+const IS_TEST_ENV =
+  process.env.NODE_ENV === "test" ||
+  typeof (globalThis as any).describe === "function";
+
+function parseNonNegativeInt(
+  envVal: string | undefined,
+  fallback: number,
+): number {
+  if (envVal === undefined || envVal.trim() === "") return fallback;
+  const parsed = parseInt(envVal, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 function parseAudioSyncMode(): "verify" | "fallback" | "off" {
   const raw = process.env.SUBTITLE_AUDIO_SYNC?.trim().toLowerCase();
   if (raw === "off" || raw === "false" || raw === "0") return "off";
   if (raw === "fallback") return "fallback";
   if (raw === "verify" || raw === "true" || raw === "1") return "verify";
-  const isTest =
-    process.env.NODE_ENV === "test" ||
-    typeof (globalThis as any).describe === "function";
-  return isTest ? "off" : "verify";
+  return IS_TEST_ENV ? "off" : "verify";
 }
 
 function parseMaxResolution(): { width: number; height: number } {
@@ -130,6 +140,18 @@ export const CONFIG = {
     parseInt(process.env.SUBTITLE_SYNC_WINDOW_S || "180", 10) || 180,
   // Audio-VAD subtitle verification & sync mode: "verify" | "fallback" | "off"
   SUBTITLE_AUDIO_SYNC: parseAudioSyncMode(),
+  // Max time (ms) /scrape-video waits for priority subtitle prefetch + sync
+  // calibration before returning master.m3u8 on cold scrapes (0 disables wait).
+  SUBTITLE_READY_WAIT_MS: parseNonNegativeInt(
+    process.env.SUBTITLE_READY_WAIT_MS,
+    5000,
+  ),
+  // Grace period (ms) to keep an in-flight VOD scrape alive after the last
+  // caller disconnects so fast player retries/engine fallbacks coalesce onto it.
+  VOD_SCRAPE_ABORT_GRACE_MS: parseNonNegativeInt(
+    process.env.VOD_SCRAPE_ABORT_GRACE_MS,
+    IS_TEST_ENV ? 0 : 8000,
+  ),
   SUBTITLE_AUDIO_SYNC_MAX_CONCURRENT: Math.max(
     1,
     parseInt(process.env.SUBTITLE_AUDIO_SYNC_MAX_CONCURRENT || "2", 10) || 2,
@@ -142,9 +164,7 @@ export const CONFIG = {
   MAX_RESOLUTION_HEIGHT: maxResolution.height,
   // Allow proxying/scraping private or loopback hosts (disabled by default for SSRF protection)
   ALLOW_PRIVATE_PROXY:
-    process.env.ALLOW_PRIVATE_PROXY === "true" ||
-    process.env.NODE_ENV === "test" ||
-    typeof (globalThis as any).describe === "function",
+    process.env.ALLOW_PRIVATE_PROXY === "true" || IS_TEST_ENV,
 };
 
 /**

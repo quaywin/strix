@@ -172,6 +172,8 @@ Many modern streaming providers disguise video segments as image files (`.png` /
 | `SUBDL_API_KEY` | *empty* | Optional SubDL subtitle fallback API key (L3). |
 | `SUBTITLE_AUTO_SYNC` | `true` | Auto-align Wyzie subtitle tracks against an in-sync reference via cue-onset cross correlation. `false` serves tracks untouched. |
 | `SUBTITLE_SYNC_WINDOW_S` | `120` | Search window in seconds (each direction) for the subtitle alignment scan. |
+| `SUBTITLE_READY_WAIT_MS` | `5000` | Max ms `/scrape-video` waits on cold scrape for subtitle prefetch + sync before returning (`0` disables wait). |
+| `VOD_SCRAPE_ABORT_GRACE_MS` | `8000` | Grace window in ms before aborting an in-flight VOD scrape after disconnect so quick retries coalesce. |
 | `MAX_RESOLUTION_WIDTH` | `1920` | Maximum video horizontal resolution allowed in master playlist (e.g. 1920 to exclude 4K). |
 | `MAX_RESOLUTION_HEIGHT` | `1080` | Maximum video vertical resolution allowed in master playlist. |
 | `MAX_BROWSER_USES` | `30` | Number of scrapes before recycling the Chromium context. |

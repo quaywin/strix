@@ -175,6 +175,33 @@ function dedupeCapturedSubtitles(subs: CapturedSubItem[]): RawSubtitleCandidate[
   return out;
 }
 
+async function waitWithCap(
+  work: Promise<unknown>,
+  capMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (capMs <= 0 || signal?.aborted) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    await Promise.race([
+      work.catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, capMs);
+        if (signal) {
+          onAbort = () => resolve();
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 /**
  * Orchestrates VOD scraping, caching, and master playlist synthesis,
  * delegating HLS variant harvesting to `playlistHarvesterService` and
@@ -517,6 +544,7 @@ export class VideoScraperService {
           `Coalescing concurrent VOD request for: ${url}`,
           "VideoScraperService",
         ),
+      { abortGraceMs: CONFIG.VOD_SCRAPE_ABORT_GRACE_MS },
     );
     return this.formatResult(payload, url, requestOrigin, false);
   }
@@ -534,11 +562,80 @@ export class VideoScraperService {
     );
 
     const identity = parseEmbedVideoIdentity(url);
-    const vdrkProbe = identity
-      ? subtitleService
-          .probeVdrkSubtitleCache(url, signal, CONFIG.SUBTITLE_LANGUAGES)
-          .catch(() => [] as RawSubtitleCandidate[])
-      : null;
+    const earlyQueriedWyzieLangs = new Set<string>();
+    const earlyQueriedSubdlLangs = new Set<string>();
+    type EarlyExternalResult = {
+      wyzie: RawSubtitleCandidate[];
+      subdl: RawSubtitleCandidate[];
+    };
+    let vdrkProbe: Promise<RawSubtitleCandidate[]> | null = null;
+    let earlyExternalProbe: Promise<EarlyExternalResult> | null = null;
+
+    if (identity) {
+      vdrkProbe = subtitleService
+        .probeVdrkSubtitleCache(url, signal, CONFIG.SUBTITLE_LANGUAGES)
+        .catch(() => [] as RawSubtitleCandidate[]);
+
+      // Speculatively query Wyzie/Subdl and prefetch subtitles while Chromium runs
+      // so ready VTT tracks are in memory before /scrape-video returns.
+      earlyExternalProbe = vdrkProbe
+        .then(async (vdrkList): Promise<EarlyExternalResult> => {
+          if (signal?.aborted) {
+            return { wyzie: [], subdl: [] };
+          }
+          if (vdrkList.length > 0) {
+            void subtitleService.prefetchDefaultSubtitles(vdrkList, url, signal);
+          }
+          let wyzie: RawSubtitleCandidate[] = [];
+          const missingAfterVdrk = missingLanguages(
+            CONFIG.SUBTITLE_LANGUAGES,
+            vdrkList,
+          );
+          if (CONFIG.WYZIE_API_KEY && missingAfterVdrk.length > 0) {
+            for (const l of missingAfterVdrk) earlyQueriedWyzieLangs.add(l);
+            try {
+              wyzie = await subtitleService.probeWyzieSubtitles(
+                identity,
+                missingAfterVdrk,
+                signal,
+              );
+              if (wyzie.length > 0) {
+                void subtitleService.prefetchDefaultSubtitles(wyzie, url, signal);
+              }
+            } catch (e) {
+              logger.warn(
+                `Wyzie probe error for ${url}: ${(e as Error).message}`,
+                "VideoScraperService",
+              );
+            }
+          }
+          let subdl: RawSubtitleCandidate[] = [];
+          const missingAfterWyzie = missingLanguages(
+            CONFIG.SUBTITLE_LANGUAGES,
+            [...vdrkList, ...wyzie],
+          );
+          if (CONFIG.SUBDL_API_KEY && missingAfterWyzie.length > 0) {
+            for (const l of missingAfterWyzie) earlyQueriedSubdlLangs.add(l);
+            try {
+              subdl = await subtitleService.probeSubdlSubtitles(
+                identity,
+                missingAfterWyzie,
+                signal,
+              );
+              if (subdl.length > 0) {
+                void subtitleService.prefetchDefaultSubtitles(subdl, url, signal);
+              }
+            } catch (e) {
+              logger.warn(
+                `Subdl probe error for ${url}: ${(e as Error).message}`,
+                "VideoScraperService",
+              );
+            }
+          }
+          return { wyzie, subdl };
+        })
+        .catch(() => ({ wyzie: [], subdl: [] }));
+    }
 
     const videoReq = await scraperEngine.collectVideo(
       url,
@@ -831,15 +928,17 @@ export class VideoScraperService {
       }
     };
 
+    let prefetchPromise: Promise<void> | null = null;
+
     const discoverSubtitles = async (): Promise<void> => {
       await probeUpstreamSubtitles();
+      let vdrkCapped = false;
       if (vdrkProbe) {
         try {
-          let capped = false;
           const vdrkCandidates = await Promise.race([
             vdrkProbe,
             Bun.sleep(3000).then(() => {
-              capped = true;
+              vdrkCapped = true;
               return [] as RawSubtitleCandidate[];
             }),
           ]);
@@ -850,11 +949,10 @@ export class VideoScraperService {
               "VideoScraperService",
             );
           }
-          if (capped) {
+          if (vdrkCapped) {
             void vdrkProbe.then((late) => {
               if (late.length === 0) return;
               mergeVdrkAfterNative(late);
-              subtitleService.prefetchDefaultSubtitles(late, url);
               logger.info(
                 `vdrk caption cache (late): +${late.length} track(s) merged into cached payload for: ${url}`,
                 "VideoScraperService",
@@ -864,64 +962,105 @@ export class VideoScraperService {
         } catch (_) {}
       }
 
-      if (CONFIG.WYZIE_API_KEY && identity) {
+      let earlyExternal: EarlyExternalResult | null = null;
+      const resolveEarlyExternal = async (): Promise<EarlyExternalResult | null> => {
+        // Skipping earlyExternalProbe when vdrkCapped is true prevents a hung
+        // vdrk probe from bypassing the 3s cap via its chained promise.
+        if (!earlyExternalProbe || vdrkCapped) return null;
+        if (earlyExternal === null) {
+          earlyExternal = await earlyExternalProbe;
+        }
+        return earlyExternal;
+      };
+
+      const fillMissingExternal = async (
+        providerName: "Wyzie" | "Subdl",
+        enabled: boolean,
+        getEarlyList: (early: EarlyExternalResult) => RawSubtitleCandidate[],
+        earlyQueried: Set<string>,
+        probe: (langs: string[]) => Promise<RawSubtitleCandidate[]>,
+      ): Promise<void> => {
+        if (!enabled || !identity) return;
         const missing = missingLanguages(
           CONFIG.SUBTITLE_LANGUAGES,
           payload.subCandidates || [],
         );
-        if (missing.length > 0) {
-          try {
-            const wyzieCandidates = await subtitleService.probeWyzieSubtitles(
-              identity,
-              missing,
-              signal,
-              masterMeta.frameRate ?? payload.frameRate,
-            );
-            if (wyzieCandidates.length > 0) {
+        if (missing.length === 0) return;
+
+        const early = await resolveEarlyExternal();
+        if (early) {
+          const earlyList = getEarlyList(early);
+          if (earlyList.length > 0) {
+            const wanted = new Set(missing);
+            const relevant = earlyList.filter((c) => {
+              const code = canonicalizeLanguageCode(c.language || c.label);
+              return !code || wanted.has(code);
+            });
+            if (relevant.length > 0) {
               payload.subCandidates = [
                 ...(payload.subCandidates || []),
-                ...wyzieCandidates,
+                ...relevant,
               ];
             }
-          } catch (e) {
-            logger.warn(
-              `Wyzie probe error for ${url}: ${(e as Error).message}`,
-              "VideoScraperService",
-            );
           }
         }
-      }
 
-      if (CONFIG.SUBDL_API_KEY && identity) {
-        const stillMissing = missingLanguages(
+        const unqueriedMissing = missingLanguages(
           CONFIG.SUBTITLE_LANGUAGES,
           payload.subCandidates || [],
-        );
-        if (stillMissing.length > 0) {
-          try {
-            const subdlCandidates = await subtitleService.probeSubdlSubtitles(
-              identity,
-              stillMissing,
-              signal,
-              masterMeta.frameRate ?? payload.frameRate,
-            );
-            if (subdlCandidates.length > 0) {
-              payload.subCandidates = [
-                ...(payload.subCandidates || []),
-                ...subdlCandidates,
-              ];
-            }
-          } catch (e) {
-            logger.warn(
-              `Subdl probe error for ${url}: ${(e as Error).message}`,
-              "VideoScraperService",
-            );
+        ).filter((l) => vdrkCapped || !earlyQueried.has(l));
+        if (unqueriedMissing.length === 0) return;
+
+        try {
+          const candidates = await probe(unqueriedMissing);
+          if (candidates.length > 0) {
+            payload.subCandidates = [
+              ...(payload.subCandidates || []),
+              ...candidates,
+            ];
           }
+        } catch (e) {
+          logger.warn(
+            `${providerName} probe error for ${url}: ${(e as Error).message}`,
+            "VideoScraperService",
+          );
         }
-      }
+      };
+
+      await fillMissingExternal(
+        "Wyzie",
+        Boolean(CONFIG.WYZIE_API_KEY),
+        (e) => e.wyzie,
+        earlyQueriedWyzieLangs,
+        (langs) =>
+          subtitleService.probeWyzieSubtitles(
+            identity!,
+            langs,
+            signal,
+            masterMeta.frameRate ?? payload.frameRate,
+          ),
+      );
+
+      await fillMissingExternal(
+        "Subdl",
+        Boolean(CONFIG.SUBDL_API_KEY),
+        (e) => e.subdl,
+        earlyQueriedSubdlLangs,
+        (langs) =>
+          subtitleService.probeSubdlSubtitles(
+            identity!,
+            langs,
+            signal,
+            masterMeta.frameRate ?? payload.frameRate,
+          ),
+      );
 
       if (payload.subCandidates && payload.subCandidates.length > 0) {
-        subtitleService.prefetchDefaultSubtitles(payload.subCandidates, url);
+        prefetchPromise = subtitleService.prefetchDefaultSubtitles(
+          payload.subCandidates,
+          url,
+          signal,
+        );
       }
     };
 
@@ -1011,18 +1150,36 @@ export class VideoScraperService {
       }
     }
 
+    scraperService.cacheCookie(url, payload.video.url, payload.video.headers);
+
+    const readyPromises: Promise<unknown>[] = [];
+    if (prefetchPromise) {
+      readyPromises.push(prefetchPromise);
+    }
     if (format === "m3u8" && payload.subCandidates && payload.subCandidates.length > 0) {
-      subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url, {
-        videoHeaders: payload.video.headers,
-        videoUrl: payload.video.url,
-        videoBody: payload.video.body,
-        firstPts: payload.firstPts,
-        duration: payload.duration,
-        unplayableVariantUrls: payload.unplayableVariantUrls,
-      });
+      readyPromises.push(
+        subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url, {
+          videoHeaders: payload.video.headers,
+          videoUrl: payload.video.url,
+          videoBody: payload.video.body,
+          firstPts: payload.firstPts,
+          duration: payload.duration,
+          unplayableVariantUrls: payload.unplayableVariantUrls,
+        }),
+      );
+    }
+    if (
+      readyPromises.length > 0 &&
+      CONFIG.SUBTITLE_READY_WAIT_MS > 0 &&
+      !signal?.aborted
+    ) {
+      await waitWithCap(
+        Promise.all(readyPromises),
+        CONFIG.SUBTITLE_READY_WAIT_MS,
+        signal,
+      );
     }
 
-    scraperService.cacheCookie(url, payload.video.url, payload.video.headers);
     this.videoCache.set(cacheKey, payload, CONFIG.VOD_CACHE_TTL_MS);
     return payload;
   }

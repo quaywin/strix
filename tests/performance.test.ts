@@ -31,6 +31,7 @@ import {
   smartFetch,
   withTimeoutSignal,
 } from "../src/utils/http";
+import { runCoalesced, type InFlightEntry } from "../src/utils/inFlight";
 
 describe("withTimeoutSignal", () => {
   it("fires timeout even when a non-aborted parent AbortSignal is provided", async () => {
@@ -526,6 +527,156 @@ describe("VideoScraperService & SubtitleService optimizations", () => {
       subtitleService.probeSubdlSubtitles = origProbeSubdl;
       server.stop(true);
     }
+  });
+
+  it("starts speculative Wyzie lookup while collectVideo is still running without duplicate post-scrape queries", async () => {
+    const events: string[] = [];
+    let wyzieCalls = 0;
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const pathname = new URL(req.url).pathname;
+        if (pathname === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n", {
+            headers: { "Content-Type": "application/vnd.apple.mpegurl" },
+          });
+        }
+        if (pathname === "/en.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nEnglish line\n");
+        }
+        return new Response(new Uint8Array([0x47, 0x40, 0x00, 0x10]), {
+          headers: { "Content-Type": "video/mp2t" },
+        });
+      },
+    });
+
+    const service = new VideoScraperService();
+    const { subtitleService } = await import("../src/services/subtitle.service");
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origProbeWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origProbeSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBTITLE_LANGUAGES = ["vi", "en"];
+
+    scraperEngine.collectVideo = async () => {
+      events.push("collect:start");
+      await Bun.sleep(90);
+      events.push("collect:end");
+      return {
+        url: `http://localhost:${server.port}/master.m3u8`,
+        method: "GET",
+        headers: {},
+        resource_type: "media",
+        post_data: null,
+      };
+    };
+    subtitleService.probeVdrkSubtitleCache = async () => [
+      {
+        url: `http://localhost:${server.port}/en.vtt`,
+        language: "en",
+        label: "English",
+        format: "vtt",
+      },
+    ];
+    subtitleService.probeWyzieSubtitles = async () => {
+      wyzieCalls++;
+      events.push("wyzie:start");
+      await Bun.sleep(15);
+      events.push("wyzie:end");
+      return [];
+    };
+    subtitleService.probeSubdlSubtitles = async () => [];
+
+    try {
+      await service.extractVideo(
+        "https://vidnest.fun/movie/888888",
+        "http://localhost:5005",
+      );
+      expect(wyzieCalls).toBe(1);
+      expect(events.indexOf("wyzie:start")).toBeGreaterThan(-1);
+      expect(events.indexOf("wyzie:start")).toBeLessThan(
+        events.indexOf("collect:end"),
+      );
+    } finally {
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      subtitleService.probeWyzieSubtitles = origProbeWyzie;
+      subtitleService.probeSubdlSubtitles = origProbeSubdl;
+      server.stop(true);
+    }
+  });
+
+  it("runCoalesced keeps factory alive during abortGraceMs so fast retries coalesce and aborts once grace expires", async () => {
+    const map = new Map<string, InFlightEntry<string>>();
+    let runs = 0;
+    let factoryAborted1 = false;
+
+    const c1 = new AbortController();
+    const p1 = runCoalesced(
+      map,
+      "k1",
+      async (sig) => {
+        runs++;
+        sig.addEventListener("abort", () => {
+          factoryAborted1 = true;
+        });
+        await Bun.sleep(100);
+        return "ok";
+      },
+      c1.signal,
+      undefined,
+      { abortGraceMs: 80 },
+    );
+
+    await Bun.sleep(15);
+    c1.abort();
+    await expect(p1).rejects.toThrow("aborted");
+
+    await Bun.sleep(25);
+    expect(factoryAborted1).toBe(false);
+
+    const c2 = new AbortController();
+    const p2 = runCoalesced(
+      map,
+      "k1",
+      async () => {
+        runs++;
+        return "unexpected-second-run";
+      },
+      c2.signal,
+      undefined,
+      { abortGraceMs: 80 },
+    );
+    await expect(p2).resolves.toBe("ok");
+    expect(runs).toBe(1);
+    expect(factoryAborted1).toBe(false);
+
+    let factoryAborted2 = false;
+    const c3 = new AbortController();
+    const p3 = runCoalesced(
+      map,
+      "k2",
+      async (sig) => {
+        sig.addEventListener("abort", () => {
+          factoryAborted2 = true;
+        });
+        await Bun.sleep(200);
+        return "done";
+      },
+      c3.signal,
+      undefined,
+      { abortGraceMs: 40 },
+    );
+    await Bun.sleep(10);
+    c3.abort();
+    await expect(p3).rejects.toThrow("aborted");
+    await Bun.sleep(70);
+    expect(factoryAborted2).toBe(true);
   });
 });
 

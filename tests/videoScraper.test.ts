@@ -2510,4 +2510,131 @@ describe("/scrape-video Endpoint", () => {
       cdn.stop(true);
     }
   });
+
+  it("awaits subtitle prefetch and calibration before cold extractVideo returns so first caption.vtt request serves calibrated max-age=21600 immediately", async () => {
+    const cues: Array<[number, number]> = [];
+    for (let i = 0; i < 30; i++) {
+      const s = 10 + i * 25;
+      cues.push([s, s + 2]);
+    }
+    const fmtVtt = (sec: number) => {
+      const totalMs = Math.max(0, Math.round(sec * 1000));
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s}.${ms}`;
+    };
+    const fmtSrt = (sec: number) => fmtVtt(sec).replace(".", ",");
+
+    const vdrkEnUrl = "https://cache.vdrk.site/v2/movie/765432/English.vtt";
+    const wyzieViUrl = "https://sub.wyzie.io/c/load1-ready/vi.srt";
+    const vdrkVtt = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmtVtt(s)} --> ${fmtVtt(e)}\nLine ${i}`).join("\n\n")}\n`;
+    const shiftedSrt = cues
+      .map(([s, e], i) => `${i + 1}\n${fmtSrt(s + 10)} --> ${fmtSrt(e + 10)}\nDòng ${i}`)
+      .join("\n\n");
+
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        }
+        if (p === "/v.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:60.0,\n/seg0.ts\n");
+        }
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("ok");
+      },
+    });
+
+    const pageUrl = `https://vidnest.fun/movie/765432`;
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevReadyWait = CONFIG.SUBTITLE_READY_WAIT_MS;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origProbeWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origProbeSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi", "en"];
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBTITLE_AUTO_SYNC = true;
+    CONFIG.SUBTITLE_READY_WAIT_MS = 5000;
+    videoScraperService.invalidateCache(pageUrl);
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === vdrkEnUrl) {
+        return new Response(vdrkVtt, { headers: { "Content-Type": "text/vtt" } });
+      }
+      if (u === wyzieViUrl) {
+        await Bun.sleep(20);
+        return new Response(shiftedSrt, { headers: { "Content-Type": "text/plain" } });
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: pageUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+    })) as typeof scraperEngine.collectVideo;
+    subtitleService.probeVdrkSubtitleCache = async () => [
+      { url: vdrkEnUrl, label: "English", language: "en", format: "vtt", isDefault: false },
+    ];
+    subtitleService.probeWyzieSubtitles = async () => [
+      { url: wyzieViUrl, language: "vi", format: "srt", isDefault: false },
+    ];
+    subtitleService.probeSubdlSubtitles = async () => [];
+
+    try {
+      const res = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+
+      expect(videoScraperService.hasSubtitleSync(wyzieViUrl, pageUrl)).toBe(true);
+      expect(videoScraperService.isCalibrationPending(wyzieViUrl, pageUrl)).toBe(false);
+
+      const viSub = res.subtitles.find((s) => s.language === "vi")!;
+      expect(viSub).toBeDefined();
+      const capUrl = viSub.proxyUrl
+        .replace("/proxy-sub/subs.m3u8?", "/proxy-sub/caption.vtt?")
+        .replace("http://localhost:5005", "http://localhost");
+      const capRes = await app.handle(new Request(capUrl));
+      expect(capRes.status).toBe(200);
+      expect(capRes.headers.get("Cache-Control")).toBe("public, max-age=21600");
+      const capText = await capRes.text();
+      // Shifted +10s cues were aligned back to ~00:00:10.000 immediately on first load
+      expect(capText).toContain("00:00:10.000 --> 00:00:12.000");
+      expect(capText).toContain("Dòng 0");
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.SUBTITLE_READY_WAIT_MS = prevReadyWait;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      subtitleService.probeWyzieSubtitles = origProbeWyzie;
+      subtitleService.probeSubdlSubtitles = origProbeSubdl;
+      globalThis.fetch = realFetch;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      cdn.stop(true);
+    }
+  });
 });

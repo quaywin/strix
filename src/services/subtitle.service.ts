@@ -671,14 +671,15 @@ export class SubtitleService {
   prefetchDefaultSubtitles(
     candidates: RawSubtitleCandidate[],
     referer?: string,
-  ): void {
+    signal?: AbortSignal,
+  ): Promise<void> {
     const directOnly = candidates.filter(
       (c) =>
         !c.isRendition &&
         c.format !== "m3u8" &&
         !/\.m3u8($|[?&])/i.test(c.url),
     );
-    if (directOnly.length === 0) return;
+    if (directOnly.length === 0) return Promise.resolve();
 
     // Pick at most one track per language following configured priority order (top 2)
     // so multiple variants of one language cannot crowd out the remaining slot.
@@ -716,18 +717,24 @@ export class SubtitleService {
       }
     }
 
-    for (const candidate of targets) {
-      void this.getSubtitle(candidate.url, referer).catch(() => {});
-    }
+    return Promise.all(
+      targets.map((candidate) =>
+        this.getSubtitle(candidate.url, referer, undefined, signal).catch(
+          () => "",
+        ),
+      ),
+    ).then(() => undefined);
   }
 
   calibrateWyzieSubtitles(
     candidates: RawSubtitleCandidate[],
     embedUrl: string,
     ctx?: SubtitleCalibrationContext,
-  ): void {
-    if (!CONFIG.SUBTITLE_AUTO_SYNC) return;
-    void this.runSubtitleCalibration(candidates, embedUrl, ctx).catch(() => {});
+  ): Promise<void> {
+    if (!CONFIG.SUBTITLE_AUTO_SYNC) return Promise.resolve();
+    return this.runSubtitleCalibration(candidates, embedUrl, ctx).catch(
+      () => {},
+    );
   }
 
   maybeRetryCalibration(
