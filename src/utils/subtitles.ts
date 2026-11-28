@@ -129,6 +129,38 @@ export function canonicalizeLanguageCode(raw?: string): string {
 }
 
 /**
+ * Returns the canonical human-readable display name for an ISO-639 / BCP-47 language tag
+ * (e.g. "vi" / "vie" / "vi-VN" -> "Vietnamese"), or undefined if unknown.
+ */
+export function languageDisplayName(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return undefined;
+
+  const direct = LANGUAGE_LOOKUP[trimmed];
+  if (direct) return direct.label;
+
+  const base = trimmed.split(/[-_]/)[0] || trimmed;
+  return LANGUAGE_LOOKUP[base]?.label;
+}
+
+/**
+ * Returns true when `raw` looks like a bare ISO-639 / BCP-47 language code
+ * (e.g. "vi", "vie", "en", "en-US") rather than a human-readable track name.
+ */
+export function isRawLanguageCode(raw?: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (LANGUAGE_LOOKUP[trimmed]) return true;
+  if (/^[a-z]{2,3}(?:[-_][a-z0-9]{2,4})?$/.test(trimmed)) {
+    const base = trimmed.split(/[-_]/)[0] || trimmed;
+    return Boolean(LANGUAGE_LOOKUP[base]);
+  }
+  return false;
+}
+
+/**
  * Decodes subtitle bytes supporting UTF-16 LE/BE BOM, UTF-8 BOM, strict UTF-8
  * (with Windows-1256 Vietnamese mojibake repair), Windows-1258, and Windows-1252.
  */
@@ -488,7 +520,13 @@ export function inferSubtitleMetadata(
       detectedCode = LANGUAGE_LOOKUP[cleanLang].code;
       detectedLabel = LANGUAGE_LOOKUP[cleanLang].label;
     } else {
-      detectedCode = cleanLang.slice(0, 3);
+      const canon = canonicalizeLanguageCode(cleanLang);
+      if (canon && LANGUAGE_LOOKUP[canon]) {
+        detectedCode = LANGUAGE_LOOKUP[canon].code;
+        detectedLabel = LANGUAGE_LOOKUP[canon].label;
+      } else {
+        detectedCode = canon || cleanLang.slice(0, 3);
+      }
     }
   }
 

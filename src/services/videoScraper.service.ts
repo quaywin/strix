@@ -4,7 +4,7 @@ import { CinejoyExtractor } from "../scraper/extractors/CinejoyExtractor";
 import { scraperEngine, type RequestData } from "../scraper/ScraperEngine";
 import { parseEmbedVideoIdentity } from "../utils/embedSubtitles";
 import { extractMasterVideoMeta } from "../utils/hlsMedia";
-import { withTimeoutSignal } from "../utils/http";
+import { DEFAULT_USER_AGENT, smartFetch, withTimeoutSignal } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
 import {
   buildMasterPlaylistWithSubtitles,
@@ -53,6 +53,7 @@ interface CachedVideoPayload extends HarvestableVideoPayload {
   lastVerifiedAt?: number;
   isNotFound?: boolean;
   subCandidates?: RawSubtitleCandidate[];
+  unplayableSubtitleUrls?: Set<string>;
 }
 
 /**
@@ -266,12 +267,29 @@ export class VideoScraperService {
       }
     }
 
+    const durationParam =
+      payload.duration && payload.duration > 0
+        ? `&duration=${Math.round(payload.duration)}`
+        : "";
+    const ptsParam =
+      payload.firstPts !== undefined &&
+      Number.isFinite(payload.firstPts) &&
+      payload.firstPts >= 0
+        ? `&mpegts=${Math.round(payload.firstPts)}`
+        : "";
+
     const masterPlaylist = isHls
       ? buildMasterPlaylistWithSubtitles(payload.video.url, playlistSubs, {
           videoBody: effectiveBody,
           proxySegmentUrl: (targetUrl: string) =>
             `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(cdnReferer)}${cdnOriginParam}${cdnSourceParam}${cdnUaParam}`,
+          proxySubtitleUrl: (targetUrl: string) => {
+            const params = new URLSearchParams({ url: targetUrl, referer: url });
+            const q = `${params.toString()}${durationParam}${ptsParam}`.replace(/\./g, "%2E");
+            return `${requestOrigin}/proxy-sub/subs.m3u8?${q}`;
+          },
           excludedVariantUrls: payload.unplayableVariantUrls,
+          excludedSubtitleUrls: payload.unplayableSubtitleUrls,
         })
       : undefined;
 
@@ -512,7 +530,153 @@ export class VideoScraperService {
       payload.frameRate = masterMeta.frameRate;
     }
 
+    const pickRenditionsToProbe = (
+      candidates: RawSubtitleCandidate[],
+    ): RawSubtitleCandidate[] => {
+      const configuredOrder =
+        CONFIG.SUBTITLE_LANGUAGES === "*" || CONFIG.SUBTITLE_LANGUAGES.length === 0
+          ? ["vi", "en"]
+          : CONFIG.SUBTITLE_LANGUAGES;
+      const priorityRank = (c: RawSubtitleCandidate): number => {
+        const code = canonicalizeLanguageCode(c.language || c.label);
+        const idx = code ? configuredOrder.indexOf(code) : -1;
+        return idx >= 0 ? idx : configuredOrder.length;
+      };
+      const sorted = candidates
+        .map((c, index) => ({ c, index, rank: priorityRank(c) }))
+        .sort((a, b) => a.rank - b.rank || a.index - b.index);
+
+      const picked: RawSubtitleCandidate[] = [];
+      const perLangCount = new Map<string, number>();
+      for (const { c } of sorted) {
+        if (picked.length >= 6) break;
+        const code = canonicalizeLanguageCode(c.language || c.label) || "__unknown";
+        const count = perLangCount.get(code) ?? 0;
+        if (count >= 2) continue;
+        perLangCount.set(code, count + 1);
+        picked.push(c);
+      }
+      return picked;
+    };
+
+    const probeUpstreamSubtitles = async (): Promise<void> => {
+      const renditions = (payload.subCandidates || []).filter((c) => {
+        if (!c.isRendition) return false;
+        if (CONFIG.SUBTITLE_LANGUAGES === "*" || CONFIG.SUBTITLE_LANGUAGES.length === 0) {
+          return true;
+        }
+        const code = canonicalizeLanguageCode(c.language || c.label);
+        return !code || CONFIG.SUBTITLE_LANGUAGES.includes(code);
+      });
+      if (renditions.length === 0) return;
+
+      const selected = pickRenditionsToProbe(renditions);
+      const forwardable = playlistHarvesterService.pickForwardableHeaders(
+        payload.video.headers,
+      );
+      const baseHeaders: Record<string, string> = { ...forwardable };
+      if (!baseHeaders["user-agent"]) baseHeaders["user-agent"] = DEFAULT_USER_AGENT;
+      if (!baseHeaders["referer"]) baseHeaders["referer"] = url;
+
+      const deadSubUrls = new Set<string>();
+      const MAX_PROBE_BODY_BYTES = 262144;
+      await Promise.all(
+        selected.map(async (c) => {
+          const reqHeaders: Record<string, string> = { ...baseHeaders };
+          if (!reqHeaders["cookie"]) {
+            const cookie = scraperService.getCachedCookie(url, c.url);
+            if (cookie) reqHeaders["cookie"] = cookie;
+          }
+          try {
+            let res = await smartFetch(c.url, {
+              headers: reqHeaders,
+              signal: withTimeoutSignal(3000, signal),
+            });
+            if (res.status === 403 && reqHeaders["referer"]) {
+              res.body?.cancel().catch(() => {});
+              const noRef = { ...reqHeaders };
+              delete noRef["referer"];
+              res = await smartFetch(c.url, {
+                headers: noRef,
+                signal: withTimeoutSignal(3000, signal),
+              });
+            }
+            if (res.status === 403 && reqHeaders["origin"]) {
+              res.body?.cancel().catch(() => {});
+              const noOrig = { ...reqHeaders };
+              delete noOrig["origin"];
+              delete noOrig["referer"];
+              res = await smartFetch(c.url, {
+                headers: noOrig,
+                signal: withTimeoutSignal(3000, signal),
+              });
+            }
+            if (!res.ok) {
+              res.body?.cancel().catch(() => {});
+              // Only drop on definitive 4xx failures (not transient 429 / 5xx / synthetic 502).
+              if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+                deadSubUrls.add(c.url);
+              }
+              return;
+            }
+            const reader = res.body?.getReader();
+            let head = "";
+            let completed = false;
+            if (reader) {
+              let bytes = 0;
+              const decoder = new TextDecoder();
+              while (bytes < MAX_PROBE_BODY_BYTES) {
+                const { value, done } = await reader.read();
+                if (done) {
+                  completed = true;
+                  break;
+                }
+                if (value && value.byteLength > 0) {
+                  head += decoder.decode(value, { stream: true });
+                  bytes += value.byteLength;
+                }
+              }
+              if (completed) {
+                head += decoder.decode();
+              } else {
+                reader.cancel().catch(() => {});
+              }
+            } else {
+              const fullText = await res.text();
+              completed = fullText.length <= MAX_PROBE_BODY_BYTES;
+              head = fullText.slice(0, MAX_PROBE_BODY_BYTES);
+            }
+            const validHls = /#EXTM3U|#EXTINF/i.test(head);
+            const validDirectSub = /WEBVTT/i.test(head) || head.includes("-->");
+            if (!validHls && !validDirectSub) {
+              deadSubUrls.add(c.url);
+            } else if (validHls && completed && (/\.m3u8(\?|$)/i.test(c.url) || head.includes("#EXTM3U"))) {
+              playlistHarvesterService.cacheVariantBody(c.url, head);
+              if (!payload.variantUrls) payload.variantUrls = [];
+              if (!payload.variantUrls.includes(c.url)) {
+                payload.variantUrls.push(c.url);
+              }
+            }
+          } catch {
+            // Do not exclude on transient timeout/abort/network glitch — only drop confirmed dead responses.
+          }
+        }),
+      );
+
+      if (deadSubUrls.size > 0) {
+        payload.unplayableSubtitleUrls = deadSubUrls;
+        payload.subCandidates = (payload.subCandidates || []).filter(
+          (c) => !deadSubUrls.has(c.url),
+        );
+        logger.warn(
+          `Upstream HLS subtitle rendition unplayable (${deadSubUrls.size} dropped); excluding so Strix fallback can run for: ${url}`,
+          "VideoScraperService",
+        );
+      }
+    };
+
     const discoverSubtitles = async (): Promise<void> => {
+      await probeUpstreamSubtitles();
       if (vdrkProbe) {
         try {
           let capped = false;

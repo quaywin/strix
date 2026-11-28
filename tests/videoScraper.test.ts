@@ -7,6 +7,7 @@ import {
   extractPlaylistDuration,
   extractFirstSegmentUrl,
   isOverMaxResolution,
+  proxyChunkUrl,
 } from "../src/utils/m3u8";
 import {
   applyVttTimestampMap,
@@ -17,7 +18,7 @@ import {
   extractDurationFromVtt,
   type RawSubtitleCandidate,
 } from "../src/utils/subtitles";
-import { PlaylistHarvesterService } from "../src/services/playlistHarvester.service";
+import { PlaylistHarvesterService, playlistHarvesterService } from "../src/services/playlistHarvester.service";
 import { videoScraperService } from "../src/services/videoScraper.service";
 import { scraperEngine } from "../src/scraper/ScraperEngine";
 import { scraperService } from "../src/services/scraper.service";
@@ -473,7 +474,7 @@ Legacy Subtitle`;
     expect(res.status).toBe(400);
   });
 
-  it("returns segmented 60s VOD media playlist with fallback duration when playlist=1", async () => {
+  it("returns single-segment VOD media playlist with fallback duration by default and 60s segments when segmented=1", async () => {
     const res = await app.handle(
       new Request(
         "http://localhost/proxy-sub?url=https%3A%2F%2Fexample.com%2Fsub.vtt&playlist=1",
@@ -484,19 +485,32 @@ Legacy Subtitle`;
       "application/vnd.apple.mpegurl",
     );
     const text = await res.text();
-    expect(text).toContain("#EXT-X-TARGETDURATION:60");
-    expect(text).toContain("#EXTINF:60.000,");
-    expect(text).toContain("/proxy-sub/seg-0.vtt?");
-    expect(text).toContain("/proxy-sub/seg-239.vtt?");
-    expect(text).not.toContain("/proxy-sub/seg-240.vtt?");
-    const lines = text.split("\n");
+    expect(text).toContain("#EXT-X-TARGETDURATION:14400");
+    expect(text).toContain("#EXTINF:14400.000,");
+    expect(text).toContain("/proxy-sub/caption.vtt?");
+    expect(text).not.toContain("/proxy-sub/seg-0.vtt?");
+    expect(text).toContain("#EXT-X-ENDLIST");
+
+    const segRes = await app.handle(
+      new Request(
+        "http://localhost/proxy-sub?url=https%3A%2F%2Fexample.com%2Fsub.vtt&playlist=1&segmented=1",
+      ),
+    );
+    expect(segRes.status).toBe(200);
+    const segText = await segRes.text();
+    expect(segText).toContain("#EXT-X-TARGETDURATION:60");
+    expect(segText).toContain("#EXTINF:60.000,");
+    expect(segText).toContain("/proxy-sub/seg-0.vtt?");
+    expect(segText).toContain("/proxy-sub/seg-239.vtt?");
+    expect(segText).not.toContain("/proxy-sub/seg-240.vtt?");
+    const lines = segText.split("\n");
     const lastSegUrl = lines[lines.length - 2]!;
     expect(lastSegUrl).toContain("start=14340");
     expect(lastSegUrl).not.toContain("end=");
-    expect(text).toContain("#EXT-X-ENDLIST");
+    expect(segText).toContain("#EXT-X-ENDLIST");
   });
 
-  it("returns segmented 60s VOD media playlist summing to exact duration when duration query is provided", async () => {
+  it("returns single-segment VOD media playlist matching exact duration when duration query is provided", async () => {
     const res = await app.handle(
       new Request(
         "http://localhost/proxy-sub?url=https%3A%2F%2Fexample.com%2Fsub.vtt&playlist=1&duration=7140",
@@ -504,16 +518,28 @@ Legacy Subtitle`;
     );
     expect(res.status).toBe(200);
     const text = await res.text();
-    expect(text).toContain("#EXT-X-TARGETDURATION:60");
-    expect(text).toContain("/proxy-sub/seg-0.vtt?");
-    expect(text).toContain("/proxy-sub/seg-118.vtt?");
-    expect(text).not.toContain("/proxy-sub/seg-119.vtt?");
-    const extInfs = [...text.matchAll(/#EXTINF:([0-9.]+),/g)].map((m) => parseFloat(m[1]!));
+    expect(text).toContain("#EXT-X-TARGETDURATION:7140");
+    expect(text).toContain("#EXTINF:7140.000,");
+    expect(text).toContain("/proxy-sub/caption.vtt?");
+    expect(text).toContain("#EXT-X-ENDLIST");
+
+    const segRes = await app.handle(
+      new Request(
+        "http://localhost/proxy-sub?url=https%3A%2F%2Fexample.com%2Fsub.vtt&playlist=1&segmented=1&duration=7140",
+      ),
+    );
+    expect(segRes.status).toBe(200);
+    const segText = await segRes.text();
+    expect(segText).toContain("#EXT-X-TARGETDURATION:60");
+    expect(segText).toContain("/proxy-sub/seg-0.vtt?");
+    expect(segText).toContain("/proxy-sub/seg-118.vtt?");
+    expect(segText).not.toContain("/proxy-sub/seg-119.vtt?");
+    const extInfs = [...segText.matchAll(/#EXTINF:([0-9.]+),/g)].map((m) => parseFloat(m[1]!));
     expect(extInfs.length).toBe(119);
     expect(extInfs.reduce((a, b) => a + b, 0)).toBeCloseTo(7140, 2);
   });
 
-  it("returns segmented 60s VOD media playlist when requested via /proxy-sub/subs.m3u8 even without playlist=1", async () => {
+  it("returns single-segment VOD media playlist when requested via /proxy-sub/subs.m3u8 even without playlist=1", async () => {
     const res = await app.handle(
       new Request(
         "http://localhost/proxy-sub/subs.m3u8?url=https%3A%2F%2Fexample.com%2Fsub.vtt&duration=7140&mpegts=126000",
@@ -522,8 +548,9 @@ Legacy Subtitle`;
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toContain("application/vnd.apple.mpegurl");
     const text = await res.text();
-    expect(text).toContain("#EXT-X-TARGETDURATION:60");
-    expect(text).toContain("/proxy-sub/seg-0.vtt?");
+    expect(text).toContain("#EXT-X-TARGETDURATION:7140");
+    expect(text).toContain("#EXTINF:7140.000,");
+    expect(text).toContain("/proxy-sub/caption.vtt?");
     expect(text).toContain("mpegts=126000");
   });
 
@@ -1194,19 +1221,19 @@ describe("/scrape-video Endpoint", () => {
       const subsPlRes = await app.handle(new Request(subsPlaylistUrl));
       expect(subsPlRes.status).toBe(200);
       const subsPlText = await subsPlRes.text();
-      expect(subsPlText).toContain("#EXT-X-TARGETDURATION:60");
-      const seg0Line = subsPlText.split("\n").find((l) => l.includes("/proxy-sub/seg-0.vtt"))!;
-      expect(seg0Line).toContain("mpegts=900000");
+      expect(subsPlText).toContain("#EXT-X-TARGETDURATION:120");
+      const captionLine = subsPlText.split("\n").find((l) => l.includes("/proxy-sub/caption.vtt"))!;
+      expect(captionLine).toContain("mpegts=900000");
 
-      const seg0Res = await app.handle(
-        new Request(seg0Line.replace(/^https?:\/\/[^/]+/, "http://localhost")),
+      const captionRes = await app.handle(
+        new Request(captionLine.replace(/^https?:\/\/[^/]+/, "http://localhost")),
       );
-      expect(seg0Res.status).toBe(200);
-      const seg0Text = await seg0Res.text();
-      expect(seg0Text.startsWith("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000\n\n")).toBe(
+      expect(captionRes.status).toBe(200);
+      const captionText = await captionRes.text();
+      expect(captionText.startsWith("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000\n\n")).toBe(
         true,
       );
-      expect(seg0Text).toContain("Hello iSTB!");
+      expect(captionText).toContain("Hello iSTB!");
     } finally {
       scraperEngine.collectVideo = origCollect;
       videoScraperService.invalidateCache(pageUrl);
@@ -1736,6 +1763,312 @@ describe("/scrape-video Endpoint", () => {
       expect(calibratedVi).toContain("00:01:10.400 --> 00:01:12.400");
     } finally {
       globalThis.fetch = realFetch;
+    }
+  });
+
+  it("preserves .vtt for VTT segments and .mp4 for disguised fMP4 in proxyChunkUrl and /proxy-chunk", async () => {
+    expect(
+      proxyChunkUrl(
+        "http://localhost:5005",
+        "https://cdn.example.com/subs/seg-0.vtt?tok=1",
+        "url=test&unwrap=1",
+      ),
+    ).toBe("http://localhost:5005/proxy-chunk/segment.vtt?url=test&unwrap=1");
+
+    expect(
+      proxyChunkUrl(
+        "http://localhost:5005",
+        "https://lightspeed.st/hls/1/1080p/seg-v0.png",
+        "url=test&unwrap=1",
+        { isFmp4: true },
+      ),
+    ).toBe("http://localhost:5005/proxy-chunk/segment.mp4?url=test&unwrap=1");
+
+    const fmp4Moof = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18, 0x6d, 0x6f, 0x6f, 0x66,
+      ...new Array(16).fill(0),
+    ]);
+    const sampleVtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello VTT\n";
+
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/seg-v0.png") {
+          return new Response(fmp4Moof as BodyInit, {
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        if (p === "/seg-0.vtt") {
+          return new Response(sampleVtt, {
+            headers: { "Content-Type": "application/octet-stream" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const mp4Res = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.mp4?url=${encodeURIComponent(`http://localhost:${cdn.port}/seg-v0.png`)}&unwrap=1`,
+        ),
+      );
+      expect(mp4Res.status).toBe(200);
+      expect(mp4Res.headers.get("Content-Type")).toBe("video/mp4");
+      expect(new Uint8Array(await mp4Res.arrayBuffer())).toEqual(fmp4Moof);
+
+      const vttRes = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.vtt?url=${encodeURIComponent(`http://localhost:${cdn.port}/seg-0.vtt`)}&unwrap=1`,
+        ),
+      );
+      expect(vttRes.status).toBe(200);
+      expect(vttRes.headers.get("Content-Type")).toBe("text/vtt; charset=utf-8");
+      expect(await vttRes.text()).toBe(sampleVtt);
+    } finally {
+      cdn.stop(true);
+    }
+  });
+
+  it("normalizes BCP-47 language codes like vi-VN cleanly in inferSubtitleMetadata", () => {
+    const track = inferSubtitleMetadata(
+      { url: "https://cdn.example.com/captions/track.vtt", language: "vi-VN" },
+      0,
+      "http://localhost:5005",
+    );
+    expect(track.language).toBe("vi");
+    expect(track.label).toBe("Vietnamese");
+  });
+
+  it("drops dead 404 upstream TYPE=SUBTITLES renditions and falls back to working subtitles", async () => {
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response(
+            [
+              "#EXTM3U",
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="vi",DEFAULT=NO,LANGUAGE="vi",URI="/dead-vi.m3u8"',
+              '#EXT-X-STREAM-INF:BANDWIDTH=2000000,SUBTITLES="subs"',
+              "/v1.m3u8",
+            ].join("\n"),
+          );
+        }
+        if (p === "/v1.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:10.0,\n/seg0.ts\n");
+        }
+        if (p === "/seg0.ts") {
+          const ts = new Uint8Array(188).fill(0xff);
+          ts[0] = 0x47;
+          return new Response(ts as BodyInit, { headers: { "Content-Type": "video/mp2t" } });
+        }
+        if (p === "/dead-vi.m3u8") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (p === "/working-vi.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nXin chao\n", {
+            headers: { "Content-Type": "text/vtt" },
+          });
+        }
+        return new Response("ok");
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/watch/dead-upstream-sub`;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    videoScraperService.invalidateCache(pageUrl);
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: pageUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: [
+        "#EXTM3U",
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="vi",DEFAULT=NO,LANGUAGE="vi",URI="/dead-vi.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=2000000,SUBTITLES="subs"',
+        "/v1.m3u8",
+      ].join("\n"),
+      subtitles: [
+        {
+          url: `http://localhost:${cdn.port}/working-vi.vtt`,
+          label: "Vietnamese",
+          language: "vi",
+          format: "vtt",
+          isDefault: true,
+        },
+      ],
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      const res = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      expect(res.masterPlaylist).toBeDefined();
+      expect(res.masterPlaylist).not.toContain("dead-vi.m3u8");
+      expect(res.masterPlaylist).not.toContain('NAME="vi"');
+      expect(res.masterPlaylist).toContain('NAME="Vietnamese",DEFAULT=YES');
+      expect(res.masterPlaylist).toContain("working-vi");
+    } finally {
+      scraperEngine.collectVideo = origCollect;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      cdn.stop(true);
+    }
+  });
+
+  it("probes fair per-language renditions, retries 403 without Referer, caches valid .m3u8, ignores transient errors, and serves .srt MIME", async () => {
+    const validEnM3u8 = "#EXTM3U\n#EXTINF:6.0,\nseg0.vtt\n";
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        const ref = req.headers.get("referer");
+        if (p === "/master.m3u8") {
+          return new Response(
+            [
+              "#EXTM3U",
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en1",LANGUAGE="en",URI="/en1.m3u8"',
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en2",LANGUAGE="en",URI="/en2.m3u8"',
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en3",LANGUAGE="en",URI="/en3.m3u8"',
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en4",LANGUAGE="en",URI="/en4.m3u8"',
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="vi",LANGUAGE="vi",URI="/dead-vi.m3u8"',
+              '#EXT-X-STREAM-INF:BANDWIDTH=2000000,SUBTITLES="subs"',
+              "/v1.m3u8",
+            ].join("\n"),
+          );
+        }
+        if (p === "/v1.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:10.0,\n/seg0.ts\n");
+        }
+        if (p === "/seg0.ts") {
+          const ts = new Uint8Array(188).fill(0xff);
+          ts[0] = 0x47;
+          return new Response(ts as BodyInit, { headers: { "Content-Type": "video/mp2t" } });
+        }
+        if (p === "/en1.m3u8") {
+          // 403 when Referer is sent, 200 when Referer is stripped
+          if (ref) return new Response("Forbidden", { status: 403 });
+          return new Response(validEnM3u8, {
+            headers: { "Content-Type": "application/vnd.apple.mpegurl" },
+          });
+        }
+        if (p === "/en2.m3u8") {
+          return new Response(validEnM3u8);
+        }
+        if (p === "/en3.m3u8" || p === "/en4.m3u8") {
+          return new Response(validEnM3u8);
+        }
+        if (p === "/dead-vi.m3u8") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (p === "/working-vi.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nXin chao\n");
+        }
+        if (p === "/sub.srt") {
+          return new Response("1\n00:00:01,000 --> 00:00:02,000\nHello SRT\n", {
+            headers: { "Content-Type": "application/octet-stream" },
+          });
+        }
+        return new Response("ok");
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/watch/fair-sub-probe`;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    videoScraperService.invalidateCache(pageUrl);
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: pageUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: [
+        "#EXTM3U",
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en1",LANGUAGE="en",URI="/en1.m3u8"',
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en2",LANGUAGE="en",URI="/en2.m3u8"',
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en3",LANGUAGE="en",URI="/en3.m3u8"',
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="en4",LANGUAGE="en",URI="/en4.m3u8"',
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="vi",LANGUAGE="vi",URI="/dead-vi.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=2000000,SUBTITLES="subs"',
+        "/v1.m3u8",
+      ].join("\n"),
+      subtitles: [
+        {
+          url: `http://localhost:${cdn.port}/working-vi.vtt`,
+          label: "Vietnamese",
+          language: "vi",
+          format: "vtt",
+          isDefault: true,
+        },
+      ],
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      const res = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      // Dead vi rendition was probed despite 4 preceding en tracks, dropped, and replaced by working-vi.vtt
+      expect(res.masterPlaylist).not.toContain("dead-vi.m3u8");
+      expect(res.masterPlaylist).toContain("working-vi");
+      // en1 recovered via retry without Referer and its body was cached in PlaylistHarvester
+      expect(res.masterPlaylist).toContain("en1.m3u8");
+      expect(playlistHarvesterService.getVariantBody(`http://localhost:${cdn.port}/en1.m3u8`)).toBe(
+        validEnM3u8,
+      );
+
+      // Transient network error (unreachable closed port) must NOT drop the upstream rendition
+      const deadPortUrl = `http://localhost:59999/transient-sub.m3u8`;
+      const transientPageUrl = `http://localhost:${cdn.port}/watch/transient-sub-probe`;
+      videoScraperService.invalidateCache(transientPageUrl);
+      scraperEngine.collectVideo = (async () => ({
+        url: `http://localhost:${cdn.port}/master.m3u8`,
+        method: "GET",
+        headers: { referer: transientPageUrl },
+        resource_type: "xhr",
+        post_data: null,
+        body: [
+          "#EXTM3U",
+          `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="vi",LANGUAGE="vi",URI="${deadPortUrl}"`,
+          '#EXT-X-STREAM-INF:BANDWIDTH=2000000,SUBTITLES="subs"',
+          "/v1.m3u8",
+        ].join("\n"),
+      })) as typeof scraperEngine.collectVideo;
+      const transientRes = await videoScraperService.extractVideo(
+        transientPageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      expect(transientRes.masterPlaylist).toContain("transient-sub.m3u8");
+      expect(transientRes.masterPlaylist).toContain('NAME="Vietnamese"');
+
+      // /proxy-chunk returns application/x-subrip; charset=utf-8 for .srt missing Content-Type
+      const srtRes = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/sub.srt?url=${encodeURIComponent(`http://localhost:${cdn.port}/sub.srt`)}`,
+        ),
+      );
+      expect(srtRes.status).toBe(200);
+      expect(srtRes.headers.get("Content-Type")).toBe("application/x-subrip; charset=utf-8");
+    } finally {
+      scraperEngine.collectVideo = origCollect;
+      videoScraperService.invalidateCache(pageUrl);
+      videoScraperService.invalidateCache(`http://localhost:${cdn.port}/watch/transient-sub-probe`);
+      scraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(`http://localhost:${cdn.port}/watch/transient-sub-probe`);
+      cdn.stop(true);
     }
   });
 });

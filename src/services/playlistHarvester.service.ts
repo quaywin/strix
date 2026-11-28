@@ -78,6 +78,12 @@ export class PlaylistHarvesterService {
     return this.variantBodies.get(url);
   }
 
+  cacheVariantBody(url: string, body: string): void {
+    if (body && body.length <= PlaylistHarvesterService.MAX_VARIANT_CACHE_BYTES) {
+      this.variantBodies.set(url, body);
+    }
+  }
+
   deleteVariantBodies(urls?: string[]): void {
     for (const variantUrl of urls || []) {
       this.variantBodies.delete(variantUrl);
@@ -141,6 +147,7 @@ export class PlaylistHarvesterService {
       : await this.fetchPlaylistText(playlistUrl, headers, signal);
 
     const isDisguised = hasDisguisedMediaSegments(normalized);
+    const isFmp4 = /#EXT-X-MAP:/i.test(normalized);
     const isNestedMaster = normalized.includes("#EXT-X-STREAM-INF");
     const refererParam = encodeURIComponent(referer || playlistUrl);
     const originParam = origin ? `&origin=${encodeURIComponent(origin)}` : "";
@@ -148,14 +155,19 @@ export class PlaylistHarvesterService {
     const uaParam = ua ? `&ua=${encodeURIComponent(ua)}` : "";
     const unwrapParam = isDisguised ? "&unwrap=1" : "";
     return rewriteM3u8Playlist(normalized, playlistUrl, {
-      proxySegmentUrl: (targetUrl) =>
-        isNestedMaster
-          ? `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}`
-          : proxyChunkUrl(
-              requestOrigin,
-              targetUrl,
-              `url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}${unwrapParam}`,
-            ),
+      proxySegmentUrl: (targetUrl) => {
+        if (isNestedMaster) {
+          return `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}`;
+        }
+        const isVttTarget = /\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl);
+        const segUnwrap = isVttTarget ? "" : unwrapParam;
+        return proxyChunkUrl(
+          requestOrigin,
+          targetUrl,
+          `url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}${segUnwrap}`,
+          { isFmp4 },
+        );
+      },
     });
   }
 

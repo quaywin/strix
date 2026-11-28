@@ -190,6 +190,7 @@ export const proxySubHandler = async (
     ua?: string;
     duration?: string;
     playlist?: string;
+    segmented?: string;
     mpegts?: string;
     start?: string;
     end?: string;
@@ -253,28 +254,6 @@ export const proxySubHandler = async (
           ? Math.min(duration, MAX_SUB_DURATION_SEC)
           : FALLBACK_SUB_DURATION_SEC;
 
-      const segments: Array<{ start: number; dur: number; end?: number }> = [];
-      let cursor = 0;
-      while (cursor < totalDuration) {
-        let segDur = Math.min(SUB_SEGMENT_SEC, totalDuration - cursor);
-        const remainingAfter = totalDuration - (cursor + segDur);
-        if (remainingAfter > 0 && remainingAfter < 1) {
-          segDur = totalDuration - cursor;
-        }
-        const isLast = cursor + segDur >= totalDuration - 1e-6;
-        segments.push({
-          start: cursor,
-          dur: segDur,
-          end: isLast ? undefined : cursor + segDur,
-        });
-        cursor += segDur;
-      }
-
-      const targetDuration = Math.max(
-        1,
-        Math.ceil(Math.max(...segments.map((s) => s.dur))),
-      );
-
       const baseParams = new URLSearchParams({ url: subUrl });
       if (referer) baseParams.set("referer", referer);
       if (query.ua) baseParams.set("ua", query.ua);
@@ -283,16 +262,50 @@ export const proxySubHandler = async (
       }
       const baseQuery = baseParams.toString().replace(/\./g, "%2E");
 
+      const wantSegmented = query.segmented === "1" || query.segmented === "true";
+      let targetDuration: number;
       const segmentLines: string[] = [];
-      for (let i = 0; i < segments.length; i++) {
-        const seg = segments[i]!;
-        const startStr = String(seg.start).replace(/\./g, "%2E");
-        const endPart =
-          seg.end !== undefined
-            ? `&end=${String(seg.end).replace(/\./g, "%2E")}`
-            : "";
-        const segmentUrl = `${origin}/proxy-sub/seg-${i}.vtt?${baseQuery}&start=${startStr}${endPart}`;
-        segmentLines.push(`#EXTINF:${seg.dur.toFixed(3)},`, segmentUrl);
+
+      if (wantSegmented) {
+        const segments: Array<{ start: number; dur: number; end?: number }> = [];
+        let cursor = 0;
+        while (cursor < totalDuration) {
+          let segDur = Math.min(SUB_SEGMENT_SEC, totalDuration - cursor);
+          const remainingAfter = totalDuration - (cursor + segDur);
+          if (remainingAfter > 0 && remainingAfter < 1) {
+            segDur = totalDuration - cursor;
+          }
+          const isLast = cursor + segDur >= totalDuration - 1e-6;
+          segments.push({
+            start: cursor,
+            dur: segDur,
+            end: isLast ? undefined : cursor + segDur,
+          });
+          cursor += segDur;
+        }
+
+        targetDuration = Math.max(
+          1,
+          Math.ceil(Math.max(...segments.map((s) => s.dur))),
+        );
+
+        for (let i = 0; i < segments.length; i++) {
+          const seg = segments[i]!;
+          const startStr = String(seg.start).replace(/\./g, "%2E");
+          const endPart =
+            seg.end !== undefined
+              ? `&end=${String(seg.end).replace(/\./g, "%2E")}`
+              : "";
+          const segmentUrl = `${origin}/proxy-sub/seg-${i}.vtt?${baseQuery}&start=${startStr}${endPart}`;
+          segmentLines.push(`#EXTINF:${seg.dur.toFixed(3)},`, segmentUrl);
+        }
+      } else {
+        // Default single-segment VOD WebVTT playlist: prevents empty opening 60s
+        // segments (e.g. silent pre-dialogue intros) from causing VLCKit/iSTB
+        // to deactivate the WebVTT track or churn the demuxer every minute.
+        targetDuration = Math.max(1, Math.ceil(totalDuration));
+        const segmentUrl = `${origin}/proxy-sub/caption.vtt?${baseQuery}`;
+        segmentLines.push(`#EXTINF:${totalDuration.toFixed(3)},`, segmentUrl);
       }
 
       const playlist = [
@@ -373,24 +386,38 @@ export const proxySubHandler = async (
   }
 };
 
-function isAlreadyPlayableHead(
+function sniffPlayableContentType(
   headBuf: Uint8Array,
   streamDone: boolean,
-): boolean {
+): string | null {
+  if (
+    isMpegTsStream(headBuf, 0) ||
+    (streamDone &&
+      headBuf.length >= 4 &&
+      headBuf.length < 188 &&
+      headBuf[0] === 0x47)
+  ) {
+    return "video/mp2t";
+  }
+  if (isFmp4Segment(headBuf)) {
+    return "video/mp4";
+  }
   const isEbml =
     headBuf.length >= 4 &&
     headBuf[0] === 0x1a &&
     headBuf[1] === 0x45 &&
     headBuf[2] === 0xdf &&
     headBuf[3] === 0xa3;
-  return (
-    isMpegTsStream(headBuf, 0) ||
-    (streamDone &&
-      headBuf.length >= 4 &&
-      headBuf.length < 188 &&
-      headBuf[0] === 0x47) ||
-    isFmp4Segment(headBuf) ||
-    isEbml
+  if (isEbml) {
+    return "video/webm";
+  }
+  return null;
+}
+
+function isDisguisedOrGenericContentType(ct: string | null): boolean {
+  if (!ct) return true;
+  return /^(?:image\/|text\/|application\/octet-stream|binary\/octet-stream)/i.test(
+    ct.trim(),
   );
 }
 
@@ -490,7 +517,7 @@ async function readUpstreamForUnwrap(
   maxBytes: number,
   signal?: AbortSignal,
 ): Promise<
-  | { kind: "passthrough"; stream: ReadableStream<Uint8Array> }
+  | { kind: "passthrough"; stream: ReadableStream<Uint8Array>; contentType?: string }
   | { kind: "buffered"; rawBytes: Uint8Array }
 > {
   if (!upstream.body) {
@@ -524,11 +551,13 @@ async function readUpstreamForUnwrap(
       return { kind: "buffered", rawBytes: new Uint8Array(0) };
     }
 
-    if (isAlreadyPlayableHead(headBuf, streamDone)) {
+    const sniffed = sniffPlayableContentType(headBuf, streamDone);
+    if (sniffed) {
       handedOffToPassthrough = true;
       return {
         kind: "passthrough",
         stream: createReaderPassthroughStream(peekChunks, reader, streamDone),
+        contentType: sniffed,
       };
     }
 
@@ -576,7 +605,23 @@ async function readUpstreamForUnwrap(
 function resolveDefaultContentType(
   upstreamContentType: string | null,
   chunkUrl: string,
+  sniffedContentType?: string,
 ): string {
+  if (/\.(vtt|webvtt)(\?|%|$)/i.test(chunkUrl)) {
+    if (upstreamContentType && /text\/vtt/i.test(upstreamContentType)) {
+      return upstreamContentType;
+    }
+    return "text/vtt; charset=utf-8";
+  }
+  if (/\.srt(\?|%|$)/i.test(chunkUrl)) {
+    if (upstreamContentType && /(?:subrip|text\/)/i.test(upstreamContentType)) {
+      return upstreamContentType;
+    }
+    return "application/x-subrip; charset=utf-8";
+  }
+  if (sniffedContentType && isDisguisedOrGenericContentType(upstreamContentType)) {
+    return sniffedContentType;
+  }
   if (upstreamContentType) return upstreamContentType;
   return chunkUrl.includes(".key") || chunkUrl.includes("/key")
     ? "application/octet-stream"
@@ -597,11 +642,19 @@ function detectUnwrappedContentType(
   return null;
 }
 
-function buildPassthroughHeaders(upstream: Response, chunkUrl: string): Headers {
+function buildPassthroughHeaders(
+  upstream: Response,
+  chunkUrl: string,
+  sniffedContentType?: string,
+): Headers {
   const resHeaders = new Headers();
   resHeaders.set(
     "Content-Type",
-    resolveDefaultContentType(upstream.headers.get("Content-Type"), chunkUrl),
+    resolveDefaultContentType(
+      upstream.headers.get("Content-Type"),
+      chunkUrl,
+      sniffedContentType,
+    ),
   );
   const contentRange = upstream.headers.get("Content-Range");
   if (contentRange) resHeaders.set("Content-Range", contentRange);
@@ -628,6 +681,7 @@ function buildRewrittenPlaylistResponse(
   request: Request,
 ): Response {
   const isDisguised = hasDisguisedMediaSegments(text);
+  const isFmp4 = /#EXT-X-MAP:/i.test(text);
   const requestOrigin = getRequestOrigin(request);
   const rewritten = rewriteM3u8Playlist(text, chunkUrl, {
     proxySegmentUrl: (targetUrl) => {
@@ -636,10 +690,11 @@ function buildRewrittenPlaylistResponse(
       if (query.origin) params.set("origin", query.origin);
       if (query.ua) params.set("ua", query.ua);
       if (query.source) params.set("source", query.source);
-      if (isDisguised || query.unwrap === "1" || query.unwrap === "true") {
+      const isVttTarget = /\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl);
+      if (!isVttTarget && (isDisguised || query.unwrap === "1" || query.unwrap === "true")) {
         params.set("unwrap", "1");
       }
-      return proxyChunkUrl(requestOrigin, targetUrl, params.toString());
+      return proxyChunkUrl(requestOrigin, targetUrl, params.toString(), { isFmp4 });
     },
   });
 
@@ -836,11 +891,12 @@ async function processUpstreamChunk(
 
   const makeStreamOutcome = (
     stream: ReadableStream<Uint8Array> | null,
+    sniffedContentType?: string,
   ): CoalescedChunkOutcome => {
     const out: Extract<CoalescedChunkOutcome, { kind: "stream" }> = {
       kind: "stream",
       status: upstream.status,
-      headers: buildPassthroughHeaders(upstream, chunkUrl),
+      headers: buildPassthroughHeaders(upstream, chunkUrl, sniffedContentType),
       stream,
       claimed: false,
     };
@@ -878,6 +934,8 @@ async function processUpstreamChunk(
     prebufferedBytes = playlistRes.rawBytes;
   }
 
+  const isSubtitleChunk =
+    /\.(vtt|webvtt|srt)(\?|%|$)/i.test(chunkUrl) || upstreamCt.includes("text/vtt");
   const upstreamLen = Number(upstream.headers.get("Content-Length") || 0);
   const isKnownMediaMime =
     upstreamCt.startsWith("video/") || upstreamCt.startsWith("audio/");
@@ -885,6 +943,7 @@ async function processUpstreamChunk(
 
   const shouldInspectForUnwrap =
     !isKeyOrPlaylist &&
+    !isSubtitleChunk &&
     upstreamLen <= MAX_UNWRAP_BYTES &&
     (wantExplicitUnwrap || !isStandardMedia);
 
@@ -897,6 +956,7 @@ async function processUpstreamChunk(
         contentType: resolveDefaultContentType(
           upstream.headers.get("Content-Type"),
           chunkUrl,
+          sniffPlayableContentType(prebufferedBytes, true) ?? undefined,
         ),
         cacheControl: upstream.headers.get("Cache-Control"),
       };
@@ -910,7 +970,7 @@ async function processUpstreamChunk(
   } else {
     const peeked = await readUpstreamForUnwrap(upstream, MAX_UNWRAP_BYTES, signal);
     if (peeked.kind === "passthrough") {
-      return makeStreamOutcome(peeked.stream);
+      return makeStreamOutcome(peeked.stream, peeked.contentType);
     }
     rawBytes = peeked.rawBytes;
   }
@@ -954,6 +1014,7 @@ async function processUpstreamChunk(
     contentType: resolveDefaultContentType(
       upstream.headers.get("Content-Type"),
       chunkUrl,
+      sniffPlayableContentType(rawBytes, true) ?? undefined,
     ),
     cacheControl: upstream.headers.get("Cache-Control"),
     contentRange: upstream.headers.get("Content-Range"),
@@ -1078,6 +1139,7 @@ export const proxyChunkHandler = async (
       chunkUrl.includes("/key") ||
       chunkUrl.includes("encryption.key");
     const isKeyOrPlaylist = isKey || chunkUrl.includes(".m3u8");
+    const isSubtitleChunk = /\.(vtt|webvtt|srt)(\?|%|$)/i.test(chunkUrl);
     const wantExplicitUnwrap = query.unwrap === "1" || query.unwrap === "true";
     const unwrapped = unwrapProxyUrl(chunkUrl);
     const isKnownMediaExt = /\.(ts|m4s|mp4|webm|mkv)($|\?)/i.test(chunkUrl);
@@ -1085,6 +1147,7 @@ export const proxyChunkHandler = async (
     const canCoalesce =
       !range &&
       !isKeyOrPlaylist &&
+      !isSubtitleChunk &&
       (wantExplicitUnwrap || DISGUISED_SEGMENT_REGEX.test(chunkUrl));
 
     if (canCoalesce) {

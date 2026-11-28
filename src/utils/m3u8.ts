@@ -1,6 +1,8 @@
 import { CONFIG } from "../config";
 import {
   canonicalizeLanguageCode,
+  isRawLanguageCode,
+  languageDisplayName,
   type RawSubtitleCandidate,
   type SubtitleTrack,
 } from "./subtitles";
@@ -233,6 +235,7 @@ export function proxyChunkUrl(
   requestOrigin: string,
   targetUrl: string,
   query: string,
+  options?: { isFmp4?: boolean },
 ): string {
   // Key URLs (e.g. encryption.key) are raw key bytes (AES-128 / 16 bytes), not media segments.
   // Bypass cosmetic segment extension and redundant 307 redirect.
@@ -244,15 +247,30 @@ export function proxyChunkUrl(
     return `${requestOrigin}/proxy-chunk?${query}`;
   }
 
+  // Keep WebVTT subtitle segments as .vtt so HLS players and /proxy-chunk serve text/vtt.
+  if (/\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl)) {
+    return `${requestOrigin}/proxy-chunk/segment.vtt?${query}`;
+  }
+
   // % also terminates the match: wrapped URLs (megacloud ts-proxy) carry the
   // real extension URL-encoded inside the query (…seg-1.ts%26headers=…), and
   // TS content should keep the .ts name rather than fall back to .mp4.
+  // Disguised fMP4 playlists (#EXT-X-MAP) keep .mp4 even when unwrap=1 is active.
   // .m3u8 keeps nested-playlist children semantically named (ffmpeg's hls
   // demuxer re-parses those by content, and the extension is allowlisted).
   const m = targetUrl.match(/\.(ts|m4s|mp4|m3u8)(\?|%|$)/i);
   const raw = m?.[1]?.toLowerCase();
   const wantsUnwrap = /(?:^|&)unwrap=(?:1|true)(?:&|$)/i.test(query);
-  const ext = raw === "ts" ? "ts" : raw === "m3u8" ? "m3u8" : wantsUnwrap ? "ts" : "mp4";
+  const ext =
+    raw === "ts"
+      ? "ts"
+      : raw === "m3u8"
+        ? "m3u8"
+        : raw === "mp4" || raw === "m4s" || options?.isFmp4
+          ? "mp4"
+          : wantsUnwrap
+            ? "ts"
+            : "mp4";
   return `${requestOrigin}/proxy-chunk/segment.${ext}?${query}`;
 }
 
@@ -414,7 +432,9 @@ export function buildMasterPlaylistWithSubtitles(
   options: {
     videoBody?: string;
     proxySegmentUrl?: (url: string) => string;
+    proxySubtitleUrl?: (url: string) => string;
     excludedVariantUrls?: Set<string>;
+    excludedSubtitleUrls?: Set<string>;
     maxResolutionWidth?: number;
     maxResolutionHeight?: number;
   } = {},
@@ -423,17 +443,48 @@ export function buildMasterPlaylistWithSubtitles(
     options.videoBody && options.videoBody.includes("#EXT-X-STREAM-INF:"),
   );
 
-  // Collect existing subtitle languages and names from upstream master
+  const isExcludedSubtitle = (tagLine: string): boolean => {
+    if (!options.excludedSubtitleUrls || options.excludedSubtitleUrls.size === 0) {
+      return false;
+    }
+    const rawUri = extMediaAttr(tagLine, "URI");
+    if (!rawUri) return false;
+    if (options.excludedSubtitleUrls.has(rawUri)) return true;
+    try {
+      const resolved = resolveUrlWithBaseParams(rawUri, videoUrl);
+      if (options.excludedSubtitleUrls.has(resolved)) return true;
+    } catch {}
+    return false;
+  };
+
+  // Collect existing non-excluded subtitle languages, names, and GROUP-ID from upstream master
   const upstreamSubLangs = new Set<string>();
   const upstreamSubNames = new Set<string>();
+  let firstUpstreamSubGroupId = "";
+  let hasUpstreamSubtitles = false;
+  let droppedAnyUpstreamSubtitle = false;
   if (isExistingMaster && options.videoBody) {
     for (const line of options.videoBody.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed.startsWith("#EXT-X-MEDIA:") && /TYPE=SUBTITLES/i.test(trimmed)) {
-        const lang = canonicalizeLanguageCode(extMediaAttr(trimmed, "LANGUAGE"));
+        if (isExcludedSubtitle(trimmed)) {
+          droppedAnyUpstreamSubtitle = true;
+          continue;
+        }
+        hasUpstreamSubtitles = true;
+        const rawLang = extMediaAttr(trimmed, "LANGUAGE");
+        const lang = canonicalizeLanguageCode(rawLang);
         if (lang) upstreamSubLangs.add(lang);
-        const name = extMediaAttr(trimmed, "NAME").trim();
-        if (name) upstreamSubNames.add(name.toLowerCase());
+        if (!firstUpstreamSubGroupId) {
+          const gid = extMediaAttr(trimmed, "GROUP-ID").trim();
+          if (gid) firstUpstreamSubGroupId = gid;
+        }
+        const origName = extMediaAttr(trimmed, "NAME").trim();
+        const humanizedName =
+          !origName || isRawLanguageCode(origName)
+            ? languageDisplayName(origName || rawLang) || origName
+            : origName;
+        if (humanizedName) upstreamSubNames.add(humanizedName.toLowerCase());
       }
     }
   }
@@ -449,6 +500,7 @@ export function buildMasterPlaylistWithSubtitles(
 
   const usedSubNames = new Set<string>(upstreamSubNames);
   const hasSubtitles = effectiveSubs && effectiveSubs.length > 0;
+  const hasAnySubtitles = hasSubtitles || hasUpstreamSubtitles;
   const subMediaLines = hasSubtitles
     ? effectiveSubs
         .map((t) => {
@@ -498,7 +550,7 @@ export function buildMasterPlaylistWithSubtitles(
         resultLines.push("#EXT-X-VERSION:7");
         continue;
       }
-      if (trimmed.startsWith("#EXT-X-VERSION:") && hasSubtitles) {
+      if (trimmed.startsWith("#EXT-X-VERSION:") && hasAnySubtitles) {
         const ver = parseInt(trimmed.slice("#EXT-X-VERSION:".length), 10);
         resultLines.push(!Number.isFinite(ver) || ver < 6 ? "#EXT-X-VERSION:6" : line);
         continue;
@@ -533,6 +585,17 @@ export function buildMasterPlaylistWithSubtitles(
           if (!/CLOSED-CAPTIONS=/i.test(streamInf)) {
             streamInf = `${streamInf},CLOSED-CAPTIONS=NONE`;
           }
+        } else if (hasAnySubtitles) {
+          if (firstUpstreamSubGroupId && !/SUBTITLES=/i.test(streamInf)) {
+            streamInf = `${streamInf},SUBTITLES="${firstUpstreamSubGroupId}"`;
+          }
+          if (!/CLOSED-CAPTIONS=/i.test(streamInf)) {
+            streamInf = `${streamInf},CLOSED-CAPTIONS=NONE`;
+          }
+        } else if (droppedAnyUpstreamSubtitle) {
+          streamInf = streamInf
+            .replace(/,?\s*SUBTITLES=["'][^"']*["']/i, "")
+            .replace(/^#EXT-X-STREAM-INF:,/, "#EXT-X-STREAM-INF:");
         }
         pendingInf = streamInf;
         continue;
@@ -599,6 +662,9 @@ export function buildMasterPlaylistWithSubtitles(
       // GROUP-ID to "subs" as well so both upstream and injected subtitles remain in the
       // same active rendition group referenced by EXT-X-STREAM-INF.
       if (trimmed.startsWith("#EXT-X-MEDIA:") && /TYPE=SUBTITLES/i.test(trimmed)) {
+        if (isExcludedSubtitle(trimmed)) {
+          continue;
+        }
         let tag = trimmed;
         if (hasSubtitles) {
           tag = tag.replace(/GROUP-ID=["'][^"']*["']/i, 'GROUP-ID="subs"');
@@ -606,23 +672,43 @@ export function buildMasterPlaylistWithSubtitles(
             tag = tag.replace(/DEFAULT=YES/i, "DEFAULT=NO");
           }
         }
-        const origName = extMediaAttr(tag, "NAME");
-        if (origName) {
-          if (seenUpstreamNames.has(origName.toLowerCase())) {
-            const deduped = claimUniqueSubName(origName, usedSubNames);
+        const rawLang = extMediaAttr(tag, "LANGUAGE");
+        const origName = extMediaAttr(tag, "NAME").trim();
+        let displayName = origName;
+        if (!displayName || isRawLanguageCode(displayName)) {
+          const humanized = languageDisplayName(displayName || rawLang);
+          if (humanized) {
+            displayName = humanized;
+            if (/NAME=(?:"[^"]*"|[^,]*)/i.test(tag)) {
+              tag = tag.replace(/NAME=(?:"[^"]*"|[^,]*)/i, `NAME="${humanized}"`);
+            } else {
+              tag = `${tag},NAME="${humanized}"`;
+            }
+          }
+        }
+        if (displayName) {
+          if (seenUpstreamNames.has(displayName.toLowerCase())) {
+            const deduped = claimUniqueSubName(displayName, usedSubNames);
             seenUpstreamNames.add(deduped.toLowerCase());
             tag = tag.replace(/NAME=(?:"[^"]*"|[^,]*)/i, `NAME="${deduped}"`);
           } else {
-            seenUpstreamNames.add(origName.toLowerCase());
+            seenUpstreamNames.add(displayName.toLowerCase());
           }
         }
         const uri = extMediaAttr(tag, "URI");
-        if (uri && options.proxySegmentUrl) {
+        if (uri && (options.proxySegmentUrl || options.proxySubtitleUrl)) {
           try {
-            const wrappedUri = options.proxySegmentUrl(
-              resolveUrlWithBaseParams(uri, videoUrl),
-            );
-            resultLines.push(tag.replace(/URI="([^"]+)"/i, `URI="${wrappedUri}"`));
+            const absoluteUri = resolveUrlWithBaseParams(uri, videoUrl);
+            const isDirectSubFile =
+              /\.(vtt|webvtt|srt)(\?|$)/i.test(absoluteUri) &&
+              !/\.m3u8(\?|$)/i.test(absoluteUri);
+            const wrappedUri =
+              isDirectSubFile && options.proxySubtitleUrl
+                ? options.proxySubtitleUrl(absoluteUri)
+                : options.proxySegmentUrl
+                  ? options.proxySegmentUrl(absoluteUri)
+                  : absoluteUri;
+            resultLines.push(tag.replace(/URI=["'][^"']+["']/i, `URI="${wrappedUri}"`));
             continue;
           } catch {}
         }

@@ -144,6 +144,141 @@ describe("buildMasterPlaylistWithSubtitles passthrough", () => {
     // Upstream English is retained
     expect(out).toContain('NAME="English"');
   });
+
+  it("humanizes bare language-code NAME, enforces VERSION>=6 and CLOSED-CAPTIONS=NONE when only upstream subs exist", () => {
+    const body = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:4",
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="sub",NAME="vi",DEFAULT=NO,LANGUAGE="vi",URI="subs-vi.m3u8"',
+      "#EXT-X-STREAM-INF:BANDWIDTH=5000000",
+      "v1.m3u8",
+    ].join("\n");
+
+    const viTrack: SubtitleTrack = {
+      url: "https://cache.vdrk.site/v2/movie/123/Vietnamese.vtt",
+      proxyUrl: "https://strix.test/proxy-sub?url=vi",
+      label: "Vietnamese",
+      language: "vi",
+      format: "vtt",
+      default: true,
+    };
+
+    const out = buildMasterPlaylistWithSubtitles(
+      "https://cdn.example.com/hls/master.m3u8",
+      [viTrack],
+      {
+        videoBody: body,
+        proxySegmentUrl: (u) => `https://strix.test/playlist?url=${encodeURIComponent(u)}`,
+      },
+    );
+
+    expect(out).toContain("#EXT-X-VERSION:6");
+    expect(out).toContain('NAME="Vietnamese"');
+    expect(out).not.toContain('NAME="vi"');
+    expect(out).toContain('SUBTITLES="sub",CLOSED-CAPTIONS=NONE');
+    expect(out).not.toContain("https://strix.test/proxy-sub?url=vi&playlist=1");
+  });
+
+  it("routes direct .vtt/.srt upstream TYPE=SUBTITLES via proxySubtitleUrl instead of /playlist", () => {
+    const body = [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="vi",LANGUAGE="vi",URI="https://cdn.example.com/sub.vtt"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES="subs"',
+      "v1.m3u8",
+    ].join("\n");
+
+    const out = buildMasterPlaylistWithSubtitles(
+      "https://cdn.example.com/hls/master.m3u8",
+      [],
+      {
+        videoBody: body,
+        proxySegmentUrl: (u) => `https://strix.test/playlist?url=${encodeURIComponent(u)}`,
+        proxySubtitleUrl: (u) => `https://strix.test/proxy-sub/subs.m3u8?url=${encodeURIComponent(u)}`,
+      },
+    );
+
+    expect(out).toContain(
+      `URI="https://strix.test/proxy-sub/subs.m3u8?url=${encodeURIComponent("https://cdn.example.com/sub.vtt")}"`,
+    );
+    expect(out).not.toContain("playlist?url=https%3A%2F%2Fcdn.example.com%2Fsub.vtt");
+  });
+
+  it("drops excludedSubtitleUrls and allows Strix's own Vietnamese track to be injected", () => {
+    const body = [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="vi",LANGUAGE="vi",URI="dead-vi.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES="subs"',
+      "v1.m3u8",
+    ].join("\n");
+
+    const viTrack: SubtitleTrack = {
+      url: "https://cache.vdrk.site/v2/movie/123/Vietnamese.vtt",
+      proxyUrl: "https://strix.test/proxy-sub/subs.m3u8?url=vi",
+      label: "Vietnamese",
+      language: "vi",
+      format: "vtt",
+      default: true,
+    };
+
+    const out = buildMasterPlaylistWithSubtitles(
+      "https://cdn.example.com/hls/master.m3u8",
+      [viTrack],
+      {
+        videoBody: body,
+        proxySegmentUrl: (u) => `https://strix.test/playlist?url=${encodeURIComponent(u)}`,
+        excludedSubtitleUrls: new Set(["https://cdn.example.com/hls/dead-vi.m3u8"]),
+      },
+    );
+
+    expect(out).not.toContain("dead-vi.m3u8");
+    expect(out).toContain('NAME="Vietnamese",DEFAULT=YES');
+    expect(out).toContain('URI="https://strix.test/proxy-sub/subs.m3u8?url=vi"');
+  });
+
+  it("strips dangling SUBTITLES attribute from EXT-X-STREAM-INF when all upstream subs are excluded and no fallback exists", () => {
+    const body = [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="vi",LANGUAGE="vi",URI="dead-vi.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,SUBTITLES="subs",CLOSED-CAPTIONS=NONE',
+      "v1.m3u8",
+    ].join("\n");
+
+    const out = buildMasterPlaylistWithSubtitles(
+      "https://cdn.example.com/hls/master.m3u8",
+      [],
+      {
+        videoBody: body,
+        proxySegmentUrl: (u) => `https://strix.test/playlist?url=${encodeURIComponent(u)}`,
+        excludedSubtitleUrls: new Set(["https://cdn.example.com/hls/dead-vi.m3u8"]),
+      },
+    );
+
+    expect(out).not.toContain("TYPE=SUBTITLES");
+    expect(out).not.toContain('SUBTITLES="subs"');
+    expect(out).toContain("#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CLOSED-CAPTIONS=NONE");
+  });
+
+  it("upgrades VERSION>=6 and adds CLOSED-CAPTIONS=NONE when upstream TYPE=SUBTITLES omits LANGUAGE", () => {
+    const body = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subgrp",NAME="Vietnamese",URI="subs-vi.m3u8"',
+      "#EXT-X-STREAM-INF:BANDWIDTH=5000000",
+      "v1.m3u8",
+    ].join("\n");
+
+    const out = buildMasterPlaylistWithSubtitles(
+      "https://cdn.example.com/hls/master.m3u8",
+      [],
+      {
+        videoBody: body,
+        proxySegmentUrl: (u) => `https://strix.test/playlist?url=${encodeURIComponent(u)}`,
+      },
+    );
+
+    expect(out).toContain("#EXT-X-VERSION:6");
+    expect(out).toContain('SUBTITLES="subgrp",CLOSED-CAPTIONS=NONE');
+  });
 });
 
 describe("maybeFixMojibake", () => {
