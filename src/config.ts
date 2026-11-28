@@ -12,6 +12,17 @@ function parseSubtitleLanguages(): string[] | "*" {
   return codes.length > 0 ? codes : "*";
 }
 
+function parseAudioSyncMode(): "verify" | "fallback" | "off" {
+  const raw = process.env.SUBTITLE_AUDIO_SYNC?.trim().toLowerCase();
+  if (raw === "off" || raw === "false" || raw === "0") return "off";
+  if (raw === "fallback") return "fallback";
+  if (raw === "verify" || raw === "true" || raw === "1") return "verify";
+  const isTest =
+    process.env.NODE_ENV === "test" ||
+    typeof (globalThis as any).describe === "function";
+  return isTest ? "off" : "verify";
+}
+
 function parseMaxResolution(): { width: number; height: number } {
   const envWidth = process.env.MAX_RESOLUTION_WIDTH;
   const envHeight = process.env.MAX_RESOLUTION_HEIGHT;
@@ -106,6 +117,15 @@ export const CONFIG = {
   // NaN would silently disable every alignment downstream.
   SUBTITLE_SYNC_WINDOW_S:
     parseInt(process.env.SUBTITLE_SYNC_WINDOW_S || "180", 10) || 180,
+  // Audio-VAD subtitle verification & sync mode: "verify" | "fallback" | "off"
+  SUBTITLE_AUDIO_SYNC: parseAudioSyncMode(),
+  SUBTITLE_AUDIO_SYNC_MAX_CONCURRENT: Math.max(
+    1,
+    parseInt(process.env.SUBTITLE_AUDIO_SYNC_MAX_CONCURRENT || "2", 10) || 2,
+  ),
+  SILERO_VAD_MODEL_PATH:
+    process.env.SILERO_VAD_MODEL_PATH || "./models/silero_vad.onnx",
+  FFMPEG_PATH: process.env.FFMPEG_PATH || "ffmpeg",
   // Maximum video resolution to include/prioritize in HLS playlists (default: 1920x1080 to exclude 4K/1440p)
   MAX_RESOLUTION_WIDTH: maxResolution.width,
   MAX_RESOLUTION_HEIGHT: maxResolution.height,

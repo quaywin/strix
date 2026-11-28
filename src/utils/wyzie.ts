@@ -48,6 +48,7 @@ export async function fetchWyzieSubtitles(
     episode?: number;
     languages: string[];
     signal?: AbortSignal;
+    targetFps?: number;
   },
 ): Promise<WyzieSubtitle[]> {
   const params = new URLSearchParams({ key: apiKey, id: opts.tmdbId });
@@ -97,6 +98,7 @@ export async function fetchWyzieSubtitles(
       isHearingImpaired: Boolean(entry.isHearingImpaired || entry.hi),
       isExactLanguage: rawLang === langCode,
       format,
+      targetFps: opts.targetFps,
     });
 
     const list = grouped.get(langCode) ?? [];

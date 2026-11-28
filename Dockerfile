@@ -41,6 +41,7 @@ RUN apt-get update && apt-get install -y \
     chromium \
     curl \
     ca-certificates \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
@@ -53,7 +54,10 @@ COPY src ./src
 # When a named volume is first mounted on /app/user_data, Docker copies the
 # directory's contents AND ownership from the image, so the non-root process
 # can write to it.
-RUN mkdir -p /app/user_data && chown -R appuser:appuser /app
+RUN mkdir -p /app/user_data /app/models \
+ && curl -fsSL https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx \
+    -o /app/models/silero_vad.onnx \
+ && chown -R appuser:appuser /app
 
 USER appuser
 
@@ -63,7 +67,8 @@ USER appuser
 ENV PORT=5005 \
     NODE_ENV=production \
     CHROME_PATH=/usr/bin/chromium \
-    USER_DATA_DIR=/app/user_data
+    USER_DATA_DIR=/app/user_data \
+    SILERO_VAD_MODEL_PATH=/app/models/silero_vad.onnx
 
 EXPOSE 5005
 

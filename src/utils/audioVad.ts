@@ -1,0 +1,799 @@
+import fs from "node:fs";
+import path from "node:path";
+import { CONFIG } from "../config";
+import { logger } from "../logger";
+import { extractFirstMpegTsPts, unwrapChunkAsync } from "./cvUnwrap";
+import {
+  decryptAes128Cbc,
+  deriveHlsAesIv,
+  parseMediaPlaylistSegments,
+  selectAudioPlaylistCandidate,
+  type HlsSegmentEntry,
+} from "./hlsMedia";
+import { smartFetch, withTimeoutSignal } from "./http";
+import { Semaphore } from "./semaphore";
+import type { SpeechCluster, SpeechInterval } from "./subtitleSync";
+
+const SILERO_MODEL_URL =
+  "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx";
+const SAMPLE_RATE = 16000;
+const MAX_FFMPEG_PCM_BYTES = 4 * 1024 * 1024; // 65s of 16kHz float32 mono
+const MAX_SEGMENT_FETCH_BYTES = 8 * 1024 * 1024;
+
+let ffmpegUnavailable = false;
+let sileroUnavailable = false;
+let sileroVadInstance: any | null = null;
+let sileroInitPromise: Promise<any | null> | null = null;
+let modelDownloadPromise: Promise<string | null> | null = null;
+
+const vadRunSemaphore = new Semaphore(1);
+let audioJobSemaphore: Semaphore | null = null;
+let audioJobSemLimit = 0;
+
+function getAudioJobSemaphore(): Semaphore {
+  const limit = CONFIG.SUBTITLE_AUDIO_SYNC_MAX_CONCURRENT;
+  if (!audioJobSemaphore || audioJobSemLimit !== limit) {
+    audioJobSemaphore = new Semaphore(limit);
+    audioJobSemLimit = limit;
+  }
+  return audioJobSemaphore;
+}
+
+/**
+ * Selects dialogue-rich contiguous segment clusters distributed across the
+ * main movie body (explicitly skipping opening intro and end credits).
+ */
+export function selectAudioSampleClusters(
+  segments: HlsSegmentEntry[],
+  guideCues: Array<{ start: number; end: number }>,
+  mode: "verify" | "full",
+): HlsSegmentEntry[][] {
+  if (segments.length === 0) return [];
+
+  const last = segments[segments.length - 1]!;
+  const totalDuration = last.startTime + last.duration;
+  if (totalDuration <= 0) return [];
+
+  const minTime =
+    totalDuration >= 600
+      ? Math.max(45, Math.min(totalDuration * 0.06, 300))
+      : totalDuration >= 120
+        ? totalDuration * 0.08
+        : 0;
+  const maxTime = totalDuration >= 120 ? totalDuration * 0.88 : totalDuration;
+  const bodySpan = Math.max(20, maxTime - minTime);
+
+  const countCuesInRange = (a: number, b: number): number => {
+    let count = 0;
+    for (const c of guideCues) {
+      if (c.end >= a && c.start <= b) count++;
+    }
+    return count;
+  };
+
+  const buildClusterAt = (
+    startIdx: number,
+    targetSec: number = 20,
+    maxSegs: number = 4,
+    maxSec: number = 28,
+  ): HlsSegmentEntry[] => {
+    const out: HlsSegmentEntry[] = [];
+    let dur = 0;
+    const baseKeyUri = segments[startIdx]?.key?.uri;
+    const baseMapUrl = segments[startIdx]?.mapUrl;
+    for (let i = startIdx; i < segments.length && out.length < maxSegs; i++) {
+      const s = segments[i]!;
+      if (out.length >= 2) {
+        if (dur >= targetSec || dur + s.duration > maxSec) break;
+        if (s.key?.uri !== baseKeyUri || s.mapUrl !== baseMapUrl) break;
+      }
+      out.push(s);
+      dur += s.duration;
+      if (dur >= maxSec && out.length >= 2) break;
+    }
+    return out;
+  };
+
+  const zones: Array<{ from: number; to: number }> =
+    mode === "verify"
+      ? [
+          { from: minTime, to: Math.max(minTime + 20, totalDuration * 0.35) },
+          {
+            from: Math.min(maxTime - 20, totalDuration * 0.55),
+            to: maxTime,
+          },
+        ]
+      : Array.from({ length: 5 }, (_, k) => ({
+          from: minTime + (k * bodySpan) / 5,
+          to: minTime + ((k + 1) * bodySpan) / 5,
+        }));
+
+  const maxTotalSegs = mode === "verify" ? 6 : 18;
+  const usedIndices = new Set<number>();
+  const clusters: HlsSegmentEntry[][] = [];
+  let totalPickedSegs = 0;
+
+  for (let zoneIdx = 0; zoneIdx < zones.length; zoneIdx++) {
+    const zone = zones[zoneIdx]!;
+    if (totalPickedSegs >= maxTotalSegs) break;
+    const candidates: number[] = [];
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i]!;
+      if (usedIndices.has(i)) continue;
+      if (s.startTime >= zone.from && s.startTime <= zone.to - 10) {
+        candidates.push(i);
+      }
+    }
+    if (candidates.length === 0) {
+      // Fallback to nearest unused segment near zone midpoint
+      const mid = (zone.from + zone.to) * 0.5;
+      let bestI = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < segments.length; i++) {
+        if (usedIndices.has(i)) continue;
+        const dist = Math.abs(segments[i]!.startTime - mid);
+        if (dist < bestDist && segments[i]!.startTime >= minTime * 0.5) {
+          bestDist = dist;
+          bestI = i;
+        }
+      }
+      if (bestI >= 0) candidates.push(bestI);
+    }
+    if (candidates.length === 0) continue;
+
+    let bestStartIdx = candidates[0]!;
+    let bestScore = -1;
+    for (const idx of candidates) {
+      const t0 = segments[idx]!.startTime;
+      let score: number;
+      if (mode === "verify") {
+        const hits = countCuesInRange(t0, t0 + 20);
+        score = hits >= 4 && hits <= 12 ? 100 + hits : hits;
+      } else {
+        // Wide ±30s neighborhood tolerates shifted external subtitle tracks
+        score = countCuesInRange(Math.max(0, t0 - 20), t0 + 40);
+      }
+      // Slight bias away from boundaries when tied
+      const zoneMid = (zone.from + zone.to) * 0.5;
+      const centerBonus = Math.max(0, 1 - Math.abs(t0 - zoneMid) / bodySpan);
+      const total = score + centerBonus * 0.1;
+      if (total > bestScore) {
+        bestScore = total;
+        bestStartIdx = idx;
+      }
+    }
+
+    const remainingBudget = maxTotalSegs - totalPickedSegs;
+    const remainingZones = zones.length - zoneIdx;
+    const fairShare = Math.max(2, Math.floor(remainingBudget / remainingZones));
+    const maxClusterSegs = Math.min(mode === "verify" ? 3 : 4, fairShare, remainingBudget);
+    const cluster = buildClusterAt(bestStartIdx, 18, maxClusterSegs, 28);
+    if (cluster.length === 0) continue;
+
+    // Ensure no overlap with previously claimed indices
+    const cleanCluster: HlsSegmentEntry[] = [];
+    for (let k = 0; k < cluster.length; k++) {
+      const segIdx = bestStartIdx + k;
+      if (usedIndices.has(segIdx)) break;
+      usedIndices.add(segIdx);
+      cleanCluster.push(cluster[k]!);
+    }
+    if (cleanCluster.length > 0) {
+      clusters.push(cleanCluster);
+      totalPickedSegs += cleanCluster.length;
+    }
+  }
+
+  return clusters;
+}
+
+/**
+ * Decodes MPEG-TS/fMP4 bytes into 16 kHz mono Float32 PCM using ffmpeg `-vn`.
+ * Returns null gracefully if ffmpeg is missing or decoding fails.
+ */
+export async function decodeAudioToPcm16k(
+  mediaBytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<Float32Array | null> {
+  if (ffmpegUnavailable || mediaBytes.byteLength === 0) return null;
+  if (signal?.aborted) return null;
+
+  let proc: ReturnType<typeof Bun.spawn> | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
+  const abortHandler = () => {
+    try {
+      proc?.kill();
+    } catch {}
+  };
+
+  try {
+    proc = Bun.spawn(
+      [
+        CONFIG.FFMPEG_PATH,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "pipe:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        String(SAMPLE_RATE),
+        "-f",
+        "f32le",
+        "pipe:1",
+      ],
+      {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+  } catch (err: any) {
+    if (err?.code === "ENOENT" || /ENOENT|not found/i.test(String(err))) {
+      ffmpegUnavailable = true;
+      logger.warn(
+        `ffmpeg binary not found (${CONFIG.FFMPEG_PATH}); disabling Audio-VAD sync`,
+        "AudioVad",
+      );
+    }
+    return null;
+  }
+
+  if (signal) {
+    signal.addEventListener("abort", abortHandler, { once: true });
+  }
+  timeoutId = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc?.kill();
+    } catch {}
+  }, 10_000);
+
+  try {
+    // Write input media bytes and close stdin
+    if (proc.stdin && typeof proc.stdin !== "number") {
+      proc.stdin.write(mediaBytes);
+      proc.stdin.end();
+    }
+
+    const stdoutStream = proc.stdout;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    if (stdoutStream && typeof stdoutStream !== "number") {
+      const reader = stdoutStream.getReader();
+      try {
+        while (total < MAX_FFMPEG_PCM_BYTES) {
+          const { value, done } = await reader.read();
+          if (done || !value || value.byteLength === 0) break;
+          const remaining = MAX_FFMPEG_PCM_BYTES - total;
+          const slice =
+            value.byteLength > remaining ? value.subarray(0, remaining) : value;
+          chunks.push(slice);
+          total += slice.byteLength;
+        }
+      } finally {
+        reader.cancel().catch(() => {});
+      }
+    }
+
+    const exitCode = await proc.exited;
+    if (timedOut || signal?.aborted) return null;
+    if (exitCode !== 0 && total === 0) return null;
+
+    const alignedLen = total - (total % 4);
+    if (alignedLen < 4) return null;
+
+    const aligned = new Uint8Array(alignedLen);
+    let offset = 0;
+    for (const chunk of chunks) {
+      const take = Math.min(chunk.byteLength, alignedLen - offset);
+      if (take <= 0) break;
+      aligned.set(chunk.subarray(0, take), offset);
+      offset += take;
+    }
+
+    return new Float32Array(aligned.buffer, 0, alignedLen / 4);
+  } catch {
+    return null;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (signal) signal.removeEventListener("abort", abortHandler);
+    try {
+      proc?.kill();
+    } catch {}
+  }
+}
+
+function biquadVoiceBandpass(samples: Float32Array): Float32Array {
+  // Simple 1st-order highpass (~250Hz) + 1st-order lowpass (~3400Hz) at 16kHz
+  const out = new Float32Array(samples.length);
+  const rcHp = 1 / (2 * Math.PI * 250);
+  const dt = 1 / SAMPLE_RATE;
+  const alphaHp = rcHp / (rcHp + dt);
+  const rcLp = 1 / (2 * Math.PI * 3400);
+  const alphaLp = dt / (rcLp + dt);
+
+  let prevX = 0;
+  let prevHp = 0;
+  let prevLp = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i]!;
+    const hp = alphaHp * (prevHp + x - prevX);
+    prevX = x;
+    prevHp = hp;
+    const lp = prevLp + alphaLp * (hp - prevLp);
+    prevLp = lp;
+    out[i] = lp;
+  }
+  return out;
+}
+
+/**
+ * Pure bandpass-energy VAD fallback used when Silero ONNX model/runtime is absent.
+ */
+export function detectSpeechEnergyFallback(
+  pcm16k: Float32Array,
+  windowStartSec: number,
+): SpeechInterval[] {
+  const frameSize = 512; // 32ms @ 16kHz
+  if (pcm16k.length < frameSize) return [];
+
+  const filtered = biquadVoiceBandpass(pcm16k);
+  const numFrames = Math.floor(filtered.length / frameSize);
+  const energies = new Float32Array(numFrames);
+
+  for (let f = 0; f < numFrames; f++) {
+    let sumSq = 0;
+    const base = f * frameSize;
+    for (let i = 0; i < frameSize; i++) {
+      const v = filtered[base + i]!;
+      sumSq += v * v;
+    }
+    energies[f] = Math.sqrt(sumSq / frameSize);
+  }
+
+  const sorted = Array.from(energies).sort((a, b) => a - b);
+  const noiseFloor = sorted[Math.floor(sorted.length * 0.25)] ?? 0;
+  const peak = sorted[Math.floor(sorted.length * 0.95)] ?? 0;
+  if (peak < 0.002) return [];
+
+  const threshold = Math.max(noiseFloor * 2.8, peak * 0.14, 0.004);
+  const frameDur = frameSize / SAMPLE_RATE;
+  const hangoverFrames = Math.ceil(0.25 / frameDur);
+
+  const intervals: SpeechInterval[] = [];
+  let active = false;
+  let startFrame = 0;
+  let silenceCount = 0;
+
+  for (let f = 0; f < numFrames; f++) {
+    if (energies[f]! >= threshold) {
+      if (!active) {
+        active = true;
+        startFrame = f;
+      }
+      silenceCount = 0;
+    } else if (active) {
+      silenceCount++;
+      if (silenceCount >= hangoverFrames) {
+        const endFrame = f - silenceCount + 1;
+        if ((endFrame - startFrame) * frameDur >= 0.2) {
+          intervals.push({
+            start: windowStartSec + startFrame * frameDur,
+            end: windowStartSec + endFrame * frameDur,
+          });
+        }
+        active = false;
+        silenceCount = 0;
+      }
+    }
+  }
+
+  if (active) {
+    const endFrame = numFrames;
+    if ((endFrame - startFrame) * frameDur >= 0.2) {
+      intervals.push({
+        start: windowStartSec + startFrame * frameDur,
+        end: windowStartSec + endFrame * frameDur,
+      });
+    }
+  }
+
+  return intervals;
+}
+
+async function ensureSileroVadModel(): Promise<string | null> {
+  const candidates = [
+    CONFIG.SILERO_VAD_MODEL_PATH,
+    path.join(CONFIG.USER_DATA_DIR, "silero_vad.onnx"),
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+
+  const isTest =
+    process.env.NODE_ENV === "test" ||
+    typeof (globalThis as any).describe === "function";
+  if (isTest) return null;
+
+  if (modelDownloadPromise) return modelDownloadPromise;
+  modelDownloadPromise = (async () => {
+    const dest = path.join(CONFIG.USER_DATA_DIR, "silero_vad.onnx");
+    const tmp = `${dest}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const res = await fetch(SILERO_MODEL_URL, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) return null;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.byteLength < 500_000) return null;
+      fs.writeFileSync(tmp, bytes);
+      fs.renameSync(tmp, dest);
+      logger.info(`Downloaded Silero VAD model to ${dest}`, "AudioVad");
+      return dest;
+    } catch {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {}
+      return null;
+    } finally {
+      modelDownloadPromise = null;
+    }
+  })();
+
+  return modelDownloadPromise;
+}
+
+async function getSileroVadInstance(): Promise<any | null> {
+  if (sileroUnavailable) return null;
+  if (sileroVadInstance) return sileroVadInstance;
+  if (sileroInitPromise) return sileroInitPromise;
+
+  sileroInitPromise = (async () => {
+    try {
+      const modelPath = await ensureSileroVadModel();
+      if (!modelPath) return null;
+      const sherpa = await import("sherpa-onnx-node");
+      const VadCtor = (sherpa as any).Vad ?? (sherpa as any).default?.Vad;
+      if (!VadCtor) {
+        sileroUnavailable = true;
+        return null;
+      }
+      const vad = new VadCtor(
+        {
+          sileroVad: {
+            model: modelPath,
+            threshold: 0.45,
+            minSilenceDuration: 0.25,
+            minSpeechDuration: 0.2,
+            windowSize: 512,
+            maxSpeechDuration: 15.0,
+          },
+          sampleRate: SAMPLE_RATE,
+          numThreads: 1,
+          provider: "cpu",
+          debug: false,
+        },
+        60,
+      );
+      sileroVadInstance = vad;
+      return vad;
+    } catch (err) {
+      sileroUnavailable = true;
+      logger.warn(
+        `Silero VAD initialization failed (${err instanceof Error ? err.message : err}); using energy fallback`,
+        "AudioVad",
+      );
+      return null;
+    } finally {
+      sileroInitPromise = null;
+    }
+  })();
+
+  return sileroInitPromise;
+}
+
+/**
+ * Runs Silero VAD v5 (via sherpa-onnx-node) on 16kHz PCM, transparently falling
+ * back to adaptive bandpass energy VAD if the model or native runtime is absent.
+ */
+export async function detectSpeechSegments(
+  pcm16k: Float32Array,
+  windowStartSec: number,
+): Promise<{ segments: SpeechInterval[]; engine: "silero-vad" | "energy-vad" }> {
+  const vad = await getSileroVadInstance();
+  if (!vad) {
+    return {
+      segments: detectSpeechEnergyFallback(pcm16k, windowStartSec),
+      engine: "energy-vad",
+    };
+  }
+
+  return vadRunSemaphore.run(async () => {
+    try {
+      const windowSize = 512;
+      vad.reset();
+
+      const segments: SpeechInterval[] = [];
+      const drainSegments = () => {
+        while (!vad.isEmpty()) {
+          const seg = vad.front(false);
+          vad.pop();
+          if (seg && seg.samples && seg.samples.length > 0) {
+            segments.push({
+              start: windowStartSec + seg.start / SAMPLE_RATE,
+              end: windowStartSec + (seg.start + seg.samples.length) / SAMPLE_RATE,
+            });
+          }
+        }
+      };
+
+      for (let off = 0; off + windowSize <= pcm16k.length; off += windowSize) {
+        vad.acceptWaveform(pcm16k.subarray(off, off + windowSize));
+        drainSegments();
+      }
+      vad.flush();
+      drainSegments();
+      return { segments, engine: "silero-vad" as const };
+    } catch {
+      return {
+        segments: detectSpeechEnergyFallback(pcm16k, windowStartSec),
+        engine: "energy-vad" as const,
+      };
+    }
+  });
+}
+
+async function fetchBoundedBytes(
+  url: string,
+  headers: Record<string, string>,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array | null> {
+  const res = await smartFetch(url, {
+    headers,
+    signal: withTimeoutSignal(8000, signal),
+  });
+  if (!res.ok) {
+    res.body?.cancel().catch(() => {});
+    return null;
+  }
+  const cl = Number(res.headers.get("content-length") || 0);
+  if (cl > maxBytes) {
+    res.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!res.body) {
+    const ab = await res.arrayBuffer();
+    return ab.byteLength <= maxBytes ? new Uint8Array(ab) : null;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+/**
+ * End-to-end Level 2 speech-activity extractor for an HLS video stream:
+ * picks the lowest-bandwidth audio stream, samples dialogue-guided clusters,
+ * decrypts/unwraps segments, decodes audio with ffmpeg, and extracts Silero VAD speech windows.
+ */
+export async function extractAudioSpeechClusters(params: {
+  videoUrl: string;
+  videoBody?: string;
+  videoHeaders?: Record<string, string>;
+  firstPts?: number;
+  unplayableVariantUrls?: Set<string>;
+  getVariantBody?: (url: string) => string | undefined;
+  guideCues: Array<{ start: number; end: number }>;
+  mode: "verify" | "full";
+  signal?: AbortSignal;
+}): Promise<{
+  clusters: SpeechCluster[];
+  engine: "silero-vad" | "energy-vad";
+  playlistIsAudioOnly: boolean;
+  fetchedBytes: number;
+} | null> {
+  if (ffmpegUnavailable || !params.videoUrl) return null;
+
+  return getAudioJobSemaphore().run(async () => {
+    const headers = { ...(params.videoHeaders || {}) };
+    let masterBody = params.videoBody;
+    if (!masterBody) {
+      const raw = await fetchBoundedBytes(
+        params.videoUrl,
+        headers,
+        4 * 1024 * 1024,
+        params.signal,
+      ).catch(() => null);
+      if (!raw) return null;
+      masterBody = Buffer.from(raw).toString("utf8");
+    }
+
+    const candidate = selectAudioPlaylistCandidate(masterBody, params.videoUrl, {
+      getVariantBody: params.getVariantBody,
+      unplayableUrls: params.unplayableVariantUrls,
+    });
+    if (!candidate) return null;
+
+    let mediaBody = candidate.body;
+    if (!mediaBody) {
+      const raw = await fetchBoundedBytes(
+        candidate.url,
+        headers,
+        8 * 1024 * 1024,
+        params.signal,
+      ).catch(() => null);
+      if (!raw) return null;
+      mediaBody = Buffer.from(raw).toString("utf8");
+    }
+
+    const segments = parseMediaPlaylistSegments(mediaBody, candidate.url);
+    const chosenClusters = selectAudioSampleClusters(
+      segments,
+      params.guideCues,
+      params.mode,
+    );
+    if (chosenClusters.length === 0) return null;
+
+    const keyCache = new Map<string, Promise<Uint8Array | null>>();
+    const mapCache = new Map<string, Promise<Uint8Array | null>>();
+    let fetchedBytes = 0;
+
+    const getKey = (keyUrl: string): Promise<Uint8Array | null> => {
+      let p = keyCache.get(keyUrl);
+      if (!p) {
+        p = fetchBoundedBytes(keyUrl, headers, 64, params.signal)
+          .then((b) => (b && b.length === 16 ? b : null))
+          .catch(() => null);
+        keyCache.set(keyUrl, p);
+      }
+      return p;
+    };
+
+    const getMap = (mapUrl: string): Promise<Uint8Array | null> => {
+      let p = mapCache.get(mapUrl);
+      if (!p) {
+        p = fetchBoundedBytes(mapUrl, headers, 1024 * 1024, params.signal)
+          .then((b) => {
+            if (b) fetchedBytes += b.byteLength;
+            return b;
+          })
+          .catch(() => null);
+        mapCache.set(mapUrl, p);
+      }
+      return p;
+    };
+
+    const segSem = new Semaphore(4);
+    const resultClusters: SpeechCluster[] = [];
+    let engineUsed: "silero-vad" | "energy-vad" = "silero-vad";
+
+    await Promise.all(
+      chosenClusters.map(async (cluster) => {
+        const segParts = await Promise.all(
+          cluster.map((seg) =>
+            segSem.run(async () => {
+              const raw = await fetchBoundedBytes(
+                seg.url,
+                headers,
+                MAX_SEGMENT_FETCH_BYTES,
+                params.signal,
+              ).catch(() => null);
+              if (!raw) return null;
+              fetchedBytes += raw.byteLength;
+
+              let plain: Uint8Array = raw;
+              if (seg.key?.method === "AES-128" && seg.key.uri) {
+                const key = await getKey(seg.key.uri);
+                if (!key) return null;
+                const decrypted = decryptAes128Cbc(
+                  plain,
+                  key,
+                  deriveHlsAesIv(seg.sequence, seg.key.iv),
+                  false,
+                );
+                if (!decrypted) return null;
+                plain = decrypted;
+              }
+              return unwrapChunkAsync(plain);
+            }, params.signal),
+          ),
+        );
+
+        const validParts = segParts.filter(
+          (p): p is Uint8Array => p !== null && p.byteLength > 0,
+        );
+        if (validParts.length === 0) return;
+
+        let anchorStart = cluster[0]!.startTime;
+        if (
+          params.firstPts !== undefined &&
+          Number.isFinite(params.firstPts) &&
+          params.firstPts >= 0 &&
+          segParts[0]
+        ) {
+          const segPts = extractFirstMpegTsPts(segParts[0]);
+          if (segPts !== null) {
+            const ptsSec =
+              ((segPts - params.firstPts + 0x200000000) % 0x200000000) / 90000;
+            if (Math.abs(ptsSec - anchorStart) <= 30) {
+              anchorStart = ptsSec;
+            }
+          }
+        }
+
+        let initMapBytes: Uint8Array | null = null;
+        const firstMapUrl = cluster[0]?.mapUrl;
+        if (firstMapUrl) {
+          initMapBytes = await getMap(firstMapUrl);
+        }
+
+        const totalClusterBytes =
+          (initMapBytes?.byteLength ?? 0) +
+          validParts.reduce((s, p) => s + p.byteLength, 0);
+        const combined = new Uint8Array(totalClusterBytes);
+        let pos = 0;
+        if (initMapBytes) {
+          combined.set(initMapBytes, pos);
+          pos += initMapBytes.byteLength;
+        }
+        for (const part of validParts) {
+          combined.set(part, pos);
+          pos += part.byteLength;
+        }
+
+        const pcm = await decodeAudioToPcm16k(combined, params.signal);
+        if (!pcm || pcm.length < SAMPLE_RATE) return;
+
+        const durSec = pcm.length / SAMPLE_RATE;
+        const vadRes = await detectSpeechSegments(pcm, anchorStart);
+        engineUsed = vadRes.engine;
+        resultClusters.push({
+          windowStart: anchorStart,
+          windowEnd: anchorStart + durSec,
+          segments: vadRes.segments,
+        });
+      }),
+    );
+
+    if (resultClusters.length === 0) return null;
+    resultClusters.sort((a, b) => a.windowStart - b.windowStart);
+    return {
+      clusters: resultClusters,
+      engine: engineUsed,
+      playlistIsAudioOnly: candidate.isAudioOnly,
+      fetchedBytes,
+    };
+  }, params.signal);
+}

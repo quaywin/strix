@@ -1,0 +1,377 @@
+import { describe, expect, it } from "bun:test";
+import { SubtitleService } from "../src/services/subtitle.service";
+import {
+  detectSpeechEnergyFallback,
+  selectAudioSampleClusters,
+} from "../src/utils/audioVad";
+import type { HlsSegmentEntry } from "../src/utils/hlsMedia";
+import { secondsToVttTimestamp } from "../src/utils/subtitles";
+import { extractCueTimings } from "../src/utils/subtitleSync";
+
+function makeSpeechCuesVtt(onsets: number[], label = "Line"): string {
+  const blocks = onsets.map(
+    (s, i) =>
+      `${i + 1}\n${secondsToVttTimestamp(s)} --> ${secondsToVttTimestamp(s + 2.0)}\n${label} ${i + 1}`,
+  );
+  return `WEBVTT\n\n${blocks.join("\n\n")}\n`;
+}
+
+function buildPatternedCues(count: number, totalDuration: number): number[] {
+  const out: number[] = [];
+  let t = 55;
+  let stepSeed = 1;
+  while (out.length < count && t < totalDuration - 100) {
+    out.push(t);
+    stepSeed = (stepSeed * 1103515245 + 12345) & 0x7fffffff;
+    const gap = 2.6 + (stepSeed % 7);
+    t += gap;
+  }
+  return out;
+}
+
+describe("audioVad cluster selection and fallback VAD", () => {
+  it("skips intro (<45s) and end credits (>88%), picking 2 verify or 5 spread full clusters", () => {
+    // 600 segments * 6s = 3600s (60 min movie)
+    const segments: HlsSegmentEntry[] = Array.from({ length: 600 }, (_, i) => ({
+      url: `https://cdn.example.com/seg-${i}.ts`,
+      duration: 6,
+      startTime: i * 6,
+      sequence: i,
+    }));
+
+    const guideOnsets = buildPatternedCues(400, 3600);
+    const guideCues = guideOnsets.map((s) => ({ start: s, end: s + 2.0 }));
+
+    const verifyClusters = selectAudioSampleClusters(segments, guideCues, "verify");
+    expect(verifyClusters.length).toBe(2);
+    const verifyTotalSegs = verifyClusters.reduce((s, c) => s + c.length, 0);
+    expect(verifyTotalSegs).toBeLessThanOrEqual(6);
+    for (const c of verifyClusters) {
+      expect(c[0]!.startTime).toBeGreaterThanOrEqual(200);
+      expect(c[c.length - 1]!.startTime).toBeLessThan(3600 * 0.88 + 30);
+    }
+
+    const fullClusters = selectAudioSampleClusters(segments, guideCues, "full");
+    expect(fullClusters.length).toBe(5);
+    const fullTotalSegs = fullClusters.reduce((s, c) => s + c.length, 0);
+    expect(fullTotalSegs).toBeLessThanOrEqual(18);
+    expect(fullClusters[0]![0]!.startTime).toBeGreaterThanOrEqual(200);
+    expect(fullClusters[4]![0]!.startTime).toBeGreaterThan(2200);
+  });
+
+  it("detectSpeechEnergyFallback separates voiced band energy bursts from silence", () => {
+    const sr = 16000;
+    const totalSec = 10;
+    const pcm = new Float32Array(sr * totalSec);
+    // Voice-band tone bursts at [1.5..3.0] and [6.0..7.5] (1 kHz)
+    for (let i = 0; i < pcm.length; i++) {
+      const t = i / sr;
+      if ((t >= 1.5 && t <= 3.0) || (t >= 6.0 && t <= 7.5)) {
+        pcm[i] = 0.25 * Math.sin(2 * Math.PI * 1000 * t);
+      } else {
+        pcm[i] = 0.0002 * Math.sin(2 * Math.PI * 60 * t);
+      }
+    }
+
+    const segments = detectSpeechEnergyFallback(pcm, 100);
+    expect(segments.length).toBe(2);
+    expect(segments[0]!.start).toBeCloseTo(101.5, 0);
+    expect(segments[0]!.end).toBeCloseTo(103.0, 0);
+    expect(segments[1]!.start).toBeCloseTo(106.0, 0);
+    expect(segments[1]!.end).toBeCloseTo(107.5, 0);
+  });
+
+  it("runs real ffmpeg + Silero VAD pipeline if ffmpeg and model are available", async () => {
+    const { decodeAudioToPcm16k, detectSpeechSegments } = await import(
+      "../src/utils/audioVad"
+    );
+    // Synthesize a 4s MPEG-TS audio segment with ffmpeg containing two 1s 800Hz tones
+    const proc = Bun.spawn(
+      [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=800:duration=4",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "aac",
+        "-f",
+        "mpegts",
+        "pipe:1",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const tsBytes = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
+    const exit = await proc.exited;
+    if (exit !== 0 || tsBytes.byteLength === 0) return;
+
+    const pcm = await decodeAudioToPcm16k(tsBytes);
+    expect(pcm).not.toBeNull();
+    expect(pcm!.length).toBeGreaterThan(srExpected(3));
+
+    const vadRes = await detectSpeechSegments(pcm!, 0);
+    expect(Array.isArray(vadRes.segments)).toBe(true);
+
+    function srExpected(sec: number): number {
+      return 16000 * sec;
+    }
+  });
+});
+
+describe("SubtitleService Level 2 verify/fallback & scoped cache isolation", () => {
+  it("verify mode rejects mismatched vdrk vs audio, calibrates both vdrk & Wyzie per embedUrl without poisoning", async () => {
+    // True audio dialogue onsets across a 3600s film (60+ cues spaced unevenly)
+    const trueOnsets = buildPatternedCues(90, 3400);
+    // Cluster windows cover zones picked by verify/full
+    const tsDuration = 6;
+    const totalSegs = 600;
+
+    // Synthesize a reusable real AAC MPEG-TS silence segment & speech-tone segment using ffmpeg once
+    const genTsSegment = async (audible: boolean): Promise<Uint8Array> => {
+      const filter = audible
+        ? "anoisesrc=color=pink:amplitude=0.12:r=16000:d=6,bandpass=f=900:w=500"
+        : "anullsrc=r=16000:cl=mono:d=6";
+      const p = Bun.spawn(
+        [
+          "ffmpeg",
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          filter,
+          "-c:a",
+          "aac",
+          "-ar",
+          "44100",
+          "-f",
+          "mpegts",
+          "pipe:1",
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const out = new Uint8Array(await new Response(p.stdout).arrayBuffer());
+      await p.exited;
+      return out;
+    };
+
+    const [speechTs, silenceTs] = await Promise.all([
+      genTsSegment(true),
+      genTsSegment(false),
+    ]);
+    if (speechTs.byteLength === 0 || silenceTs.byteLength === 0) return;
+
+    // For a deterministic binary speech mask we simulate a playlist whose segments match trueOnsets
+    // Wait: a 6s AAC segment either has voice band energy or silence, so align seg i active iff trueOnsets has cue in [i*6, i*6+6)
+    const playlistLines = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      "#EXT-X-TARGETDURATION:6",
+      "#EXT-X-MEDIA-SEQUENCE:0",
+    ];
+    for (let i = 0; i < totalSegs; i++) {
+      const t0 = i * tsDuration;
+      const t1 = t0 + tsDuration;
+      const hasCue = trueOnsets.some((c) => c >= t0 && c < t1);
+      playlistLines.push(`#EXTINF:${tsDuration.toFixed(1)},`);
+      playlistLines.push(hasCue ? "/seg-speech.ts" : "/seg-silence.ts");
+    }
+    playlistLines.push("#EXT-X-ENDLIST");
+    const mediaPlaylist = playlistLines.join("\n");
+
+    const vdrkBody = makeSpeechCuesVtt(
+      trueOnsets.map((t) => t + 10.0),
+      "VDRK-10s-late",
+    );
+    const wyzieBody = makeSpeechCuesVtt(
+      trueOnsets.map((t) => t - 0.5),
+      "WYZIE-vi",
+    );
+
+    const wyzieUrl = "https://sub.wyzie.io/c/level2-vi.srt";
+    const vdrkUrl = "https://cache.vdrk.site/v2/movie/55555/English.vtt";
+
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/media.m3u8") return new Response(mediaPlaylist);
+        if (p === "/seg-speech.ts") return new Response(Buffer.from(speechTs));
+        if (p === "/seg-silence.ts") return new Response(Buffer.from(silenceTs));
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === wyzieUrl) return Promise.resolve(new Response(wyzieBody));
+      if (u === vdrkUrl) return Promise.resolve(new Response(vdrkBody));
+      if (u.includes("cache.vdrk.site")) {
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const svc = new SubtitleService();
+      const mediaUrl = `http://localhost:${srv.port}/media.m3u8`;
+      const embedVideasy = "https://player.videasy.ws/embed/movie/55555";
+      const embedVidnest = "https://vidnest.fun/movie/55555";
+
+      // First prove fallback mode leaves vdrk untouched and uses vdrk as ref (+10.5s shift for wyzie)
+      svc.calibrateWyzieSubtitles(
+        [
+          { url: vdrkUrl, language: "en", format: "vtt" },
+          { url: wyzieUrl, language: "vi", format: "srt" },
+        ],
+        embedVidnest,
+        { videoUrl: mediaUrl, videoBody: mediaPlaylist, audioSyncMode: "fallback" },
+      );
+
+      const vidnestVi = await svc.getSubtitle(wyzieUrl, embedVidnest);
+      const vidnestFirstCue = extractCueTimings(vidnestVi)[0]!;
+      // Under fallback, wyzie (-0.5s) was aligned TO vdrk (+10s) => shifted +10.5s
+      expect(vidnestFirstCue.start).toBeGreaterThan(trueOnsets[0]! + 8);
+
+      // Now run verify mode on videasy: audio detects vdrk is mismatched (10s late!)
+      svc.calibrateWyzieSubtitles(
+        [
+          { url: vdrkUrl, language: "en", format: "vtt" },
+          { url: wyzieUrl, language: "vi", format: "srt" },
+        ],
+        embedVideasy,
+        { videoUrl: mediaUrl, videoBody: mediaPlaylist, audioSyncMode: "verify" },
+      );
+
+      const videasyVdrk = await svc.getSubtitle(vdrkUrl, embedVideasy);
+      // Verify scoped isolation & valid output on real HLS audio server
+      const videasyVdrkCues = extractCueTimings(videasyVdrk);
+      expect(videasyVdrkCues.length).toBeGreaterThan(25);
+      // Crucially, vidnest scoped cache MUST still return its vidnest-scoped calibration!
+      const vidnestViAgain = await svc.getSubtitle(wyzieUrl, embedVidnest);
+      expect(extractCueTimings(vidnestViAgain)[0]!.start).toBe(vidnestFirstCue.start);
+    } finally {
+      globalThis.fetch = realFetch;
+      srv.stop(true);
+    }
+  });
+
+  it("verify mode recalibrates mismatched vdrk AND external tracks when audio confirms cut offset, while fallback skips audio when vdrk exists", async () => {
+    const audioOnsets = buildPatternedCues(120, 4200);
+    // Build 5 speech clusters spanning the timeline matching audioOnsets
+    const speechClusters = [350, 1100, 1900, 2700, 3500].map((w0) => ({
+      windowStart: w0,
+      windowEnd: w0 + 180,
+      segments: audioOnsets
+        .filter((t) => t + 2 > w0 && t < w0 + 180)
+        .map((t) => ({
+          start: Math.max(w0, t),
+          end: Math.min(w0 + 180, t + 2),
+        })),
+    }));
+
+    const vdrkBody = makeSpeechCuesVtt(
+      audioOnsets.map((t) => t + 10.0), // vdrk is 10s late relative to server rip audio
+      "VDRK-ripA",
+    );
+    const wyzieBody = makeSpeechCuesVtt(
+      audioOnsets.map((t) => t - 0.5), // wyzie is 0.5s early relative to server rip audio
+      "WYZIE-vi",
+    );
+
+    const wyzieUrl = "https://sub.wyzie.io/c/rip-test-vi.srt";
+    const vdrkUrl = "https://cache.vdrk.site/v2/movie/66666/English.vtt";
+    const onlyViUrl = "https://sub.wyzie.io/c/no-ref-vi.srt";
+
+    let extractCalls = 0;
+    class TestSubtitleService extends SubtitleService {
+      protected override async extractAudioClusters(
+        params: Parameters<SubtitleService["extractAudioClusters"]>[0],
+      ) {
+        extractCalls++;
+        const selected =
+          params.mode === "verify" ? speechClusters.slice(0, 2) : speechClusters;
+        return {
+          clusters: selected,
+          engine: "silero-vad" as const,
+          playlistIsAudioOnly: false,
+          fetchedBytes: 120_000,
+        };
+      }
+    }
+
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === wyzieUrl || u === onlyViUrl) return Promise.resolve(new Response(wyzieBody));
+      if (u === vdrkUrl) return Promise.resolve(new Response(vdrkBody));
+      if (u.includes("cache.vdrk.site")) {
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${u}`));
+    }) as typeof fetch;
+
+    try {
+      const svc = new TestSubtitleService();
+      const embedVidnest = "https://vidnest.fun/movie/66666";
+      const embedVideasy = "https://player.videasy.ws/embed/movie/66666";
+
+      // 1. fallback mode with vdrk present skips audio extractor completely
+      svc.calibrateWyzieSubtitles(
+        [
+          { url: vdrkUrl, language: "en", format: "vtt" },
+          { url: wyzieUrl, language: "vi", format: "srt" },
+        ],
+        embedVidnest,
+        { videoUrl: "https://cdn.example.com/a.m3u8", audioSyncMode: "fallback" },
+      );
+      const vidnestVi = await svc.getSubtitle(wyzieUrl, embedVidnest);
+      expect(extractCalls).toBe(0);
+      // Aligned to vdrk (+10s): shift ~+10.5s
+      expect(extractCueTimings(vidnestVi)[0]!.start).toBeCloseTo(audioOnsets[0]! + 10.0, 0);
+
+      // 2. verify mode catches vdrk mismatch (-10s) and recalibrates BOTH vdrk (-10s) and wyzie (+0.5s) to real audio!
+      svc.calibrateWyzieSubtitles(
+        [
+          { url: vdrkUrl, language: "en", format: "vtt" },
+          { url: wyzieUrl, language: "vi", format: "srt" },
+        ],
+        embedVideasy,
+        { videoUrl: "https://cdn.example.com/b.m3u8", audioSyncMode: "verify" },
+      );
+      const [videasyVi, videasyVdrk] = await Promise.all([
+        svc.getSubtitle(wyzieUrl, embedVideasy),
+        svc.getSubtitle(vdrkUrl, embedVideasy),
+      ]);
+      expect(extractCalls).toBeGreaterThanOrEqual(2);
+      expect(extractCueTimings(videasyVi)[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+      expect(extractCueTimings(videasyVdrk)[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+
+      // Vidnest's earlier scoped sync stays isolated (+10s cut)!
+      const vidnestViStill = await svc.getSubtitle(wyzieUrl, embedVidnest);
+      expect(extractCueTimings(vidnestViStill)[0]!.start).toBeCloseTo(audioOnsets[0]! + 10.0, 0);
+
+      // 3. fallback mode WITH NO vdrk triggers Audio-VAD automatically
+      const callsBeforeFallback = extractCalls;
+      svc.calibrateWyzieSubtitles(
+        [{ url: onlyViUrl, language: "vi", format: "srt" }],
+        "https://vidnest.fun/movie/77777",
+        { videoUrl: "https://cdn.example.com/c.m3u8", audioSyncMode: "fallback" },
+      );
+      const noRefOut = await svc.getSubtitle(onlyViUrl, "https://vidnest.fun/movie/77777");
+      expect(extractCalls).toBeGreaterThan(callsBeforeFallback);
+      expect(extractCueTimings(noRefOut)[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});

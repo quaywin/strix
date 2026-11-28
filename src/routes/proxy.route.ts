@@ -343,9 +343,10 @@ export const proxySubHandler = async (
     const needsShortCacheUntilSynced =
       isWyzieSubtitleUrl(subUrl) ||
       isSubdlSubtitleUrl(subUrl) ||
-      videoScraperService.isCalibrationPending(subUrl);
+      videoScraperService.isCalibrationPending(subUrl, referer);
     const cacheMaxAge =
-      videoScraperService.hasSubtitleSync(subUrl) || !needsShortCacheUntilSynced
+      videoScraperService.hasSubtitleSync(subUrl, referer) ||
+      !needsShortCacheUntilSynced
         ? 21600
         : 120;
 
@@ -931,6 +932,19 @@ async function processUpstreamChunk(
       contentType: unwrappedCt,
       cacheControl: upstream.headers.get("Cache-Control"),
     };
+  }
+
+  if (
+    rawBytes.byteLength > 0 &&
+    (wantExplicitUnwrap ||
+      DISGUISED_SEGMENT_REGEX.test(chunkUrl) ||
+      upstreamCt.startsWith("image/"))
+  ) {
+    const headHex = Buffer.from(rawBytes.subarray(0, 16)).toString("hex");
+    logger.warn(
+      `Failed to unwrap disguised chunk (ct=${upstreamCt || "unknown"}, len=${rawBytes.byteLength}, head=${headHex}) for ${chunkUrl}`,
+      "ProxyChunk",
+    );
   }
 
   return {

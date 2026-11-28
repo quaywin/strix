@@ -15,7 +15,17 @@ import {
   resolveUrlWithBaseParams,
   rewriteM3u8Playlist,
 } from "../utils/m3u8";
-import { hasDisguisedMediaSegments, probeMediaFirstPts } from "../utils/cvUnwrap";
+import {
+  hasDisguisedMediaSegments,
+  probeMediaFirstPts,
+  unwrapChunk,
+} from "../utils/cvUnwrap";
+import {
+  decryptAes128Cbc,
+  deriveHlsAesIv,
+  extractMasterVideoMeta,
+  parseMediaPlaylistSegments,
+} from "../utils/hlsMedia";
 import { Semaphore } from "../utils/semaphore";
 import { TtlCache } from "../utils/ttlCache";
 import { scraperService } from "./scraper.service";
@@ -37,6 +47,7 @@ export interface HarvestableVideoPayload {
     body?: string;
   };
   duration?: number;
+  frameRate?: number;
   firstPts?: number;
   variantUrls?: string[];
   unplayableVariantUrls?: Set<string>;
@@ -270,6 +281,40 @@ export class PlaylistHarvesterService {
     }
   }
 
+  private async readHeadBytes(
+    res: Response,
+    maxBytes: number = 32768,
+  ): Promise<Uint8Array | null> {
+    const reader = res.body?.getReader();
+    if (!reader) return null;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { value, done } = await reader.read();
+        if (done || !value || value.byteLength === 0) break;
+        const remaining = maxBytes - total;
+        const slice =
+          value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        chunks.push(slice);
+        total += slice.byteLength;
+      }
+    } catch {
+      // Ignore partial read error once headers succeeded; inspect buffered bytes
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+    if (total === 0) return null;
+    if (chunks.length === 1) return chunks[0]!;
+    const buf = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      buf.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return buf;
+  }
+
   private async probeSegmentWithPts(
     segUrl: string,
     headers: Record<string, string>,
@@ -297,48 +342,96 @@ export class PlaylistHarvesterService {
         return { playable };
       }
       if (res.status >= 200 && res.status < 400) {
-        const reader = res.body?.getReader();
-        if (!reader) {
+        const buf = await this.readHeadBytes(res, 32768);
+        if (!buf) {
           return { playable: true };
         }
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        try {
-          while (total < 32768) {
-            const { value, done } = await reader.read();
-            if (done || !value || value.byteLength === 0) break;
-            const remaining = 32768 - total;
-            const slice =
-              value.byteLength > remaining ? value.subarray(0, remaining) : value;
-            chunks.push(slice);
-            total += slice.byteLength;
-          }
-        } catch {
-          // Ignore partial read error once headers succeeded; inspect buffered bytes
-        } finally {
-          reader.cancel().catch(() => {});
-        }
-        if (total === 0) {
-          return { playable: true };
-        }
-        let buf: Uint8Array;
-        if (chunks.length === 1) {
-          buf = chunks[0]!;
-        } else {
-          buf = new Uint8Array(total);
-          let offset = 0;
-          for (const chunk of chunks) {
-            buf.set(chunk, offset);
-            offset += chunk.byteLength;
-          }
-        }
-        const probed = probeMediaFirstPts(buf);
+        const unwrapped = unwrapChunk(buf);
+        const probed = probeMediaFirstPts(unwrapped);
         return {
           playable: true,
           firstPts: probed.firstPts ?? undefined,
         };
       }
       res.body?.cancel().catch(() => {});
+      return { playable: false };
+    } catch {
+      return { playable: true };
+    }
+  }
+
+  private async probeEncryptedSegmentWithPts(
+    playlistText: string,
+    playlistUrl: string,
+    segUrl: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<{ playable: boolean; firstPts?: number }> {
+    const seg0 = parseMediaPlaylistSegments(playlistText, playlistUrl)[0];
+    if (!seg0?.key || seg0.key.method !== "AES-128" || !seg0.key.uri) {
+      const playable = await this.probeSegmentPlayable(segUrl, headers, signal);
+      return { playable };
+    }
+
+    try {
+      const keyRes = await smartFetch(seg0.key.uri, {
+        headers,
+        signal: withTimeoutSignal(3000, signal),
+      });
+      if (!keyRes.ok) {
+        keyRes.body?.cancel().catch(() => {});
+        const playable = await this.probeSegmentPlayable(seg0.url, headers, signal);
+        return { playable };
+      }
+      const cl = Number(keyRes.headers.get("content-length") || 0);
+      if (cl > 64) {
+        keyRes.body?.cancel().catch(() => {});
+        const playable = await this.probeSegmentPlayable(seg0.url, headers, signal);
+        return { playable };
+      }
+      const keyBytes = new Uint8Array(await keyRes.arrayBuffer());
+      if (keyBytes.length !== 16) {
+        const playable = await this.probeSegmentPlayable(seg0.url, headers, signal);
+        return { playable };
+      }
+
+      const segRes = await smartFetch(seg0.url, {
+        headers,
+        range: "bytes=0-32767",
+        signal: withTimeoutSignal(3000, signal),
+      });
+      if (segRes.status === 404 || segRes.status === 410) {
+        segRes.body?.cancel().catch(() => {});
+        return { playable: false };
+      }
+      if (
+        segRes.status === 400 ||
+        segRes.status === 405 ||
+        segRes.status === 416 ||
+        segRes.status === 501
+      ) {
+        segRes.body?.cancel().catch(() => {});
+        const playable = await this.probeSegmentPlayable(seg0.url, headers, signal);
+        return { playable };
+      }
+      if (segRes.status >= 200 && segRes.status < 400) {
+        const buf = await this.readHeadBytes(segRes, 32768);
+        if (!buf) {
+          return { playable: true };
+        }
+        const iv = deriveHlsAesIv(seg0.sequence, seg0.key.iv);
+        const decrypted = decryptAes128Cbc(buf, keyBytes, iv, true);
+        if (!decrypted) {
+          return { playable: true };
+        }
+        const unwrapped = unwrapChunk(decrypted);
+        const probed = probeMediaFirstPts(unwrapped);
+        return {
+          playable: true,
+          firstPts: probed.firstPts ?? undefined,
+        };
+      }
+      segRes.body?.cancel().catch(() => {});
       return { playable: false };
     } catch {
       return { playable: true };
@@ -424,7 +517,6 @@ export class PlaylistHarvesterService {
         if (segUrl) {
           const isFmp4Playlist = /#EXT-X-MAP:/i.test(text);
           const isEncryptedPlaylist = /#EXT-X-KEY:[^\r\n]*METHOD=(?!NONE\b)/i.test(text);
-          const isDisguisedPlaylist = hasDisguisedMediaSegments(text);
           const canClaimPtsProbe =
             Boolean(options?.probePts) &&
             !isAudio &&
@@ -445,11 +537,7 @@ export class PlaylistHarvesterService {
               payload.firstPts = undefined;
               ptsProbeClaimed = false;
             }
-          } else if (
-            canClaimPtsProbe &&
-            !isEncryptedPlaylist &&
-            !isDisguisedPlaylist
-          ) {
+          } else if (canClaimPtsProbe && !isEncryptedPlaylist) {
             ptsProbeClaimed = true;
             const probe = await this.probeSegmentWithPts(
               segUrl,
@@ -464,6 +552,27 @@ export class PlaylistHarvesterService {
               if (probe.firstPts > 0) {
                 logger.info(
                   `Detected MPEG-TS initial PTS=${probe.firstPts} (${(probe.firstPts / 90000).toFixed(2)}s) for ${url.slice(0, 100)}`,
+                  "PlaylistHarvester",
+                );
+              }
+            }
+          } else if (canClaimPtsProbe && isEncryptedPlaylist) {
+            ptsProbeClaimed = true;
+            const probe = await this.probeEncryptedSegmentWithPts(
+              text,
+              url,
+              segUrl,
+              headers,
+              activeSignal,
+            );
+            playable = probe.playable;
+            if (!playable) {
+              ptsProbeClaimed = false;
+            } else if (probe.firstPts !== undefined) {
+              payload.firstPts = probe.firstPts;
+              if (probe.firstPts > 0) {
+                logger.info(
+                  `Detected AES-128 MPEG-TS initial PTS=${probe.firstPts} (${(probe.firstPts / 90000).toFixed(2)}s) for ${url.slice(0, 100)}`,
                   "PlaylistHarvester",
                 );
               }
@@ -506,6 +615,12 @@ export class PlaylistHarvesterService {
       totalBytes += text.length;
 
       if (text.includes("#EXT-X-STREAM-INF") && depth < 2) {
+        if (!payload.frameRate) {
+          const masterMeta = extractMasterVideoMeta(text);
+          if (masterMeta.frameRate) {
+            payload.frameRate = masterMeta.frameRate;
+          }
+        }
         const audioChildren: string[] = [];
         const parsedVariants: {
           url: string;

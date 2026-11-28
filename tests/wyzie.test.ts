@@ -203,4 +203,42 @@ describe("srtToVtt ad filtering", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("prefers release matching video targetFps over mismatched FPS when scoring candidates", async () => {
+    const entries = [
+      {
+        url: "https://sub.wyzie.io/c/ntsc23976?format=srt",
+        language: "vi",
+        format: "srt",
+        release: "Hail.Mary.2026.1080p.WEB-DL.23.976fps",
+      },
+      {
+        url: "https://sub.wyzie.io/c/true24?format=srt",
+        language: "vi",
+        format: "srt",
+        release: "Hail.Mary.2026.1080p.WEB-DL.24fps",
+      },
+    ];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mock(() =>
+      Promise.resolve(new Response(JSON.stringify(entries), { status: 200 })),
+    ) as any;
+    try {
+      const subs24 = await fetchWyzieSubtitles("key", {
+        tmdbId: "687163",
+        languages: ["vi"],
+        targetFps: 24,
+      });
+      expect(subs24[0]!.url).toContain("/c/true24");
+
+      const subs23976 = await fetchWyzieSubtitles("key", {
+        tmdbId: "687163",
+        languages: ["vi"],
+        targetFps: 23.976,
+      });
+      expect(subs23976[0]!.url).toContain("/c/ntsc23976");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

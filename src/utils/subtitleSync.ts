@@ -21,6 +21,32 @@ import {
  * env-tunable knob (search window) and owns the confidence gates' logging.
  */
 
+export interface PiecewiseSegment {
+  startTarget: number;
+  endTarget: number;
+  scale: number;
+  offset: number;
+}
+
+export interface SpeechInterval {
+  start: number;
+  end: number;
+}
+
+export interface SpeechCluster {
+  windowStart: number;
+  windowEnd: number;
+  segments: SpeechInterval[];
+}
+
+export interface AudioVerifyResult {
+  status: "verified" | "mismatch" | "inconclusive";
+  identityMcc: number;
+  bestMcc: number;
+  bestOffset: number;
+  bestScale: number;
+}
+
 export interface SubtitleSyncTransform {
   /** ref = scale * target + offset — maps target (external) time into video time. */
   scale: number;
@@ -33,6 +59,8 @@ export interface SubtitleSyncTransform {
   total: number;
   /** Same score computed at scale=1, offset=0 — the "already in sync" baseline. */
   identityScore: number;
+  /** Optional local segment overrides when intro/mid-movie cuts shift non-linearly. */
+  segments?: PiecewiseSegment[];
 }
 
 export type AlignmentFailureReason =
@@ -440,11 +468,578 @@ export function alignSubtitleCues(
   }
   if (best.score < minScore) return { ok: false, reason: "low_confidence" };
   if (best.score < identityScore + minImprovement) {
+    if (!isSparseRef && identityScore >= 0.25 && identityScore < 0.78) {
+      const idSegs = refinePiecewiseSegments(refOnsets, targetOnsets, 1.0, 0.0);
+      if (idSegs) {
+        const pwMatched = countPiecewiseMatches(
+          refOnsets,
+          targetOnsets,
+          idSegs,
+          MATCH_TOLERANCE_S,
+        );
+        const pwScore = pwMatched / totalForScore;
+        if (pwScore >= minScore && pwScore >= identityScore + minImprovement) {
+          return {
+            ok: true,
+            transform: {
+              scale: 1.0,
+              offset: 0.0,
+              score: pwScore,
+              matched: pwMatched,
+              total: totalForScore,
+              identityScore,
+              segments: idSegs,
+            },
+          };
+        }
+      }
+    }
     return { ok: false, reason: "not_better_than_identity" };
   }
   if (
     Math.abs(best.offset) < NEGLIGIBLE_OFFSET_S &&
     Math.abs(best.scale - 1) < NEGLIGIBLE_SCALE_DELTA
+  ) {
+    if (!isSparseRef && identityScore >= 0.25 && identityScore < 0.78) {
+      const idSegs = refinePiecewiseSegments(refOnsets, targetOnsets, 1.0, 0.0);
+      if (idSegs) {
+        const pwMatched = countPiecewiseMatches(
+          refOnsets,
+          targetOnsets,
+          idSegs,
+          MATCH_TOLERANCE_S,
+        );
+        const pwScore = pwMatched / totalForScore;
+        if (pwScore >= minScore && pwScore >= identityScore + minImprovement) {
+          return {
+            ok: true,
+            transform: {
+              scale: 1.0,
+              offset: 0.0,
+              score: pwScore,
+              matched: pwMatched,
+              total: totalForScore,
+              identityScore,
+              segments: idSegs,
+            },
+          };
+        }
+      }
+    }
+    return { ok: false, reason: "already_synced" };
+  }
+
+  const segments = !isSparseRef
+    ? refinePiecewiseSegments(refOnsets, targetOnsets, best.scale, best.offset)
+    : undefined;
+  const finalMatched = segments
+    ? Math.max(
+        best.matched,
+        countPiecewiseMatches(refOnsets, targetOnsets, segments, MATCH_TOLERANCE_S),
+      )
+    : best.matched;
+  const finalScore = finalMatched / totalForScore;
+
+  return {
+    ok: true,
+    transform: {
+      scale: best.scale,
+      offset: best.offset,
+      score: finalScore,
+      matched: finalMatched,
+      total: totalForScore,
+      identityScore,
+      ...(segments ? { segments } : {}),
+    },
+  };
+}
+
+// --- Piecewise local cut-shift refinement -----------------------------------
+
+const PIECEWISE_WINDOW_S = 300;
+const PIECEWISE_SEARCH_RADIUS_S = 45;
+
+function findSegmentForTime(
+  timeSec: number,
+  segments: PiecewiseSegment[],
+): PiecewiseSegment {
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i]!;
+    if (timeSec >= s.startTarget && timeSec < s.endTarget) return s;
+  }
+  return segments[segments.length - 1]!;
+}
+
+function countPiecewiseMatches(
+  refOnsets: number[],
+  targetOnsets: number[],
+  segments: PiecewiseSegment[],
+  tolerance: number,
+): number {
+  let matched = 0;
+  for (const t of targetOnsets) {
+    const seg = findSegmentForTime(t, segments);
+    const transformed = t * seg.scale + seg.offset;
+    const idx = nearestIndex(refOnsets, transformed);
+    if (Math.abs(refOnsets[idx]! - transformed) <= tolerance) matched++;
+  }
+  return matched;
+}
+
+function refinePiecewiseSegments(
+  refOnsets: number[],
+  targetOnsets: number[],
+  globalScale: number,
+  globalOffset: number,
+): PiecewiseSegment[] | undefined {
+  if (targetOnsets.length < 40 || refOnsets.length < 40) return undefined;
+
+  const firstT = targetOnsets[0]!;
+  const lastT = targetOnsets[targetOnsets.length - 1]!;
+  if (lastT - firstT < PIECEWISE_WINDOW_S * 1.5) return undefined;
+
+  const windows: Array<{ start: number; end: number; cues: number[] }> = [];
+  let cursor = firstT;
+  let cueIdx = 0;
+  while (cursor <= lastT) {
+    const end = cursor + PIECEWISE_WINDOW_S;
+    const cues: number[] = [];
+    while (cueIdx < targetOnsets.length && targetOnsets[cueIdx]! < end) {
+      cues.push(targetOnsets[cueIdx]!);
+      cueIdx++;
+    }
+    windows.push({ start: cursor, end, cues });
+    cursor = end;
+  }
+  while (cueIdx < targetOnsets.length && windows.length > 0) {
+    windows[windows.length - 1]!.cues.push(targetOnsets[cueIdx]!);
+    cueIdx++;
+  }
+
+  // Merge tiny trailing window (<12 cues) into the previous window
+  if (windows.length >= 2 && windows[windows.length - 1]!.cues.length < 12) {
+    const tail = windows.pop()!;
+    const prev = windows[windows.length - 1]!;
+    prev.end = tail.end;
+    prev.cues.push(...tail.cues);
+  }
+  if (windows.length < 2) return undefined;
+
+  const resolvedOffsets: number[] = [];
+  let anyOverridden = false;
+
+  for (const win of windows) {
+    if (win.cues.length < 8) {
+      resolvedOffsets.push(globalOffset);
+      continue;
+    }
+
+    const globalMatches = targetMatchCount(
+      refOnsets,
+      win.cues,
+      globalScale,
+      globalOffset,
+      MATCH_TOLERANCE_S,
+    );
+    const globalFrac = globalMatches / win.cues.length;
+
+    let bestCoarseDelta = 0;
+    let bestCoarseHits = -1;
+    for (
+      let delta = -PIECEWISE_SEARCH_RADIUS_S;
+      delta <= PIECEWISE_SEARCH_RADIUS_S;
+      delta += 0.5
+    ) {
+      const hits = targetMatchCount(
+        refOnsets,
+        win.cues,
+        globalScale,
+        globalOffset + delta,
+        MATCH_TOLERANCE_S,
+      );
+      if (hits > bestCoarseHits) {
+        bestCoarseHits = hits;
+        bestCoarseDelta = delta;
+      }
+    }
+
+    const pairs: Array<{ t: number; residual: number }> = [];
+    for (const t of win.cues) {
+      const pred = globalScale * t + globalOffset + bestCoarseDelta;
+      const idx = nearestIndex(refOnsets, pred);
+      const r = refOnsets[idx]!;
+      if (Math.abs(r - pred) <= MATCH_TOLERANCE_S) {
+        pairs.push({ t, residual: r - (globalScale * t + globalOffset) });
+      }
+    }
+
+    const localDelta = pairs.length > 0 ? median(pairs.map((p) => p.residual)) : 0;
+    const candidateOffset = globalOffset + localDelta;
+    const localMatches = targetMatchCount(
+      refOnsets,
+      win.cues,
+      globalScale,
+      candidateOffset,
+      MATCH_TOLERANCE_S,
+    );
+    const localFrac = localMatches / win.cues.length;
+    const minMatches = win.cues.length < 20 ? 8 : 10;
+
+    if (
+      Math.abs(localDelta) >= 0.6 &&
+      localMatches >= minMatches &&
+      localFrac >= 0.55 &&
+      localFrac >= globalFrac + 0.2
+    ) {
+      resolvedOffsets.push(candidateOffset);
+      anyOverridden = true;
+    } else {
+      resolvedOffsets.push(globalOffset);
+    }
+  }
+
+  if (!anyOverridden) return undefined;
+
+  const rawSegs: PiecewiseSegment[] = windows.map((w, i) => ({
+    startTarget: i === 0 ? 0 : w.start,
+    endTarget: i === windows.length - 1 ? Infinity : w.end,
+    scale: globalScale,
+    offset: resolvedOffsets[i]!,
+  }));
+
+  const merged: PiecewiseSegment[] = [];
+  for (const seg of rawSegs) {
+    const prev = merged[merged.length - 1];
+    if (prev && Math.abs(prev.offset - seg.offset) <= 0.4) {
+      prev.endTarget = seg.endTarget;
+    } else {
+      merged.push({ ...seg });
+    }
+  }
+
+  return merged.length >= 2 ? merged : undefined;
+}
+
+// --- Speech-activity (Level 2 Audio-VAD) MCC alignment ----------------------
+
+const SPEECH_BIN_S = 0.1;
+
+function buildSubtitleSpeechMask(
+  cues: Array<{ start: number; end: number }>,
+  maxTimeSec: number,
+): Uint8Array {
+  const maskLen = Math.max(1, Math.ceil(maxTimeSec / SPEECH_BIN_S) + 2);
+  const mask = new Uint8Array(maskLen);
+  for (const cue of cues) {
+    const b0 = Math.max(0, Math.floor(cue.start / SPEECH_BIN_S));
+    const b1 = Math.min(maskLen - 1, Math.ceil(cue.end / SPEECH_BIN_S) - 1);
+    for (let b = b0; b <= b1; b++) {
+      mask[b] = 1;
+    }
+  }
+  return mask;
+}
+
+interface RasterizedClusters {
+  audioBins: Uint8Array;
+  audioBinTimes: Float64Array;
+  ranges: Array<{ startIdx: number; endIdx: number; midTime: number; speechBins: number; silenceBins: number }>;
+  totalSpeechBins: number;
+  totalSilenceBins: number;
+}
+
+function rasterizeClusters(clusters: SpeechCluster[]): RasterizedClusters {
+  let totalBins = 0;
+  for (const c of clusters) {
+    const span = Math.max(0, c.windowEnd - c.windowStart);
+    totalBins += Math.round(span / SPEECH_BIN_S);
+  }
+  const audioBins = new Uint8Array(totalBins);
+  const audioBinTimes = new Float64Array(totalBins);
+  const ranges: RasterizedClusters["ranges"] = [];
+
+  let cursor = 0;
+  let totalSpeechBins = 0;
+  let totalSilenceBins = 0;
+
+  for (const cluster of clusters) {
+    const nBins = Math.max(
+      0,
+      Math.round((cluster.windowEnd - cluster.windowStart) / SPEECH_BIN_S),
+    );
+    const startIdx = cursor;
+    let cSpeech = 0;
+    let cSilence = 0;
+
+    for (let b = 0; b < nBins; b++) {
+      const binStart = cluster.windowStart + b * SPEECH_BIN_S;
+      const binEnd = binStart + SPEECH_BIN_S;
+      const binMid = binStart + SPEECH_BIN_S * 0.5;
+      audioBinTimes[cursor] = binMid;
+
+      let active = 0;
+      for (let s = 0; s < cluster.segments.length; s++) {
+        const iv = cluster.segments[s]!;
+        if (iv.end > binStart && iv.start < binEnd) {
+          active = 1;
+          break;
+        }
+      }
+      audioBins[cursor] = active;
+      if (active === 1) cSpeech++;
+      else cSilence++;
+      cursor++;
+    }
+
+    totalSpeechBins += cSpeech;
+    totalSilenceBins += cSilence;
+    ranges.push({
+      startIdx,
+      endIdx: cursor,
+      midTime: (cluster.windowStart + cluster.windowEnd) * 0.5,
+      speechBins: cSpeech,
+      silenceBins: cSilence,
+    });
+  }
+
+  return {
+    audioBins,
+    audioBinTimes,
+    ranges,
+    totalSpeechBins,
+    totalSilenceBins,
+  };
+}
+
+function computeSpeechMccRange(
+  audioBins: Uint8Array,
+  audioBinTimes: Float64Array,
+  startIdx: number,
+  endIdx: number,
+  subMask: Uint8Array,
+  scale: number,
+  offset: number,
+): { mcc: number; tp: number } {
+  let tp = 0;
+  let tn = 0;
+  let fp = 0;
+  let fn = 0;
+  const maskLen = subMask.length;
+  const invBin = 1 / SPEECH_BIN_S;
+
+  for (let i = startIdx; i < endIdx; i++) {
+    const a = audioBins[i]!;
+    const targetT = (audioBinTimes[i]! - offset) / scale;
+    const subIdx = Math.floor(targetT * invBin);
+    const p = subIdx >= 0 && subIdx < maskLen ? subMask[subIdx]! : 0;
+    if (a === 1) {
+      if (p === 1) tp++;
+      else fn++;
+    } else {
+      if (p === 1) fp++;
+      else tn++;
+    }
+  }
+
+  const denom = Math.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn));
+  return {
+    mcc: denom > 0 ? (tp * tn - fp * fn) / denom : 0,
+    tp,
+  };
+}
+
+function scanBestMcc(
+  raster: RasterizedClusters,
+  subMask: Uint8Array,
+  scales: number[],
+  windowSec: number,
+): {
+  identityMcc: number;
+  bestScale: number;
+  bestOffset: number;
+  bestMcc: number;
+  bestTp: number;
+} {
+  const n = raster.audioBins.length;
+  const identityMcc = computeSpeechMccRange(
+    raster.audioBins,
+    raster.audioBinTimes,
+    0,
+    n,
+    subMask,
+    1.0,
+    0.0,
+  ).mcc;
+
+  const peaks: Array<{ scale: number; offset: number; mcc: number }> = [];
+  for (const scale of scales) {
+    let bestO = 0;
+    let bestM = -2;
+    for (let o = -windowSec; o <= windowSec; o += 0.2) {
+      const m = computeSpeechMccRange(
+        raster.audioBins,
+        raster.audioBinTimes,
+        0,
+        n,
+        subMask,
+        scale,
+        o,
+      ).mcc;
+      if (m > bestM) {
+        bestM = m;
+        bestO = o;
+      }
+    }
+    peaks.push({ scale, offset: bestO, mcc: bestM });
+  }
+
+  peaks.sort((a, b) => b.mcc - a.mcc);
+  const candidates = peaks.slice(0, 3);
+  if (!candidates.some((c) => Math.abs(c.scale - 1.0) < 1e-6 && Math.abs(c.offset) < 0.25)) {
+    candidates.push({ scale: 1.0, offset: 0.0, mcc: identityMcc });
+  }
+
+  let bestScale = 1.0;
+  let bestOffset = 0.0;
+  let bestMcc = identityMcc;
+  let bestTp = 0;
+
+  for (const seed of candidates) {
+    for (let o = seed.offset - 2.5; o <= seed.offset + 2.5; o += 0.05) {
+      const res = computeSpeechMccRange(
+        raster.audioBins,
+        raster.audioBinTimes,
+        0,
+        n,
+        subMask,
+        seed.scale,
+        o,
+      );
+      if (res.mcc > bestMcc) {
+        bestMcc = res.mcc;
+        bestOffset = o;
+        bestScale = seed.scale;
+        bestTp = res.tp;
+      }
+    }
+  }
+
+  return { identityMcc, bestScale, bestOffset, bestMcc, bestTp };
+}
+
+/**
+ * Aligns a target WebVTT track directly against sampled audio speech-activity
+ * clusters using Matthews Correlation Coefficient (MCC) across 100ms bins.
+ */
+export function alignSpeechActivity(
+  clusters: SpeechCluster[],
+  targetVtt: string,
+  opts: { windowSec?: number } = {},
+): AlignmentResult {
+  const cues = extractCueTimings(targetVtt);
+  if (cues.length < MIN_CUES) {
+    return { ok: false, reason: "not_enough_cues" };
+  }
+
+  const raster = rasterizeClusters(clusters);
+  if (raster.totalSpeechBins < 60 || raster.totalSilenceBins < 60) {
+    return { ok: false, reason: "not_enough_cues" };
+  }
+
+  const windowSec = Math.max(10, Math.floor(opts.windowSec ?? COARSE_WINDOW_S));
+  const maxCueEnd = cues[cues.length - 1]!.end;
+  const maxClusterEnd = Math.max(...clusters.map((c) => c.windowEnd));
+  const subMask = buildSubtitleSpeechMask(
+    cues,
+    Math.max(maxCueEnd, maxClusterEnd) + windowSec + 30,
+  );
+
+  const scan = scanBestMcc(raster, subMask, SCALE_CANDIDATES, windowSec);
+  let { bestScale, bestOffset, bestMcc, bestTp } = scan;
+  const { identityMcc } = scan;
+
+  // Multi-cluster linear refinement across speech-rich windows
+  const clusterPoints: Array<{ t: number; r: number }> = [];
+  for (const range of raster.ranges) {
+    if (range.speechBins < 15 || range.silenceBins < 15) continue;
+    let localBestO = bestOffset;
+    let localBestM = -2;
+    for (let o = bestOffset - 3.0; o <= bestOffset + 3.0; o += 0.05) {
+      const m = computeSpeechMccRange(
+        raster.audioBins,
+        raster.audioBinTimes,
+        range.startIdx,
+        range.endIdx,
+        subMask,
+        bestScale,
+        o,
+      ).mcc;
+      if (m > localBestM) {
+        localBestM = m;
+        localBestO = o;
+      }
+    }
+    if (localBestM >= 0.25) {
+      const targetMid = (range.midTime - localBestO) / bestScale;
+      clusterPoints.push({ t: targetMid, r: range.midTime });
+    }
+  }
+
+  if (clusterPoints.length >= 3) {
+    const pointSpan =
+      clusterPoints[clusterPoints.length - 1]!.r - clusterPoints[0]!.r;
+    if (pointSpan >= MIN_SPREAD_S) {
+      const linearFit = fitPairs(clusterPoints, bestScale, 2.0);
+      const fitEval = computeSpeechMccRange(
+        raster.audioBins,
+        raster.audioBinTimes,
+        0,
+        raster.audioBins.length,
+        subMask,
+        linearFit.scale,
+        linearFit.offset,
+      );
+      if (fitEval.mcc >= bestMcc - 0.02) {
+        bestScale = linearFit.scale;
+        bestOffset = linearFit.offset;
+        bestMcc = fitEval.mcc;
+        bestTp = fitEval.tp;
+      }
+    }
+  }
+
+  if (Math.abs(bestScale - 1) < NEGLIGIBLE_SCALE_DELTA) bestScale = 1.0;
+
+  // Per-cluster support gate
+  let validClusters = 0;
+  let supportingClusters = 0;
+  for (const range of raster.ranges) {
+    if (range.speechBins < 15 || range.silenceBins < 15) continue;
+    validClusters++;
+    const cMcc = computeSpeechMccRange(
+      raster.audioBins,
+      raster.audioBinTimes,
+      range.startIdx,
+      range.endIdx,
+      subMask,
+      bestScale,
+      bestOffset,
+    ).mcc;
+    if (cMcc >= 0.22) supportingClusters++;
+  }
+
+  if (
+    bestMcc < 0.35 ||
+    (validClusters > 0 && supportingClusters < Math.min(2, validClusters))
+  ) {
+    return { ok: false, reason: "low_confidence" };
+  }
+  if (bestMcc < identityMcc + 0.12) {
+    return { ok: false, reason: "not_better_than_identity" };
+  }
+  if (
+    Math.abs(bestOffset) < 0.35 &&
+    Math.abs(bestScale - 1) < NEGLIGIBLE_SCALE_DELTA
   ) {
     return { ok: false, reason: "already_synced" };
   }
@@ -452,13 +1047,96 @@ export function alignSubtitleCues(
   return {
     ok: true,
     transform: {
-      scale: best.scale,
-      offset: best.offset,
-      score: best.score,
-      matched: best.matched,
-      total: totalForScore,
-      identityScore,
+      scale: bestScale,
+      offset: bestOffset,
+      score: bestMcc,
+      matched: bestTp,
+      total: raster.totalSpeechBins,
+      identityScore: Math.max(0, identityMcc),
     },
+  };
+}
+
+/**
+ * Verifies whether an external reference track (e.g. vdrk) matches the actual
+ * video stream's speech activity, or came from a mismatched release cut.
+ */
+export function verifySpeechAlignment(
+  clusters: SpeechCluster[],
+  refVtt: string,
+  opts: { windowSec?: number } = {},
+): AudioVerifyResult {
+  const raster = rasterizeClusters(clusters);
+  if (raster.totalSpeechBins < 40 || raster.totalSilenceBins < 40) {
+    return {
+      status: "inconclusive",
+      identityMcc: 0,
+      bestMcc: 0,
+      bestOffset: 0,
+      bestScale: 1,
+    };
+  }
+
+  const cues = extractCueTimings(refVtt);
+  if (cues.length < MIN_CUES) {
+    return {
+      status: "inconclusive",
+      identityMcc: 0,
+      bestMcc: 0,
+      bestOffset: 0,
+      bestScale: 1,
+    };
+  }
+
+  const windowSec = Math.min(Math.max(10, Math.floor(opts.windowSec ?? 90)), 90);
+  const maxCueEnd = cues[cues.length - 1]!.end;
+  const maxClusterEnd = Math.max(...clusters.map((c) => c.windowEnd));
+  const subMask = buildSubtitleSpeechMask(
+    cues,
+    Math.max(maxCueEnd, maxClusterEnd) + windowSec + 30,
+  );
+
+  const verifyScales = [1.0, 24 / 23.976, 23.976 / 24, 25 / 23.976, 23.976 / 25];
+  const { identityMcc, bestScale, bestOffset, bestMcc } = scanBestMcc(
+    raster,
+    subMask,
+    verifyScales,
+    windowSec,
+  );
+
+  if (
+    identityMcc >= 0.28 &&
+    (bestMcc < identityMcc + 0.14 || Math.abs(bestOffset) <= 1.2)
+  ) {
+    return {
+      status: "verified",
+      identityMcc,
+      bestMcc,
+      bestOffset,
+      bestScale,
+    };
+  }
+
+  if (
+    bestMcc >= 0.34 &&
+    bestMcc >= identityMcc + 0.14 &&
+    (Math.abs(bestOffset) > 1.2 || Math.abs(bestScale - 1) >= 0.003)
+  ) {
+    return {
+      status: "mismatch",
+      identityMcc,
+      bestMcc,
+      bestOffset,
+      bestScale,
+    };
+  }
+
+  return {
+    status: "inconclusive",
+    identityMcc,
+    bestMcc,
+    bestOffset,
+    bestScale,
   };
 }
 
@@ -466,23 +1144,22 @@ export function alignSubtitleCues(
 
 /**
  * Rewrites cue timing lines of a WebVTT document through the linear map
- * new = scale * old + offset, preserving every non-timing byte (cue text,
- * inline tags, cue settings, NOTE/STYLE/REGION blocks, X-TIMESTAMP-MAP
- * headers, blank-line structure). Cues that collapse (end <= start after the
- * shift — e.g. a negative offset cutting off head cues) are removed whole,
- * including their optional cue-id line. Output timestamps are normalized to
- * HH:MM:SS.mmm, matching what mergeHlsVttSegments emits.
+ * new = scale * old + offset (or piecewise segments when provided), preserving
+ * every non-timing byte. Cues that collapse (end <= start after the shift)
+ * are removed whole, including their optional cue-id line.
  */
 export function applyVttTimeTransform(
   vtt: string,
   scale: number,
   offset: number,
+  segments?: PiecewiseSegment[],
 ): string {
   const out: string[] = [];
   // Set while walking: the line just written was a bare cue id → the next
   // dropped timing line must take it with it.
   let pendingCueId: string | null = null;
   let droppingCue = false;
+  const hasPiecewise = Boolean(segments && segments.length > 0);
 
   for (const line of vtt.split("\n")) {
     if (droppingCue) {
@@ -513,11 +1190,25 @@ export function applyVttTimeTransform(
       out.pop(); // the cue id goes only if the cue is dropped
     }
 
-    // Clamp before the collapse check: a cue that lies entirely before the
-    // video start (both ends negative) collapses to 0→0 after clamping and
-    // must be dropped, not emitted as a zero-length cue.
-    const newStart = Math.max(0, scale * timing.start + offset);
-    const newEnd = Math.max(0, scale * timing.end + offset);
+    let segScale = scale;
+    let segOffset = offset;
+    if (hasPiecewise) {
+      const seg = findSegmentForTime(timing.start, segments!);
+      segScale = seg.scale;
+      segOffset = seg.offset;
+    }
+
+    const rawEnd = segScale * timing.end + segOffset;
+    if (rawEnd <= 0) {
+      droppingCue = true;
+      pendingCueId = null;
+      continue;
+    }
+
+    const newStart = Math.max(0, segScale * timing.start + segOffset);
+    const newEnd = hasPiecewise
+      ? Math.max(0, newStart + (timing.end - timing.start) * segScale)
+      : Math.max(0, rawEnd);
     if (newEnd <= newStart) {
       // Collapsed cue: drop it and everything up to the next blank line.
       // (The popped cue id, if any, is gone with it.)

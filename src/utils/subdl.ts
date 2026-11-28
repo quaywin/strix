@@ -243,6 +243,7 @@ export async function fetchSubdlSubtitles(
     episode?: number;
     languages: string[];
     signal?: AbortSignal;
+    targetFps?: number;
   },
 ): Promise<{ ok: boolean; status: number; subtitles: SubdlSubtitle[] }> {
   if (!apiKey) return { ok: false, status: 400, subtitles: [] };
@@ -335,6 +336,7 @@ export async function fetchSubdlSubtitles(
       ),
       isFullSeason: Boolean(entry.full_season),
       format: "srt",
+      targetFps: opts.targetFps,
     });
 
     const list = grouped.get(langCode) ?? [];

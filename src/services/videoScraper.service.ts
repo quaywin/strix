@@ -3,6 +3,7 @@ import { logger } from "../logger";
 import { CinejoyExtractor } from "../scraper/extractors/CinejoyExtractor";
 import { scraperEngine, type RequestData } from "../scraper/ScraperEngine";
 import { parseEmbedVideoIdentity } from "../utils/embedSubtitles";
+import { extractMasterVideoMeta } from "../utils/hlsMedia";
 import { withTimeoutSignal } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
 import {
@@ -105,12 +106,12 @@ export class VideoScraperService {
     return subtitleService.getSubtitleDuration(subUrl);
   }
 
-  hasSubtitleSync(url: string): boolean {
-    return subtitleService.hasSubtitleSync(url);
+  hasSubtitleSync(url: string, referer?: string): boolean {
+    return subtitleService.hasSubtitleSync(url, referer);
   }
 
-  isCalibrationPending(url: string): boolean {
-    return subtitleService.isCalibrationPending(url);
+  isCalibrationPending(url: string, referer?: string): boolean {
+    return subtitleService.isCalibrationPending(url, referer);
   }
 
   getSubtitle(
@@ -334,7 +335,10 @@ export class VideoScraperService {
             {
               videoHeaders: cached.video.headers,
               videoUrl: cached.video.url,
+              videoBody: cached.video.body,
               firstPts: cached.firstPts,
+              duration: cached.duration,
+              unplayableVariantUrls: cached.unplayableVariantUrls,
             },
           );
           if (cached.video.headers?.cookie) {
@@ -500,6 +504,14 @@ export class VideoScraperService {
       }
     };
 
+    const masterMeta =
+      format === "m3u8" && payload.video.body
+        ? extractMasterVideoMeta(payload.video.body)
+        : {};
+    if (masterMeta.frameRate) {
+      payload.frameRate = masterMeta.frameRate;
+    }
+
     const discoverSubtitles = async (): Promise<void> => {
       if (vdrkProbe) {
         try {
@@ -543,6 +555,7 @@ export class VideoScraperService {
               identity,
               missing,
               signal,
+              masterMeta.frameRate ?? payload.frameRate,
             );
             if (wyzieCandidates.length > 0) {
               payload.subCandidates = [
@@ -570,6 +583,7 @@ export class VideoScraperService {
               identity,
               stillMissing,
               signal,
+              masterMeta.frameRate ?? payload.frameRate,
             );
             if (subdlCandidates.length > 0) {
               payload.subCandidates = [
@@ -685,7 +699,10 @@ export class VideoScraperService {
       subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url, {
         videoHeaders: payload.video.headers,
         videoUrl: payload.video.url,
+        videoBody: payload.video.body,
         firstPts: payload.firstPts,
+        duration: payload.duration,
+        unplayableVariantUrls: payload.unplayableVariantUrls,
       });
     }
 

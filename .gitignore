@@ -21,3 +21,6 @@ auth/*.json
 
 # Legacy single-file auth (kept for backward compatibility)
 auth.json
+
+# Downloaded runtime ML models (e.g. silero_vad.onnx)
+models/

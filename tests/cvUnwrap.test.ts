@@ -494,10 +494,11 @@ https://p19-common-sign.tiktokcdn-us.com/tiktok-obj-tx/test~tplv-tiktokx-origin.
       pixels: Uint8Array,
       width: number,
       height: number,
-      colorType: 0 | 2 | 6,
+      colorType: 0 | 2 | 4 | 6,
       rowFilters: number[] = [0, 1, 2, 3, 4],
     ): Uint8Array {
-      const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 1;
+      const bpp =
+        colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
       const stride = width * bpp;
       const filtered = new Uint8Array(height * (1 + stride));
 
@@ -923,6 +924,254 @@ https://p19-common-sign.tiktokcdn-us.com/tiktok-obj-tx/test~tplv-tiktokx-origin.
         container: "unknown",
         firstPts: null,
       });
+    });
+
+    it("unwraps TIKTIKPX gzipped MPEG-TS preceded by decoy rows (plus false marker recovery) and serves via /proxy-chunk", async () => {
+      const ts = makeTs(4);
+      const gzPayload = new Uint8Array(zlib.gzipSync(ts));
+      const width = 64;
+      const decoyRows = 4;
+      const decoyBytes = width * decoyRows * 3;
+      const totalPayload = 12 + gzPayload.length;
+      const totalRows = decoyRows + Math.ceil(totalPayload / (width * 3));
+      const pixels = new Uint8Array(width * totalRows * 3);
+
+      // Fill decoy header rows with gradient pattern + a false TIKTIKPX marker with oversized length
+      for (let i = 0; i < decoyBytes; i++) {
+        pixels[i] = (i * 13) & 0xff;
+      }
+      pixels.set(Buffer.from("TIKTIKPX"), 12);
+      new DataView(pixels.buffer).setUint32(20, 0x7fffffff);
+
+      // Real TIKTIKPX header + gzipped MPEG-TS after decoy rows
+      pixels.set(Buffer.from("TIKTIKPX"), decoyBytes);
+      new DataView(pixels.buffer).setUint32(decoyBytes + 8, gzPayload.length);
+      pixels.set(gzPayload, decoyBytes + 12);
+
+      const pngBytes = encodePng(pixels, width, totalRows, 2);
+      expect(needsUnwrap(pngBytes)).toBe(true);
+      expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+
+      const srv = Bun.serve({
+        port: 0,
+        fetch() {
+          return new Response(pngBytes as BodyInit, {
+            headers: {
+              "Content-Type": "image/png",
+              "Content-Length": pngBytes.byteLength.toString(),
+            },
+          });
+        },
+      });
+      try {
+        const chunkUrl = `http://localhost:${srv.port}/obj~tplv-tiktokx-origin.image`;
+        const res = await app.handle(
+          new Request(
+            `http://localhost/proxy-chunk/segment.ts?url=${encodeURIComponent(chunkUrl)}&unwrap=1`,
+          ),
+        );
+        expect(res.status).toBe(200);
+        expect(res.headers.get("Content-Type")).toBe("video/mp2t");
+        const body = new Uint8Array(await res.arrayBuffer());
+        expect(Buffer.from(body).equals(Buffer.from(ts))).toBe(true);
+      } finally {
+        srv.stop(true);
+      }
+    });
+
+    it("unwraps TIKTIKPX uncompressed MPEG-TS and fMP4 at a non-zero pixel offset", async () => {
+      const ts = makeTs(3);
+      const offset = 300;
+      const width = 40;
+      const height = 25;
+      const pixelsTs = new Uint8Array(width * height * 3).fill(0x11);
+      pixelsTs.set(Buffer.from("TIKTIKPX"), offset);
+      new DataView(pixelsTs.buffer).setUint32(offset + 8, ts.length);
+      pixelsTs.set(ts, offset + 12);
+      const pngTs = encodePng(pixelsTs, width, height, 2);
+
+      expect(Buffer.from(unwrapChunk(pngTs)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngTs)).equals(Buffer.from(ts))).toBe(true);
+
+      const fmp4 = makeFmp4();
+      const pixelsMp4 = new Uint8Array(20 * 20 * 3).fill(0x22);
+      pixelsMp4.set(Buffer.from("TIKTIKPX"), 96);
+      new DataView(pixelsMp4.buffer).setUint32(96 + 8, fmp4.length);
+      pixelsMp4.set(fmp4, 96 + 12);
+      const pngMp4 = encodePng(pixelsMp4, 20, 20, 2);
+
+      expect(Buffer.from(unwrapChunk(pngMp4)).equals(Buffer.from(fmp4))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngMp4)).equals(Buffer.from(fmp4))).toBe(true);
+    });
+
+    it("unwraps KWP1 preceded by decoy header rows", async () => {
+      const ts = makeTs(3);
+      const width = 32;
+      const decoyBytes = width * 2 * 3;
+      const height = 16;
+      const pixels = new Uint8Array(width * height * 3).fill(0x33);
+      pixels.set(Buffer.from("KWP1"), decoyBytes);
+      new DataView(pixels.buffer).setUint32(decoyBytes + 4, ts.length);
+      pixels.set(ts, decoyBytes + 8);
+      const pngBytes = encodePng(pixels, width, height, 2);
+
+      expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+    });
+
+    it("unwraps RGBA (colorType=6) 3-channel RGB-packed TIKTIKPX preceded by decoy rows", async () => {
+      const ts = makeTs(3);
+      const gzPayload = new Uint8Array(zlib.gzipSync(ts));
+      const decoyRgbLen = 192;
+      const rawRgb = new Uint8Array(decoyRgbLen + 12 + gzPayload.length).fill(0x44);
+      rawRgb.set(Buffer.from("TIKTIKPX"), decoyRgbLen);
+      new DataView(rawRgb.buffer).setUint32(decoyRgbLen + 8, gzPayload.length);
+      rawRgb.set(gzPayload, decoyRgbLen + 12);
+
+      const width = 20;
+      const pixelCount = Math.ceil(rawRgb.length / 3);
+      const height = Math.ceil(pixelCount / width);
+      const rgbaPixels = new Uint8Array(width * height * 4).fill(0xff);
+      for (let i = 0, p = 0; i < rawRgb.length; i += 3, p += 4) {
+        rgbaPixels[p] = rawRgb[i] ?? 0xff;
+        rgbaPixels[p + 1] = rawRgb[i + 1] ?? 0xff;
+        rgbaPixels[p + 2] = rawRgb[i + 2] ?? 0xff;
+      }
+
+      const pngBytes = encodePng(rgbaPixels, width, height, 6);
+      expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+    });
+
+    it("unwraps Grayscale+Alpha (colorType=4) PNG containing TIKTIKPX payload", async () => {
+      const ts = makeTs(3);
+      const gzPayload = new Uint8Array(zlib.gzipSync(ts));
+      const width = 24;
+      const decoyBytes = width * 2 * 2;
+      const height = Math.ceil((decoyBytes + 12 + gzPayload.length) / (width * 2));
+      const pixels = new Uint8Array(width * height * 2).fill(0x55);
+      pixels.set(Buffer.from("TIKTIKPX"), decoyBytes);
+      new DataView(pixels.buffer).setUint32(decoyBytes + 8, gzPayload.length);
+      pixels.set(gzPayload, decoyBytes + 12);
+
+      const pngBytes = encodePng(pixels, width, height, 4);
+      expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+    });
+
+    it("unwraps PNG pixels with renamed marker (NEWMRK99) + gzipped TS and 0xff trailing padding", async () => {
+      const ts = makeTs(4);
+      const gzPayload = new Uint8Array(zlib.gzipSync(ts));
+      const width = 48;
+      const decoyBytes = width * 3 * 3;
+      const height = Math.ceil((decoyBytes + 12 + gzPayload.length + 64) / (width * 3));
+      const pixels = new Uint8Array(width * height * 3).fill(0xff);
+      for (let i = 0; i < decoyBytes; i++) pixels[i] = (i * 7) & 0xff;
+      pixels.set(Buffer.from("NEWMRK99"), decoyBytes);
+      new DataView(pixels.buffer).setUint32(decoyBytes + 8, gzPayload.length);
+      pixels.set(gzPayload, decoyBytes + 12);
+
+      const pngBytes = encodePng(pixels, width, height, 2);
+      expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+    });
+
+    it("unwraps markerless bare gzipped MPEG-TS inside PNG pixels with 0x00 trailing padding", async () => {
+      const ts = makeTs(3);
+      const gzPayload = new Uint8Array(zlib.gzipSync(ts));
+      const width = 40;
+      const decoyBytes = width * 2 * 3;
+      const height = Math.ceil((decoyBytes + gzPayload.length + 64) / (width * 3));
+      const pixels = new Uint8Array(width * height * 3).fill(0x00);
+      for (let i = 0; i < decoyBytes; i++) pixels[i] = (i * 11) & 0xff;
+      pixels.set(gzPayload, decoyBytes);
+
+      const pngBytes = encodePng(pixels, width, height, 2);
+      expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+    });
+
+    it("unwraps renamed-marker zstd-compressed MPEG-TS and fMP4 inside PNG pixels", async () => {
+      const zstdFn = (zlib as unknown as { zstdCompressSync?: (b: Uint8Array) => Buffer }).zstdCompressSync;
+      if (typeof zstdFn !== "function") return;
+
+      const ts = makeTs(4);
+      const zstdTs = new Uint8Array(zstdFn(ts));
+      const width = 48;
+      const decoyBytes = width * 2 * 3;
+      const heightTs = Math.ceil((decoyBytes + 12 + zstdTs.length) / (width * 3));
+      const pixelsTs = new Uint8Array(width * heightTs * 3).fill(0xff);
+      pixelsTs.set(Buffer.from("ZSTDPX01"), decoyBytes);
+      new DataView(pixelsTs.buffer).setUint32(decoyBytes + 8, zstdTs.length);
+      pixelsTs.set(zstdTs, decoyBytes + 12);
+
+      const pngTs = encodePng(pixelsTs, width, heightTs, 2);
+      expect(Buffer.from(unwrapChunk(pngTs)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngTs)).equals(Buffer.from(ts))).toBe(true);
+
+      const fmp4 = makeFmp4();
+      const zstdMp4 = new Uint8Array(zstdFn(fmp4));
+      const heightMp4 = Math.ceil((decoyBytes + 12 + zstdMp4.length) / (width * 3));
+      const pixelsMp4 = new Uint8Array(width * heightMp4 * 3).fill(0xff);
+      pixelsMp4.set(Buffer.from("ZSTDPX01"), decoyBytes);
+      new DataView(pixelsMp4.buffer).setUint32(decoyBytes + 8, zstdMp4.length);
+      pixelsMp4.set(zstdMp4, decoyBytes + 12);
+
+      const pngMp4 = encodePng(pixelsMp4, width, heightMp4, 2);
+      expect(Buffer.from(unwrapChunk(pngMp4)).equals(Buffer.from(fmp4))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngMp4)).equals(Buffer.from(fmp4))).toBe(true);
+    });
+
+    it("unwraps renamed-marker length-framed uncompressed MPEG-TS and fMP4 inside PNG pixels", async () => {
+      const ts = makeTs(3);
+      const width = 40;
+      const decoyBytes = width * 2 * 3;
+      const heightTs = Math.ceil((decoyBytes + 12 + ts.length) / (width * 3));
+      const pixelsTs = new Uint8Array(width * heightTs * 3).fill(0x22);
+      pixelsTs.set(Buffer.from("RAWMRK01"), decoyBytes);
+      new DataView(pixelsTs.buffer).setUint32(decoyBytes + 8, ts.length);
+      pixelsTs.set(ts, decoyBytes + 12);
+
+      const pngTs = encodePng(pixelsTs, width, heightTs, 2);
+      expect(Buffer.from(unwrapChunk(pngTs)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngTs)).equals(Buffer.from(ts))).toBe(true);
+
+      const fmp4 = makeFmp4();
+      const heightMp4 = Math.ceil((decoyBytes + 12 + fmp4.length) / (width * 3));
+      const pixelsMp4 = new Uint8Array(width * heightMp4 * 3).fill(0x22);
+      pixelsMp4.set(Buffer.from("RAWMRK01"), decoyBytes);
+      new DataView(pixelsMp4.buffer).setUint32(decoyBytes + 8, fmp4.length);
+      pixelsMp4.set(fmp4, decoyBytes + 12);
+
+      const pngMp4 = encodePng(pixelsMp4, width, heightMp4, 2);
+      expect(Buffer.from(unwrapChunk(pngMp4)).equals(Buffer.from(fmp4))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngMp4)).equals(Buffer.from(fmp4))).toBe(true);
+    });
+
+    it("unwraps RGBA (colorType=6) 3-channel RGB-packed PNG with renamed marker and decoy rows", async () => {
+      const ts = makeTs(3);
+      const gzPayload = new Uint8Array(zlib.gzipSync(ts));
+      const decoyRgbLen = 192;
+      const rawRgb = new Uint8Array(decoyRgbLen + 12 + gzPayload.length + 16).fill(0xff);
+      for (let i = 0; i < decoyRgbLen; i++) rawRgb[i] = (i * 5) & 0xff;
+      rawRgb.set(Buffer.from("ANYMRK99"), decoyRgbLen);
+      new DataView(rawRgb.buffer).setUint32(decoyRgbLen + 8, gzPayload.length);
+      rawRgb.set(gzPayload, decoyRgbLen + 12);
+
+      const width = 20;
+      const pixelCount = Math.ceil(rawRgb.length / 3);
+      const height = Math.ceil(pixelCount / width);
+      const rgbaPixels = new Uint8Array(width * height * 4).fill(0xff);
+      for (let i = 0, p = 0; i < rawRgb.length; i += 3, p += 4) {
+        rgbaPixels[p] = rawRgb[i] ?? 0xff;
+        rgbaPixels[p + 1] = rawRgb[i + 1] ?? 0xff;
+        rgbaPixels[p + 2] = rawRgb[i + 2] ?? 0xff;
+      }
+
+      const pngBytes = encodePng(rgbaPixels, width, height, 6);
+      expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
     });
   });
 });

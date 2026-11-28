@@ -1,5 +1,6 @@
 import { CONFIG } from "../config";
 import { logger } from "../logger";
+import { extractAudioSpeechClusters } from "../utils/audioVad";
 import {
   buildVdrkSubtitleCandidates,
   parseEmbedVideoIdentity,
@@ -28,12 +29,18 @@ import {
   type SubtitleTrack,
 } from "../utils/subtitles";
 import {
+  alignSpeechActivity,
   alignSubtitleCues,
   applyVttTimeTransform,
+  extractCueTimings,
+  verifySpeechAlignment,
+  type AudioVerifyResult,
+  type SpeechCluster,
   type SubtitleSyncTransform,
 } from "../utils/subtitleSync";
 import { TtlCache } from "../utils/ttlCache";
 import { fetchWyzieSubtitles, wyzieToCandidates } from "../utils/wyzie";
+import { playlistHarvesterService } from "./playlistHarvester.service";
 
 const MAX_SUBTITLE_FETCH_BYTES = 10 * 1024 * 1024;
 const HLS_SYNC_SAMPLE_THRESHOLD = 80;
@@ -50,7 +57,11 @@ export function isExternalSyncUrl(url: string): boolean {
 export interface SubtitleCalibrationContext {
   videoHeaders?: Record<string, string>;
   videoUrl?: string;
+  videoBody?: string;
   firstPts?: number;
+  duration?: number;
+  unplayableVariantUrls?: Set<string>;
+  audioSyncMode?: "verify" | "fallback" | "off";
 }
 
 function isNativeSubtitleCandidate(c: RawSubtitleCandidate): boolean {
@@ -175,6 +186,14 @@ export class SubtitleService {
   private verifiedSyncedCache = new TtlCache<boolean>(
     CONFIG.SUBTITLE_CACHE_TTL_MS,
   );
+  private audioVerifyCache = new TtlCache<AudioVerifyResult>(
+    CONFIG.SUBTITLE_CACHE_TTL_MS,
+    200,
+  );
+  private audioClustersCache = new TtlCache<{
+    clusters: SpeechCluster[];
+    engine: string;
+  }>(CONFIG.SUBTITLE_CACHE_TTL_MS, 200);
   private backupUrlsMap = new TtlCache<string[]>(CONFIG.SUBTITLE_CACHE_TTL_MS);
   private langHintMap = new TtlCache<string>(CONFIG.SUBTITLE_CACHE_TTL_MS);
   private inFlightCalibrations = new Map<string, Promise<void>>();
@@ -185,6 +204,54 @@ export class SubtitleService {
   private calibrationRetryGate = new TtlCache<boolean>(5 * 60 * 1000);
   private inFlightSubtitles = new Map<string, InFlightEntry<string>>();
 
+  private syncKey(url: string, scope?: string): string {
+    return scope ? `${scope}::${url}` : url;
+  }
+
+  private getScopedSyncTransform(
+    url: string,
+    scope?: string,
+  ): SubtitleSyncTransform | undefined {
+    if (scope) {
+      const scoped = this.subtitleSyncCache.get(this.syncKey(url, scope));
+      if (scoped) return scoped;
+    }
+    return this.subtitleSyncCache.get(url);
+  }
+
+  private setScopedSyncTransform(
+    url: string,
+    transform: SubtitleSyncTransform,
+    scope?: string,
+  ): void {
+    this.syncedVttCache.delete(url);
+    this.subtitleSyncCache.set(url, transform, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    if (scope) {
+      const sk = this.syncKey(url, scope);
+      this.syncedVttCache.delete(sk);
+      this.subtitleSyncCache.set(sk, transform, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    }
+  }
+
+  private markScopedVerified(url: string, scope?: string): void {
+    this.verifiedSyncedCache.set(url, true, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    if (scope) {
+      this.verifiedSyncedCache.set(
+        this.syncKey(url, scope),
+        true,
+        CONFIG.SUBTITLE_CACHE_TTL_MS,
+      );
+    }
+  }
+
+  private isExactSyncSettled(url: string, scope?: string): boolean {
+    const key = this.syncKey(url, scope);
+    return (
+      this.subtitleSyncCache.get(key) !== undefined ||
+      this.verifiedSyncedCache.get(key) === true
+    );
+  }
+
   getSubtitleDuration(subUrl: string): number | undefined {
     const cached = this.subCache.get(subUrl);
     if (cached) {
@@ -194,18 +261,19 @@ export class SubtitleService {
     return undefined;
   }
 
-  private isSyncSettled(url: string): boolean {
-    return (
-      this.subtitleSyncCache.get(url) !== undefined ||
-      this.verifiedSyncedCache.get(url) === true
-    );
+  private isSyncSettled(url: string, scope?: string): boolean {
+    if (scope && this.isExactSyncSettled(url, scope)) return true;
+    return this.isExactSyncSettled(url);
   }
 
-  hasSubtitleSync(url: string): boolean {
-    return this.isSyncSettled(url);
+  hasSubtitleSync(url: string, scope?: string): boolean {
+    return this.isSyncSettled(url, scope);
   }
 
-  isCalibrationPending(url: string): boolean {
+  isCalibrationPending(url: string, scope?: string): boolean {
+    if (scope && this.inFlightCalibrations.has(this.syncKey(url, scope))) {
+      return true;
+    }
     return this.inFlightCalibrations.has(url);
   }
 
@@ -231,9 +299,14 @@ export class SubtitleService {
   private async waitForCalibration(
     url: string,
     signal?: AbortSignal,
+    scope?: string,
   ): Promise<void> {
-    const pending = this.inFlightCalibrations.get(url);
-    if (!pending || this.isSyncSettled(url)) return;
+    if (scope && this.isExactSyncSettled(url, scope)) return;
+    const pending =
+      (scope ? this.inFlightCalibrations.get(this.syncKey(url, scope)) : undefined) ??
+      this.inFlightCalibrations.get(url);
+    if (!pending) return;
+    if (!scope && this.isExactSyncSettled(url)) return;
     if (signal?.aborted) return;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -242,7 +315,7 @@ export class SubtitleService {
       await Promise.race([
         pending,
         new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, 2500);
+          timer = setTimeout(resolve, 3500);
           if (signal) {
             onAbort = () => resolve();
             signal.addEventListener("abort", onAbort, { once: true });
@@ -255,13 +328,14 @@ export class SubtitleService {
     }
   }
 
-  private applySyncTransform(url: string, vtt: string): string {
-    const t = this.subtitleSyncCache.get(url);
+  private applySyncTransform(url: string, vtt: string, scope?: string): string {
+    const t = this.getScopedSyncTransform(url, scope);
     if (!t) return vtt;
-    const cachedSynced = this.syncedVttCache.get(url);
+    const cacheKey = this.syncKey(url, scope);
+    const cachedSynced = this.syncedVttCache.get(cacheKey);
     if (cachedSynced) return cachedSynced;
-    const transformed = applyVttTimeTransform(vtt, t.scale, t.offset);
-    this.syncedVttCache.set(url, transformed, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    const transformed = applyVttTimeTransform(vtt, t.scale, t.offset, t.segments);
+    this.syncedVttCache.set(cacheKey, transformed, CONFIG.SUBTITLE_CACHE_TTL_MS);
     return transformed;
   }
 
@@ -308,15 +382,15 @@ export class SubtitleService {
   ): Promise<string> {
     const cached = this.subCache.get(url);
     if (cached) {
-      await this.waitForCalibration(url, signal);
-      return this.applySyncTransform(url, cached);
+      await this.waitForCalibration(url, signal, referer);
+      return this.applySyncTransform(url, cached, referer);
     }
 
     const [rawVtt] = await Promise.all([
       this.getRawSubtitle(url, referer, userAgent, signal),
-      this.waitForCalibration(url, signal),
+      this.waitForCalibration(url, signal, referer),
     ]);
-    return this.applySyncTransform(url, rawVtt);
+    return this.applySyncTransform(url, rawVtt, referer);
   }
 
   private async fetchSingleSubtitle(
@@ -622,14 +696,16 @@ export class SubtitleService {
   ): void {
     if (!CONFIG.SUBTITLE_AUTO_SYNC) return;
     if (this.calibrationRetryGate.get(cacheKey)) return;
+    const audioMode = ctx?.audioSyncMode ?? CONFIG.SUBTITLE_AUDIO_SYNC;
     const hasNativeRef = candidates.some(
       (c) => c.isRendition || isNativeSubtitleCandidate(c),
     );
     const hasPending = candidates.some(
       (c) =>
         !c.isRendition &&
-        !this.isSyncSettled(c.url) &&
-        (isExternalSyncUrl(c.url) || (hasNativeRef && isVdrkSubtitleUrl(c.url))),
+        !this.isExactSyncSettled(c.url, embedUrl) &&
+        (isExternalSyncUrl(c.url) ||
+          ((hasNativeRef || audioMode === "verify") && isVdrkSubtitleUrl(c.url))),
     );
     if (!hasPending) return;
     this.calibrationRetryGate.set(cacheKey, true);
@@ -644,11 +720,121 @@ export class SubtitleService {
     return 0;
   }
 
+  protected extractAudioClusters(
+    params: Parameters<typeof extractAudioSpeechClusters>[0],
+  ) {
+    return extractAudioSpeechClusters(params);
+  }
+
+  private async verifyReferenceAgainstAudio(
+    refUrl: string,
+    refVtt: string,
+    ctx: SubtitleCalibrationContext,
+  ): Promise<AudioVerifyResult | null> {
+    if (!ctx.videoUrl) return null;
+    const cacheKey = `${ctx.videoUrl}::${refUrl}`;
+    const cached = this.audioVerifyCache.get(cacheKey);
+    if (cached) return cached;
+
+    const extracted = await this.extractAudioClusters({
+      videoUrl: ctx.videoUrl,
+      videoBody: ctx.videoBody,
+      videoHeaders: ctx.videoHeaders,
+      firstPts: ctx.firstPts,
+      unplayableVariantUrls: ctx.unplayableVariantUrls,
+      getVariantBody: (u) => playlistHarvesterService.getVariantBody(u),
+      guideCues: extractCueTimings(refVtt),
+      mode: "verify",
+    }).catch(() => null);
+    if (!extracted) return null;
+
+    const verify = verifySpeechAlignment(extracted.clusters, refVtt, {
+      windowSec: CONFIG.SUBTITLE_SYNC_WINDOW_S,
+    });
+    this.audioVerifyCache.set(cacheKey, verify, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    logger.info(
+      `SubtitleAudioVerify (${extracted.engine}, ${extracted.playlistIsAudioOnly ? "audio-only" : "muxed"}, ${Math.round(extracted.fetchedBytes / 1024)}KB): status=${verify.status} identityMcc=${verify.identityMcc.toFixed(2)} bestMcc=${verify.bestMcc.toFixed(2)} offset=${verify.bestOffset.toFixed(2)}s scale=${verify.bestScale.toFixed(5)} for ${refUrl.slice(0, 80)}`,
+      "SubtitleSync",
+    );
+    return verify;
+  }
+
+  private async getFullAudioClusters(
+    guideVtt: string,
+    ctx: SubtitleCalibrationContext,
+  ): Promise<{ clusters: SpeechCluster[]; engine: string } | null> {
+    if (!ctx.videoUrl) return null;
+    const cached = this.audioClustersCache.get(ctx.videoUrl);
+    if (cached) return cached;
+
+    const extracted = await this.extractAudioClusters({
+      videoUrl: ctx.videoUrl,
+      videoBody: ctx.videoBody,
+      videoHeaders: ctx.videoHeaders,
+      firstPts: ctx.firstPts,
+      unplayableVariantUrls: ctx.unplayableVariantUrls,
+      getVariantBody: (u) => playlistHarvesterService.getVariantBody(u),
+      guideCues: extractCueTimings(guideVtt),
+      mode: "full",
+    }).catch(() => null);
+    if (!extracted) return null;
+
+    const entry = { clusters: extracted.clusters, engine: extracted.engine };
+    this.audioClustersCache.set(ctx.videoUrl, entry, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    logger.info(
+      `Audio-VAD extracted ${extracted.clusters.length} clusters (${extracted.engine}, ${extracted.playlistIsAudioOnly ? "audio-only" : "muxed"}, ${Math.round(extracted.fetchedBytes / 1024)}KB) for ${ctx.videoUrl.slice(0, 80)}`,
+      "SubtitleSync",
+    );
+    return entry;
+  }
+
+  private async calibrateTrackAgainstAudioClusters(
+    target: RawSubtitleCandidate,
+    clusters: SpeechCluster[],
+    engine: string,
+    scope: string,
+  ): Promise<boolean> {
+    const targetVtt = await this.getRawSubtitle(target.url).catch(() => null);
+    if (!targetVtt) return false;
+
+    const result = alignSpeechActivity(clusters, targetVtt, {
+      windowSec: CONFIG.SUBTITLE_SYNC_WINDOW_S,
+    });
+    const shortUrl = target.url.slice(0, 90);
+    if (!result.ok) {
+      if (
+        result.reason === "already_synced" ||
+        result.reason === "not_better_than_identity"
+      ) {
+        this.markScopedVerified(target.url, scope);
+      }
+      logger.info(
+        `Subtitle sync (${engine}): no transform for ${shortUrl} (${result.reason})`,
+        "SubtitleSync",
+      );
+      return false;
+    }
+
+    const t = result.transform;
+    this.setScopedSyncTransform(target.url, t, scope);
+    logger.info(
+      `Subtitle sync (${engine}): calibrated ${shortUrl} scale=${t.scale.toFixed(6)} offset=${t.offset.toFixed(2)}s mcc=${t.score.toFixed(2)} (identity ${t.identityScore.toFixed(2)})`,
+      "SubtitleSync",
+    );
+    return true;
+  }
+
   private async runSubtitleCalibration(
     candidates: RawSubtitleCandidate[],
     embedUrl: string,
     ctx?: SubtitleCalibrationContext,
   ): Promise<void> {
+    const audioMode = ctx?.audioSyncMode ?? CONFIG.SUBTITLE_AUDIO_SYNC;
+    const allowAudioVerify = audioMode === "verify" && Boolean(ctx?.videoUrl);
+    const allowAudioFallback =
+      (audioMode === "verify" || audioMode === "fallback") &&
+      Boolean(ctx?.videoUrl);
+
     const nativeRefs: RawSubtitleCandidate[] = [];
     const renditionRef = this.pickRenditionReference(
       candidates.filter((c) => c.isRendition),
@@ -664,22 +850,21 @@ export class SubtitleService {
       nativeRefs.push(nativeDirectRef);
     }
 
+    const isPending = (url: string) =>
+      !this.isExactSyncSettled(url, embedUrl) &&
+      !this.inFlightCalibrations.has(this.syncKey(url, embedUrl));
+
     const externalTargets = candidates.filter(
       (c) =>
         !c.isRendition &&
         (c.format === "srt" || c.format === "vtt") &&
         isExternalSyncUrl(c.url) &&
-        !this.isSyncSettled(c.url) &&
-        !this.inFlightCalibrations.has(c.url),
+        isPending(c.url),
     );
     const vdrkTargets =
-      nativeRefs.length > 0
+      nativeRefs.length > 0 || allowAudioVerify
         ? candidates.filter(
-            (c) =>
-              !c.isRendition &&
-              isVdrkSubtitleUrl(c.url) &&
-              !this.isSyncSettled(c.url) &&
-              !this.inFlightCalibrations.has(c.url),
+            (c) => !c.isRendition && isVdrkSubtitleUrl(c.url) && isPending(c.url),
           )
         : [];
 
@@ -698,12 +883,17 @@ export class SubtitleService {
         resolve = res;
       });
       deferreds.set(t.url, { promise, resolve });
+      this.inFlightCalibrations.set(this.syncKey(t.url, embedUrl), promise);
       this.inFlightCalibrations.set(t.url, promise);
     }
 
     const finishTarget = (url: string) => {
       const entry = deferreds.get(url);
       if (!entry) return;
+      const sk = this.syncKey(url, embedUrl);
+      if (this.inFlightCalibrations.get(sk) === entry.promise) {
+        this.inFlightCalibrations.delete(sk);
+      }
       if (this.inFlightCalibrations.get(url) === entry.promise) {
         this.inFlightCalibrations.delete(url);
       }
@@ -711,46 +901,117 @@ export class SubtitleService {
     };
 
     try {
+      // Step 1: Calibrate against native HLS renditions or in-page tracks
       for (const ref of nativeRefs) {
         for (const target of targets) {
-          if (this.isSyncSettled(target.url)) continue;
-          await this.calibrateSubtitleTrack(target, ref, ctx).catch(
+          if (this.isExactSyncSettled(target.url, embedUrl)) continue;
+          await this.calibrateSubtitleTrack(target, ref, ctx, embedUrl).catch(
             () => false,
           );
-          if (this.isSyncSettled(target.url)) {
+          if (this.isExactSyncSettled(target.url, embedUrl)) {
             finishTarget(target.url);
           }
         }
-        if (targets.every((t) => this.isSyncSettled(t.url))) {
+        if (targets.every((t) => this.isExactSyncSettled(t.url, embedUrl))) {
           return;
         }
       }
 
-      // vdrk targets never calibrate against findVdrkSyncReference
-      for (const t of targets) {
-        if (isVdrkSubtitleUrl(t.url)) {
+      // Step 2: Check vdrk reference (verified against stream audio when verify mode is active)
+      const unsettledExternal = externalTargets.filter(
+        (t) => targets.includes(t) && !this.isExactSyncSettled(t.url, embedUrl),
+      );
+      const unsettledVdrk = vdrkTargets.filter(
+        (t) => targets.includes(t) && !this.isExactSyncSettled(t.url, embedUrl),
+      );
+
+      if (nativeRefs.length > 0 && unsettledVdrk.length > 0) {
+        for (const t of unsettledVdrk) {
           finishTarget(t.url);
         }
       }
 
-      const uncalibratedExternal = externalTargets.filter(
-        (t) => targets.includes(t) && !this.isSyncSettled(t.url),
-      );
-      if (uncalibratedExternal.length === 0) return;
+      let vdrkMismatched = false;
+      const candidateVdrkEn =
+        candidates.find(
+          (c) =>
+            !c.isRendition &&
+            isVdrkSubtitleUrl(c.url) &&
+            canonicalizeLanguageCode(c.language || c.label) === "en",
+        ) ??
+        candidates.find((c) => !c.isRendition && isVdrkSubtitleUrl(c.url));
 
-      const vdrkRef = await this.findVdrkSyncReference(
-        embedUrl,
-        uncalibratedExternal,
-      );
-      if (!vdrkRef) return;
+      if (unsettledExternal.length > 0 || (allowAudioVerify && unsettledVdrk.length > 0)) {
+        const vdrkRef =
+          candidateVdrkEn ??
+          (await this.findVdrkSyncReference(embedUrl, unsettledExternal));
 
-      for (const target of uncalibratedExternal) {
-        if (!this.isSyncSettled(target.url)) {
-          await this.calibrateSubtitleTrack(target, vdrkRef, ctx).catch(
-            () => false,
-          );
+        if (vdrkRef) {
+          let vdrkAccepted = true;
+          if (allowAudioVerify && ctx) {
+            const refVtt = await this.getRawSubtitle(vdrkRef.url).catch(() => null);
+            if (refVtt) {
+              const verify = await this.verifyReferenceAgainstAudio(
+                vdrkRef.url,
+                refVtt,
+                ctx,
+              );
+              if (verify?.status === "mismatch") {
+                vdrkMismatched = true;
+                vdrkAccepted = false;
+              }
+            }
+          }
+
+          if (vdrkAccepted) {
+            for (const t of unsettledVdrk) {
+              this.markScopedVerified(t.url, embedUrl);
+              finishTarget(t.url);
+            }
+            for (const target of unsettledExternal) {
+              if (!this.isExactSyncSettled(target.url, embedUrl)) {
+                await this.calibrateSubtitleTrack(
+                  target,
+                  vdrkRef,
+                  ctx,
+                  embedUrl,
+                ).catch(() => false);
+              }
+              if (!allowAudioFallback || this.isExactSyncSettled(target.url, embedUrl)) {
+                finishTarget(target.url);
+              }
+            }
+          }
+        } else if (!allowAudioFallback) {
+          for (const t of unsettledVdrk) finishTarget(t.url);
         }
-        finishTarget(target.url);
+      }
+
+      // Step 3: Full Level 2 Audio-VAD calibration when no valid vdrk ref or vdrk mismatched audio
+      const remaining = targets.filter(
+        (t) =>
+          !this.isExactSyncSettled(t.url, embedUrl) &&
+          (vdrkMismatched || !isVdrkSubtitleUrl(t.url)),
+      );
+      if (remaining.length > 0 && allowAudioFallback && ctx) {
+        const guideTarget = remaining[0]!;
+        const guideVtt = await this.getRawSubtitle(guideTarget.url).catch(
+          () => null,
+        );
+        if (guideVtt) {
+          const audioData = await this.getFullAudioClusters(guideVtt, ctx);
+          if (audioData) {
+            for (const target of remaining) {
+              await this.calibrateTrackAgainstAudioClusters(
+                target,
+                audioData.clusters,
+                audioData.engine,
+                embedUrl,
+              ).catch(() => false);
+              finishTarget(target.url);
+            }
+          }
+        }
       }
     } finally {
       for (const url of deferreds.keys()) {
@@ -776,13 +1037,11 @@ export class SubtitleService {
     embedUrl: string,
     targets: RawSubtitleCandidate[],
   ): Promise<RawSubtitleCandidate | null> {
-    const excludeLangs = new Set(
-      targets.map((t) => (t.language || "").toLowerCase()),
+    const excludeUrls = new Set(targets.map((t) => t.url));
+    const preferred = ["en", "es", "fr", "pt", "de", "it", "ru"];
+    const candidates = buildVdrkSubtitleCandidates(embedUrl, preferred).filter(
+      (c) => !excludeUrls.has(c.url),
     );
-    const preferred = ["en", "es", "fr", "pt", "de", "it", "ru"].filter(
-      (code) => !excludeLangs.has(code),
-    );
-    const candidates = buildVdrkSubtitleCandidates(embedUrl, preferred);
     for (const candidate of candidates) {
       const cached = this.subCache.get(candidate.url);
       if (cached && cached.includes("-->")) return candidate;
@@ -813,6 +1072,7 @@ export class SubtitleService {
     target: RawSubtitleCandidate,
     ref: RawSubtitleCandidate,
     ctx?: SubtitleCalibrationContext,
+    scope?: string,
   ): Promise<boolean> {
     const [targetVtt, refResult] = await Promise.all([
       this.getRawSubtitle(target.url).catch(() => null),
@@ -820,17 +1080,66 @@ export class SubtitleService {
     ]);
     if (!targetVtt || !refResult) return false;
 
-    const result = alignSubtitleCues(refResult.vtt, targetVtt, {
+    let activeVtt = targetVtt;
+    let result = alignSubtitleCues(refResult.vtt, activeVtt, {
       windowSec: CONFIG.SUBTITLE_SYNC_WINDOW_S,
       sparseRef: refResult.sparse,
     });
+
+    // Level 1B: Promote backup candidate if primary failed alignment or looks truncated vs video duration
+    const subDuration = extractDurationFromVtt(activeVtt);
+    const looksTruncated = Boolean(
+      ctx?.duration && ctx.duration > 1800 && subDuration > 0 && subDuration < ctx.duration * 0.55,
+    );
+    const failedAlignment =
+      !result.ok &&
+      (result.reason === "low_confidence" ||
+        result.reason === "not_enough_cues" ||
+        result.reason === "no_alignment_candidate" ||
+        result.reason === "insufficient_spread");
+
+    if (looksTruncated || failedAlignment) {
+      const backups = this.backupUrlsMap.get(target.url);
+      const backupUrl = backups?.[0];
+      if (backupUrl) {
+        const langHint = this.inferLangHintFromUrl(target.url);
+        const backupVtt = await this.fetchSingleSubtitle(
+          backupUrl,
+          undefined,
+          undefined,
+          undefined,
+          langHint,
+        ).catch(() => null);
+        if (backupVtt) {
+          const backupDur = extractDurationFromVtt(backupVtt);
+          const backupRes = alignSubtitleCues(refResult.vtt, backupVtt, {
+            windowSec: CONFIG.SUBTITLE_SYNC_WINDOW_S,
+            sparseRef: refResult.sparse,
+          });
+          const backupGood =
+            backupRes.ok || backupRes.reason === "already_synced";
+          const betterDuration = !looksTruncated || backupDur > subDuration * 1.2;
+          if (backupGood && betterDuration) {
+            activeVtt = backupVtt;
+            result = backupRes;
+            this.subCache.set(target.url, backupVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+            this.syncedVttCache.delete(target.url);
+            logger.info(
+              `Subtitle backup promoted for ${target.url.slice(0, 80)} -> ${backupUrl.slice(0, 80)}`,
+              "SubtitleSync",
+            );
+          }
+        }
+      }
+    }
+
     const shortUrl = target.url.slice(0, 90);
     if (!result.ok) {
       if (
         result.reason === "already_synced" ||
         result.reason === "not_better_than_identity"
       ) {
-        this.verifiedSyncedCache.set(target.url, true, CONFIG.SUBTITLE_CACHE_TTL_MS);
+        this.markScopedVerified(target.url, scope);
       }
       const unchanged =
         result.reason === "low_confidence" ||
@@ -844,10 +1153,9 @@ export class SubtitleService {
     }
 
     const t = result.transform;
-    this.syncedVttCache.delete(target.url);
-    this.subtitleSyncCache.set(target.url, t, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    this.setScopedSyncTransform(target.url, t, scope);
     logger.info(
-      `Subtitle sync: calibrated ${shortUrl} scale=${t.scale.toFixed(6)} offset=${t.offset.toFixed(2)}s score=${(t.score * 100).toFixed(0)}% (identity ${(t.identityScore * 100).toFixed(0)}%, ${t.matched}/${t.total} cues)`,
+      `Subtitle sync: calibrated ${shortUrl} scale=${t.scale.toFixed(6)} offset=${t.offset.toFixed(2)}s${t.segments ? ` piecewise=${t.segments.length}` : ""} score=${(t.score * 100).toFixed(0)}% (identity ${(t.identityScore * 100).toFixed(0)}%, ${t.matched}/${t.total} cues)`,
       "SubtitleSync",
     );
     return true;
@@ -857,6 +1165,7 @@ export class SubtitleService {
     identity: { tmdbId: string; season?: number; episode?: number },
     missing: string[],
     signal?: AbortSignal,
+    targetFps?: number,
   ): Promise<RawSubtitleCandidate[]> {
     const apiKey = CONFIG.WYZIE_API_KEY;
     if (!apiKey) return [];
@@ -870,6 +1179,7 @@ export class SubtitleService {
       episode: identity.episode,
       languages: missing,
       signal,
+      targetFps,
     });
     const candidates = wyzieToCandidates(subtitles).slice(0, 3);
     if (candidates.length === 0) {
@@ -896,6 +1206,7 @@ export class SubtitleService {
     },
     missing: string[],
     signal?: AbortSignal,
+    targetFps?: number,
   ): Promise<RawSubtitleCandidate[]> {
     const apiKey = CONFIG.SUBDL_API_KEY;
     if (!apiKey) return [];
@@ -912,6 +1223,7 @@ export class SubtitleService {
         episode: identity.episode,
         languages: missing,
         signal,
+        targetFps,
       });
     } catch (e) {
       logger.warn(
@@ -950,13 +1262,52 @@ export class SubtitleService {
     signal?: AbortSignal,
   ): Promise<string | null> {
     if (this.vdrkMissCache.get(candidate.url)) return null;
-    const res = await fetch(candidate.url, {
-      signal: withTimeoutSignal(8000, signal),
-    });
-    if (!res.ok) {
+
+    let res: Response | null = null;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted) {
+        throw new DOMException("The operation was aborted", "AbortError");
+      }
+      try {
+        res = await fetch(candidate.url, {
+          signal: withTimeoutSignal(8000, signal),
+        });
+        if (
+          (res.status === 429 || res.status >= 500) &&
+          attempt === 0 &&
+          !signal?.aborted
+        ) {
+          res.body?.cancel().catch(() => {});
+          await Bun.sleep(400);
+          continue;
+        }
+        break;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        lastErr = err;
+        if (attempt === 0) {
+          await Bun.sleep(400);
+        }
+      }
+    }
+
+    if (!res) {
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error("Upstream vdrk fetch failed");
+    }
+
+    if (res.status === 404 || res.status === 410) {
+      res.body?.cancel().catch(() => {});
       this.vdrkMissCache.set(candidate.url, true);
       return null;
     }
+    if (!res.ok) {
+      res.body?.cancel().catch(() => {});
+      throw new Error(`Upstream vdrk transient HTTP ${res.status}`);
+    }
+
     const rawBytes = await readBoundedSubtitleBytes(res);
     const vtt = srtToVtt(decodeSubtitleBuffer(rawBytes, candidate.language));
     if (!vtt.includes("-->")) {

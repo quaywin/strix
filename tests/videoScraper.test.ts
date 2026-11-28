@@ -1215,25 +1215,37 @@ describe("/scrape-video Endpoint", () => {
     }
   });
 
-  it("claims only a single PTS GET probe across concurrent top-2 variants and skips disguised images", async () => {
-    const pkt = new Uint8Array(188).fill(0xff);
-    const pts = 270000;
-    pkt[0] = 0x47;
-    pkt[1] = 0x41;
-    pkt[2] = 0x00;
-    pkt[3] = 0x10;
-    pkt[4] = 0x00;
-    pkt[5] = 0x00;
-    pkt[6] = 0x01;
-    pkt[7] = 0xe0;
-    pkt[10] = 0x80;
-    pkt[11] = 0x80;
-    pkt[12] = 0x05;
-    pkt[13] = 0x21 | ((Math.floor(pts / 0x40000000) & 0x07) << 1);
-    pkt[14] = Math.floor(pts / 0x400000) & 0xff;
-    pkt[15] = ((Math.floor(pts / 0x8000) & 0x7f) << 1) | 0x01;
-    pkt[16] = Math.floor(pts / 0x80) & 0xff;
-    pkt[17] = ((pts & 0x7f) << 1) | 0x01;
+  it("claims only a single PTS GET probe across concurrent top-2 variants and extracts PTS from disguised padded images", async () => {
+    const buildPktWithPts = (pts: number): Uint8Array => {
+      const p = new Uint8Array(188).fill(0xff);
+      p[0] = 0x47;
+      p[1] = 0x41;
+      p[2] = 0x00;
+      p[3] = 0x10;
+      p[4] = 0x00;
+      p[5] = 0x00;
+      p[6] = 0x01;
+      p[7] = 0xe0;
+      p[10] = 0x80;
+      p[11] = 0x80;
+      p[12] = 0x05;
+      p[13] = 0x21 | ((Math.floor(pts / 0x40000000) & 0x07) << 1);
+      p[14] = Math.floor(pts / 0x400000) & 0xff;
+      p[15] = ((Math.floor(pts / 0x8000) & 0x7f) << 1) | 0x01;
+      p[16] = Math.floor(pts / 0x80) & 0xff;
+      p[17] = ((pts & 0x7f) << 1) | 0x01;
+      return p;
+    };
+    const pkt = buildPktWithPts(270000);
+    // 70-byte fake PNG header + 2 MPEG-TS packets with PTS=9090 (TikTok CDN pattern)
+    const disguisedBytes = new Uint8Array(
+      Buffer.concat([
+        Buffer.from("89504e470d0a1a0a", "hex"),
+        new Uint8Array(62).fill(0x00),
+        buildPktWithPts(9090),
+        buildPktWithPts(9090),
+      ]),
+    );
 
     let tsGetCount = 0;
     let pngGetCount = 0;
@@ -1264,7 +1276,12 @@ describe("/scrape-video Endpoint", () => {
           return new Response("#EXTM3U\n#EXTINF:6.0,\n/seg-0.png\n");
         }
         if (p === "/seg-0.png") {
-          if (req.method === "GET") pngGetCount++;
+          if (req.method === "GET") {
+            pngGetCount++;
+            return new Response(disguisedBytes as BodyInit, {
+              headers: { "Content-Type": "image/png" },
+            });
+          }
           return new Response(null, { status: 200 });
         }
         return new Response("not found", { status: 404 });
@@ -1291,8 +1308,8 @@ describe("/scrape-video Endpoint", () => {
         video: { url: `http://localhost:${srv.port}/disguised.m3u8`, format: "m3u8", headers: {} },
       };
       await harvester.harvestVariantPlaylists(disguisedPayload, undefined, { probePts: true });
-      expect(disguisedPayload.firstPts).toBeUndefined();
-      expect(pngGetCount).toBe(0);
+      expect(disguisedPayload.firstPts).toBe(9090);
+      expect(pngGetCount).toBe(1);
     } finally {
       srv.stop(true);
     }
@@ -1467,7 +1484,8 @@ describe("/scrape-video Endpoint", () => {
       const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
       const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
       const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
-      return `${h}:${m}:${s}.000`;
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s}.${ms}`;
     };
 
     const cdn = Bun.serve({
@@ -1565,7 +1583,8 @@ describe("/scrape-video Endpoint", () => {
       const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
       const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
       const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
-      return `${h}:${m}:${s}.000`;
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s}.${ms}`;
     };
     const cues = Array.from({ length: 40 }, (_, i) => [15 + i * 20 + (i % 3) * 2, 17 + i * 20 + (i % 3) * 2] as const);
     const refBody = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s)} --> ${fmt(e)}\nRef ${i}`).join("\n\n")}\n`;
@@ -1631,6 +1650,92 @@ describe("/scrape-video Endpoint", () => {
     } finally {
       globalThis.fetch = realFetch;
       srv.stop(true);
+    }
+  });
+
+  it("retries transient vdrk 521/522 without poisoning cache and uses vdrk English reference even when Wyzie provides English too", async () => {
+    const svc = new SubtitleService();
+    const fmt = (sec: number) => {
+      const totalMs = Math.round(sec * 1000);
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s}.${ms}`;
+    };
+    const cues = Array.from({ length: 40 }, (_, i) => [60 + i * 25 + (i % 3) * 2, 62 + i * 25 + (i % 3) * 2] as const);
+    // Reference on vdrk sits +10.4s later than Wyzie releases
+    const vdrkEnBody = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s + 10.4)} --> ${fmt(e + 10.4)}\nRef ${i}`).join("\n\n")}\n`;
+    const wyzieBody = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s)} --> ${fmt(e)}\nCue ${i}`).join("\n\n")}\n`;
+
+    let vdrkEnAttempts = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === "https://cache.vdrk.site/v2/movie/687163/English.vtt") {
+        vdrkEnAttempts++;
+        // First two calls (probe + retry or initial transient 521) return 521, then succeed!
+        if (vdrkEnAttempts === 1) {
+          return Promise.resolve(new Response("Origin down", { status: 521 }));
+        }
+        return Promise.resolve(new Response(vdrkEnBody, { status: 200 }));
+      }
+      if (u.startsWith("https://cache.vdrk.site/")) {
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      if (u.startsWith("https://sub.wyzie.io/")) {
+        return Promise.resolve(new Response(wyzieBody, { status: 200 }));
+      }
+      return Promise.resolve(new Response("Not Found", { status: 404 }));
+    }) as typeof fetch;
+
+    try {
+      // Transient 521 on attempt 1 retries internally and succeeds on attempt 2, not poisoning vdrkProbeCache
+      const probed = await svc.probeVdrkSubtitleCache("https://vidnest.fun/movie/687163", undefined, ["en"]);
+      expect(vdrkEnAttempts).toBe(2);
+      expect(probed.map((c) => c.language)).toEqual(["en"]);
+
+      // Now simulate fresh service where probe failed on 521 twice -> must NOT cache empty miss for 15m,
+      // and calibrateWyzieSubtitles with BOTH Wyzie vi AND Wyzie en must still probe vdrk/English.vtt!
+      const svc2 = new SubtitleService();
+      vdrkEnAttempts = 0;
+      globalThis.fetch = ((input: RequestInfo | URL) => {
+        const u = typeof input === "string" ? input : input.toString();
+        if (u === "https://cache.vdrk.site/v2/movie/687163/English.vtt") {
+          vdrkEnAttempts++;
+          if (vdrkEnAttempts <= 2) {
+            return Promise.resolve(new Response("Timeout", { status: 522 }));
+          }
+          return Promise.resolve(new Response(vdrkEnBody, { status: 200 }));
+        }
+        if (u.startsWith("https://cache.vdrk.site/")) {
+          return Promise.resolve(new Response("Not Found", { status: 404 }));
+        }
+        if (u.startsWith("https://sub.wyzie.io/")) {
+          return Promise.resolve(new Response(wyzieBody, { status: 200 }));
+        }
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }) as typeof fetch;
+
+      const failedProbe = await svc2.probeVdrkSubtitleCache("https://vidnest.fun/movie/687163", undefined, ["vi", "en"]);
+      expect(failedProbe).toEqual([]);
+
+      const wyzieVi = "https://sub.wyzie.io/c/vi.srt";
+      const wyzieEn = "https://sub.wyzie.io/c/en.srt";
+      svc2.calibrateWyzieSubtitles(
+        [
+          { url: wyzieVi, language: "vi", format: "srt" },
+          { url: wyzieEn, language: "en", format: "srt" },
+        ],
+        "https://vidnest.fun/movie/687163",
+      );
+
+      const calibratedVi = await svc2.getSubtitle(wyzieVi);
+      expect(svc2.hasSubtitleSync(wyzieVi)).toBe(true);
+      // Cue 0 shifted from 60s (00:01:00.000) forward by +10.4s -> 00:01:10.400
+      expect(calibratedVi).toContain("00:01:10.400 --> 00:01:12.400");
+    } finally {
+      globalThis.fetch = realFetch;
     }
   });
 });

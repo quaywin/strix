@@ -1,9 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { secondsToVttTimestamp } from "../src/utils/subtitles";
 import {
+  alignSpeechActivity,
   alignSubtitleCues,
   applyVttTimeTransform,
   extractCueTimings,
+  verifySpeechAlignment,
+  type SpeechCluster,
 } from "../src/utils/subtitleSync";
 
 /** Builds a minimal WebVTT document from [start, end] cue pairs. */
@@ -395,5 +398,174 @@ describe("alignSubtitleCues sparseRef mode", () => {
       }),
     );
     expect(alignSubtitleCues(syncedSparse, randomFull, { sparseRef: true }).ok).toBe(false);
+  });
+});
+
+describe("piecewise local cut-shift refinement", () => {
+  it("corrects opening head shift, mid-movie +15s cut jump, half-synced jump, and leaves uniform linear tracks untouched", () => {
+    const refOnsets = dialogueOnsets(25, 2200, 140, 202);
+    const refDoc = vtt(refOnsets.map((t) => [t, t + 2]));
+
+    // (d) Uniform linear track (+6.5s): no piecewise segments
+    const uniformTarget = vtt(refOnsets.map((t) => [t + 6.5, t + 8.5]));
+    const uniformRes = alignSubtitleCues(refDoc, uniformTarget);
+    expect(uniformRes.ok).toBe(true);
+    if (uniformRes.ok) {
+      expect(uniformRes.transform.segments).toBeUndefined();
+      expect(uniformRes.transform.offset).toBeCloseTo(-6.5, 1);
+    }
+
+    // (a) Opening shift: first ~4.5 min need -1.2s (ref = target - 1.2), rest need +10.4s (ref = target + 10.4)
+    const openingShiftTarget = vtt(
+      refOnsets.map((t) => {
+        const shift = t < 290 ? t + 1.2 : t - 10.4;
+        return [shift, shift + 2];
+      }),
+    );
+    const openRes = alignSubtitleCues(refDoc, openingShiftTarget);
+    expect(openRes.ok).toBe(true);
+    if (!openRes.ok) return;
+    expect(openRes.transform.offset).toBeCloseTo(10.4, 0);
+    expect(openRes.transform.segments?.length).toBeGreaterThanOrEqual(2);
+    const openApplied = applyVttTimeTransform(
+      openingShiftTarget,
+      openRes.transform.scale,
+      openRes.transform.offset,
+      openRes.transform.segments,
+    );
+    const openCues = extractCueTimings(openApplied);
+    expect(openCues[0]!.start).toBeCloseTo(refOnsets[0]!, 0);
+    expect(openCues[openCues.length - 1]!.start).toBeCloseTo(
+      refOnsets[refOnsets.length - 1]!,
+      0,
+    );
+
+    // (b) Mid-movie +15s cut jump after t=1000 (ref = target - 3 before 1000, ref = target + 12 after 1000)
+    const midJumpTarget = vtt(
+      refOnsets.map((t) => {
+        const src = t < 1000 ? t + 3.0 : t - 12.0;
+        return [src, src + 2];
+      }),
+    );
+    const midRes = alignSubtitleCues(refDoc, midJumpTarget);
+    expect(midRes.ok).toBe(true);
+    if (!midRes.ok) return;
+    expect(midRes.transform.segments?.length).toBeGreaterThanOrEqual(2);
+    const midApplied = extractCueTimings(
+      applyVttTimeTransform(
+        midJumpTarget,
+        midRes.transform.scale,
+        midRes.transform.offset,
+        midRes.transform.segments,
+      ),
+    );
+    expect(midApplied[0]!.start).toBeCloseTo(refOnsets[0]!, 0);
+    expect(midApplied[midApplied.length - 1]!.start).toBeCloseTo(
+      refOnsets[refOnsets.length - 1]!,
+      0,
+    );
+
+    // (c) First half already synced (0s), second half shifted (+12s jump -> ref = target + 12)
+    const halfJumpTarget = vtt(
+      refOnsets.map((t) => {
+        const src = t < 1000 ? t : t - 12.0;
+        return [src, src + 2];
+      }),
+    );
+    const halfRes = alignSubtitleCues(refDoc, halfJumpTarget);
+    expect(halfRes.ok).toBe(true);
+    if (!halfRes.ok) return;
+    expect(halfRes.transform.segments?.length).toBeGreaterThanOrEqual(2);
+    const halfApplied = extractCueTimings(
+      applyVttTimeTransform(
+        halfJumpTarget,
+        halfRes.transform.scale,
+        halfRes.transform.offset,
+        halfRes.transform.segments,
+      ),
+    );
+    expect(halfApplied[0]!.start).toBeCloseTo(refOnsets[0]!, 0);
+    expect(halfApplied[halfApplied.length - 1]!.start).toBeCloseTo(
+      refOnsets[refOnsets.length - 1]!,
+      0,
+    );
+  });
+});
+
+describe("Level 2 speech-activity MCC alignment & verifySpeechAlignment", () => {
+  const movieOnsets = dialogueOnsets(60, 5400, 180, 303);
+  const clusters: SpeechCluster[] = [400, 1200, 2400, 3600, 4600].map((w0) => ({
+    windowStart: w0,
+    windowEnd: w0 + 120,
+    segments: movieOnsets
+      .filter((t) => t + 2 > w0 && t < w0 + 120)
+      .map((t) => ({
+        start: Math.max(w0, t),
+        end: Math.min(w0 + 120, t + 2),
+      })),
+  }));
+
+  it("recovers constant offset (+10.4s) and FPS drift (23.976->24.000) from sparse speech clusters", () => {
+    const shiftedVtt = vtt(movieOnsets.map((t) => [t - 10.4, t - 8.4]));
+    const shiftRes = alignSpeechActivity(clusters, shiftedVtt, { windowSec: 180 });
+    expect(shiftRes.ok).toBe(true);
+    if (!shiftRes.ok) return;
+    expect(shiftRes.transform.scale).toBeCloseTo(1.0, 2);
+    expect(shiftRes.transform.offset).toBeCloseTo(10.4, 0);
+    expect(shiftRes.transform.score).toBeGreaterThan(0.5);
+
+    const fpsRatio = 23.976 / 24; // target is 23.976fps relative to 24fps audio (t_sub = t_audio * 0.999 + offset)
+    const driftedVtt = vtt(
+      movieOnsets.map((t) => [t * fpsRatio - 4.0, t * fpsRatio - 2.0]),
+    );
+    const driftRes = alignSpeechActivity(clusters, driftedVtt, { windowSec: 180 });
+    expect(driftRes.ok).toBe(true);
+    if (!driftRes.ok) return;
+    expect(driftRes.transform.scale).toBeCloseTo(24 / 23.976, 3);
+    expect(driftRes.transform.offset).toBeCloseTo(4.0, 0);
+  });
+
+  it("leaves already-synced tracks alone and rejects silent/random inputs", () => {
+    const inSyncVtt = vtt(movieOnsets.map((t) => [t, t + 2]));
+    const syncCheck = alignSpeechActivity(clusters, inSyncVtt);
+    expect(syncCheck.ok).toBe(false);
+    if (!syncCheck.ok) {
+      expect(["already_synced", "not_better_than_identity"]).toContain(
+        syncCheck.reason,
+      );
+    }
+
+    const silentClusters: SpeechCluster[] = [
+      { windowStart: 400, windowEnd: 460, segments: [] },
+    ];
+    expect(alignSpeechActivity(silentClusters, inSyncVtt).ok).toBe(false);
+
+    const rand = rng(909);
+    const randomVtt = vtt(
+      Array.from({ length: 180 }, (_, i) => {
+        const s = 40 + i * 29 + rand() * 5;
+        return [s, s + 2] as [number, number];
+      }),
+    );
+    expect(alignSpeechActivity(clusters, randomVtt).ok).toBe(false);
+  });
+
+  it("verifySpeechAlignment distinguishes matching ref vs 10s-mismatched ref vs silence", () => {
+    const twoClusters = clusters.slice(0, 2);
+    const matchedVtt = vtt(movieOnsets.map((t) => [t, t + 2]));
+    const mismatchedVtt = vtt(movieOnsets.map((t) => [t + 10.0, t + 12.0]));
+
+    const vOk = verifySpeechAlignment(twoClusters, matchedVtt);
+    expect(vOk.status).toBe("verified");
+
+    const vBad = verifySpeechAlignment(twoClusters, mismatchedVtt);
+    expect(vBad.status).toBe("mismatch");
+    expect(vBad.bestOffset).toBeCloseTo(-10.0, 0);
+
+    const vSilent = verifySpeechAlignment(
+      [{ windowStart: 400, windowEnd: 460, segments: [] }],
+      matchedVtt,
+    );
+    expect(vSilent.status).toBe("inconclusive");
   });
 });

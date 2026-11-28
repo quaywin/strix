@@ -265,6 +265,21 @@ export interface SubtitleQualityInput {
   isExactEpisode?: boolean;
   isFullSeason?: boolean;
   format?: string;
+  targetFps?: number;
+}
+
+/**
+ * Extracts explicit video frame-rate hints (23.976, 24, 25, 29.97, 30) from a
+ * subtitle release name so candidate ranking can match the stream's FRAME-RATE.
+ */
+export function extractReleaseFpsHint(release: string): number | null {
+  if (!release) return null;
+  if (/\b23[.,]976\b|\b23[.,]98\b|\b23976\b/i.test(release)) return 23.976;
+  if (/\b29[.,]97(?:0)?\s*(?:fps)?\b/i.test(release)) return 29.97;
+  if (/\b24(?:[.,]000?)?\s*fps\b|\b24[.,]000\b/i.test(release)) return 24;
+  if (/\b25(?:[.,]000?)?\s*fps\b|\b25[.,]000\b|\bpal\b/i.test(release)) return 25;
+  if (/\b30(?:[.,]000?)?\s*fps\b|\b30[.,]000\b/i.test(release)) return 30;
+  return null;
 }
 
 /**
@@ -295,6 +310,19 @@ export function scoreSubtitleRelease(info: SubtitleQualityInput): number {
 
     if (/\b(2160p|1080p|720p)\b/i.test(rel)) {
       score += 5;
+    }
+
+    if (info.targetFps && info.targetFps > 0) {
+      const relFps = extractReleaseFpsHint(rel);
+      if (relFps !== null) {
+        const normTarget =
+          Math.abs(info.targetFps - 23.976) < 0.015 ? 23.976 : info.targetFps;
+        if (Math.abs(relFps - normTarget) <= 0.015) {
+          score += 20;
+        } else {
+          score -= 20;
+        }
+      }
     }
 
     if (
