@@ -15,8 +15,10 @@ import {
   subdlToCandidates,
 } from "../utils/subdl";
 import {
+  canonicalizeLanguageCode,
   decodeSubtitleBuffer,
   extractDurationFromVtt,
+  isVdrkSubtitleUrl,
   isWyzieSubtitleUrl,
   maybeFixMojibake,
   mergeHlsVttSegments,
@@ -43,6 +45,52 @@ function candidateLangTag(c: RawSubtitleCandidate): string {
 
 export function isExternalSyncUrl(url: string): boolean {
   return isWyzieSubtitleUrl(url) || isSubdlSubtitleUrl(url);
+}
+
+export interface SubtitleCalibrationContext {
+  videoHeaders?: Record<string, string>;
+  videoUrl?: string;
+  firstPts?: number;
+}
+
+function isNativeSubtitleCandidate(c: RawSubtitleCandidate): boolean {
+  return (
+    !c.isRendition &&
+    !isWyzieSubtitleUrl(c.url) &&
+    !isSubdlSubtitleUrl(c.url) &&
+    !isVdrkSubtitleUrl(c.url)
+  );
+}
+
+function countVttCues(vtt: string): number {
+  if (!vtt || /^\s*<(?:!doctype|html)\b/i.test(vtt)) return 0;
+  let count = 0;
+  for (const line of vtt.split("\n")) {
+    if (line.includes("-->")) count++;
+  }
+  return count;
+}
+
+function buildRefHeaders(ctx?: SubtitleCalibrationContext): Record<string, string> {
+  const out: Record<string, string> = {
+    "user-agent": DEFAULT_USER_AGENT,
+  };
+  for (const [k, v] of Object.entries(ctx?.videoHeaders || {})) {
+    const lower = k.toLowerCase();
+    if (
+      (lower === "referer" ||
+        lower === "origin" ||
+        lower === "cookie" ||
+        lower === "user-agent") &&
+      v
+    ) {
+      out[lower] = v;
+    }
+  }
+  if (!out["referer"] && ctx?.videoUrl) {
+    out["referer"] = ctx.videoUrl;
+  }
+  return out;
 }
 
 async function readBoundedSubtitleBytes(
@@ -118,10 +166,18 @@ export function selectHlsSyncSampleUrls(segmentUrls: string[]): string[] {
 export class SubtitleService {
   private subCache = new TtlCache<string>(CONFIG.SUBTITLE_CACHE_TTL_MS);
   private syncedVttCache = new TtlCache<string>(CONFIG.SUBTITLE_CACHE_TTL_MS);
-  private syncRefCache = new TtlCache<string>(CONFIG.SUBTITLE_CACHE_TTL_MS);
+  private syncRefCache = new TtlCache<{ vtt: string; sparse: boolean }>(
+    CONFIG.SUBTITLE_CACHE_TTL_MS,
+  );
   private subtitleSyncCache = new TtlCache<SubtitleSyncTransform>(
     CONFIG.SUBTITLE_CACHE_TTL_MS,
   );
+  private verifiedSyncedCache = new TtlCache<boolean>(
+    CONFIG.SUBTITLE_CACHE_TTL_MS,
+  );
+  private backupUrlsMap = new TtlCache<string[]>(CONFIG.SUBTITLE_CACHE_TTL_MS);
+  private langHintMap = new TtlCache<string>(CONFIG.SUBTITLE_CACHE_TTL_MS);
+  private inFlightCalibrations = new Map<string, Promise<void>>();
   private wyzieMissCache = new TtlCache<boolean>(15 * 60 * 1000);
   private subdlMissCache = new TtlCache<boolean>(15 * 60 * 1000);
   private vdrkProbeCache = new TtlCache<RawSubtitleCandidate[]>(15 * 60 * 1000);
@@ -138,8 +194,65 @@ export class SubtitleService {
     return undefined;
   }
 
+  private isSyncSettled(url: string): boolean {
+    return (
+      this.subtitleSyncCache.get(url) !== undefined ||
+      this.verifiedSyncedCache.get(url) === true
+    );
+  }
+
   hasSubtitleSync(url: string): boolean {
-    return this.subtitleSyncCache.get(url) !== undefined;
+    return this.isSyncSettled(url);
+  }
+
+  isCalibrationPending(url: string): boolean {
+    return this.inFlightCalibrations.has(url);
+  }
+
+  private registerCandidateMetadata(candidates: RawSubtitleCandidate[]): void {
+    for (const c of candidates) {
+      if (!c.url) continue;
+      if (c.language) {
+        this.langHintMap.set(c.url, c.language);
+      }
+      if (c.backupUrls && c.backupUrls.length > 0) {
+        this.backupUrlsMap.set(c.url, c.backupUrls);
+      }
+    }
+  }
+
+  private inferLangHintFromUrl(url: string): string | undefined {
+    const mapped = this.langHintMap.get(url);
+    if (mapped) return mapped;
+    if (/vietnamese|[/_.-]vi(?:[._/?&-]|$)/i.test(url)) return "vi";
+    return undefined;
+  }
+
+  private async waitForCalibration(
+    url: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const pending = this.inFlightCalibrations.get(url);
+    if (!pending || this.isSyncSettled(url)) return;
+    if (signal?.aborted) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        pending,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 2500);
+          if (signal) {
+            onAbort = () => resolve();
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   private applySyncTransform(url: string, vtt: string): string {
@@ -158,6 +271,7 @@ export class SubtitleService {
     pageUrl?: string,
   ): SubtitleTrack[] {
     try {
+      this.registerCandidateMetadata(candidates);
       return normalizeSubtitleTracks(candidates, requestOrigin, pageUrl);
     } catch (err) {
       logger.warn(
@@ -168,6 +282,24 @@ export class SubtitleService {
     }
   }
 
+  private async getRawSubtitle(
+    url: string,
+    referer?: string,
+    userAgent?: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const cached = this.subCache.get(url);
+    if (cached) return cached;
+
+    return runCoalesced(
+      this.inFlightSubtitles,
+      url,
+      (fetchSignal) =>
+        this.fetchAndCacheSubtitle(url, referer, userAgent, fetchSignal),
+      signal,
+    );
+  }
+
   async getSubtitle(
     url: string,
     referer?: string,
@@ -176,24 +308,23 @@ export class SubtitleService {
   ): Promise<string> {
     const cached = this.subCache.get(url);
     if (cached) {
+      await this.waitForCalibration(url, signal);
       return this.applySyncTransform(url, cached);
     }
 
-    const rawVtt = await runCoalesced(
-      this.inFlightSubtitles,
-      url,
-      (fetchSignal) =>
-        this.fetchAndCacheSubtitle(url, referer, userAgent, fetchSignal),
-      signal,
-    );
+    const [rawVtt] = await Promise.all([
+      this.getRawSubtitle(url, referer, userAgent, signal),
+      this.waitForCalibration(url, signal),
+    ]);
     return this.applySyncTransform(url, rawVtt);
   }
 
-  private async fetchAndCacheSubtitle(
+  private async fetchSingleSubtitle(
     url: string,
     referer?: string,
     userAgent?: string,
     signal?: AbortSignal,
+    langHint?: string,
   ): Promise<string> {
     const headers: Record<string, string> = {
       "user-agent": userAgent || DEFAULT_USER_AGENT,
@@ -225,13 +356,11 @@ export class SubtitleService {
         if (epStr) targetEp = parseInt(epStr, 10);
       } catch {}
 
-      const srtText = extractSubtitleFromZip(buf, targetEp);
+      const srtText = extractSubtitleFromZip(buf, targetEp, langHint);
       if (!srtText) {
         throw new Error("No subtitle found in Subdl zip archive");
       }
-      const vttText = srtToVtt(maybeFixMojibake(srtText));
-      this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
-      return vttText;
+      return srtToVtt(maybeFixMojibake(srtText));
     }
 
     const res = await smartFetch(url, {
@@ -253,18 +382,97 @@ export class SubtitleService {
         });
         if (retryRes.ok) {
           const rawBytes = await readBoundedSubtitleBytes(retryRes);
-          const vttText = await toVtt(decodeSubtitleBuffer(rawBytes));
-          this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
-          return vttText;
+          return toVtt(decodeSubtitleBuffer(rawBytes, langHint));
         }
       }
       throw new Error(`Failed to fetch subtitle: HTTP ${res.status}`);
     }
 
     const rawBytes = await readBoundedSubtitleBytes(res);
-    const vttText = await toVtt(decodeSubtitleBuffer(rawBytes));
-    this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
-    return vttText;
+    return toVtt(decodeSubtitleBuffer(rawBytes, langHint));
+  }
+
+  private async fetchAndCacheSubtitle(
+    url: string,
+    referer?: string,
+    userAgent?: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const langHint = this.inferLangHintFromUrl(url);
+    const backups = this.backupUrlsMap.get(url) || [];
+
+    if (backups.length === 0) {
+      const vttText = await this.fetchSingleSubtitle(
+        url,
+        referer,
+        userAgent,
+        signal,
+        langHint,
+      );
+      this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      return vttText;
+    }
+
+    let bestVtt: string | null = null;
+    let bestCues = -1;
+    let primaryError: unknown = null;
+
+    try {
+      const vttText = await this.fetchSingleSubtitle(
+        url,
+        referer,
+        userAgent,
+        signal,
+        langHint,
+      );
+      const cues = countVttCues(vttText);
+      if (cues >= 5) {
+        this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
+        return vttText;
+      }
+      bestVtt = vttText;
+      bestCues = cues;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      primaryError = err;
+    }
+
+    for (const backupUrl of backups) {
+      if (signal?.aborted) break;
+      try {
+        const bVtt = await this.fetchSingleSubtitle(
+          backupUrl,
+          referer,
+          userAgent,
+          signal,
+          langHint,
+        );
+        const cues = countVttCues(bVtt);
+        if (cues >= 5) {
+          logger.info(
+            `Subtitle fallback succeeded (${cues} cues) from backup ${backupUrl.slice(0, 80)}`,
+            "SubtitleService",
+          );
+          this.subCache.set(url, bVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+          return bVtt;
+        }
+        if (cues > bestCues) {
+          bestVtt = bVtt;
+          bestCues = cues;
+        }
+      } catch (err) {
+        if (signal?.aborted) throw err;
+      }
+    }
+
+    if (bestVtt !== null && bestCues >= 1) {
+      this.subCache.set(url, bestVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      return bestVtt;
+    }
+    if (primaryError !== null) {
+      throw primaryError;
+    }
+    throw new Error("All subtitle candidates yielded invalid or empty WebVTT");
   }
 
   private async mergeRenditionToVtt(
@@ -273,6 +481,7 @@ export class SubtitleService {
     headers: Record<string, string>,
     signal?: AbortSignal,
     sampleForSyncOnly: boolean = false,
+    mergeOptions?: { baseOffsetSec?: number; rebaseToZero?: boolean },
   ): Promise<string> {
     const allSegmentUrls: string[] = [];
     for (const line of playlistText.split(/\r?\n/)) {
@@ -305,31 +514,40 @@ export class SubtitleService {
         }),
       ),
     );
-    return mergeHlsVttSegments(texts);
+    return mergeHlsVttSegments(texts, mergeOptions);
   }
 
   /**
-   * Fetches an HLS subtitle rendition specifically as an alignment reference.
-   * For large playlists (>80 segments), samples 60 evenly distributed segments
-   * into `syncRefCache` without polluting `subCache` (so playback always gets full VTT).
+   * Fetches a native or HLS subtitle track as an alignment reference, rebasing
+   * HLS MPEGTS timestamps back to zero-based movie time so calibration never
+   * double-counts firstPts. For >80 segments, samples 60 distributed segments.
    */
   private async getReferenceSubtitleForSync(
     ref: RawSubtitleCandidate,
     signal?: AbortSignal,
-  ): Promise<string | null> {
+    ctx?: SubtitleCalibrationContext,
+  ): Promise<{ vtt: string; sparse: boolean } | null> {
+    const headers = buildRefHeaders(ctx);
     if (!ref.isRendition) {
-      return this.getSubtitle(ref.url, undefined, undefined, signal).catch(
-        () => null,
-      );
+      const vtt = await this.getRawSubtitle(
+        ref.url,
+        headers["referer"],
+        headers["user-agent"],
+        signal,
+      ).catch(() => null);
+      return vtt ? { vtt, sparse: false } : null;
     }
-    const fullCached = this.subCache.get(ref.url);
-    if (fullCached) return fullCached;
-    const refCached = this.syncRefCache.get(ref.url);
+
+    const baseOffsetSec =
+      ctx?.firstPts !== undefined &&
+      Number.isFinite(ctx.firstPts) &&
+      ctx.firstPts >= 0
+        ? ctx.firstPts / 90000
+        : undefined;
+    const syncRefKey = `${ref.url}|pts=${ctx?.firstPts ?? "auto"}`;
+    const refCached = this.syncRefCache.get(syncRefKey);
     if (refCached) return refCached;
 
-    const headers: Record<string, string> = {
-      "user-agent": DEFAULT_USER_AGENT,
-    };
     const res = await smartFetch(ref.url, {
       headers,
       signal: withTimeoutSignal(15000, signal),
@@ -339,8 +557,9 @@ export class SubtitleService {
     const rawText = decodeSubtitleBuffer(await readBoundedSubtitleBytes(res));
     if (!rawText.trimStart().startsWith("#EXTM3U")) {
       const vtt = srtToVtt(maybeFixMojibake(rawText));
-      this.subCache.set(ref.url, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
-      return vtt;
+      const entry = { vtt, sparse: false };
+      this.syncRefCache.set(syncRefKey, entry, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      return entry;
     }
 
     const totalSegments = rawText
@@ -350,30 +569,24 @@ export class SubtitleService {
         return t.length > 0 && !t.startsWith("#");
       }).length;
 
-    if (totalSegments <= HLS_SYNC_SAMPLE_THRESHOLD) {
-      const fullVtt = await this.mergeRenditionToVtt(
-        rawText,
-        ref.url,
-        headers,
-        signal,
-        false,
-      );
-      this.subCache.set(ref.url, fullVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
-      return fullVtt;
-    }
-
-    const sampledVtt = await this.mergeRenditionToVtt(
+    const isSparse = totalSegments > HLS_SYNC_SAMPLE_THRESHOLD;
+    const mergedVtt = await this.mergeRenditionToVtt(
       rawText,
       ref.url,
       headers,
       signal,
-      true,
+      isSparse,
+      { baseOffsetSec, rebaseToZero: true },
     );
-    this.syncRefCache.set(ref.url, sampledVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
-    return sampledVtt;
+    const entry = { vtt: mergedVtt, sparse: isSparse };
+    this.syncRefCache.set(syncRefKey, entry, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    return entry;
   }
 
-  prefetchDefaultSubtitles(candidates: RawSubtitleCandidate[]): void {
+  prefetchDefaultSubtitles(
+    candidates: RawSubtitleCandidate[],
+    referer?: string,
+  ): void {
     const directOnly = candidates.filter(
       (c) =>
         !c.isRendition &&
@@ -388,69 +601,161 @@ export class SubtitleService {
     });
     const targets = (preferred.length > 0 ? preferred : directOnly).slice(0, 2);
     for (const candidate of targets) {
-      void this.getSubtitle(candidate.url).catch(() => {});
+      void this.getSubtitle(candidate.url, referer).catch(() => {});
     }
   }
 
   calibrateWyzieSubtitles(
     candidates: RawSubtitleCandidate[],
     embedUrl: string,
+    ctx?: SubtitleCalibrationContext,
   ): void {
     if (!CONFIG.SUBTITLE_AUTO_SYNC) return;
-    void this.runSubtitleCalibration(candidates, embedUrl).catch(() => {});
+    void this.runSubtitleCalibration(candidates, embedUrl, ctx).catch(() => {});
   }
 
   maybeRetryCalibration(
     cacheKey: string,
     embedUrl: string,
     candidates: RawSubtitleCandidate[] = [],
+    ctx?: SubtitleCalibrationContext,
   ): void {
     if (!CONFIG.SUBTITLE_AUTO_SYNC) return;
     if (this.calibrationRetryGate.get(cacheKey)) return;
+    const hasNativeRef = candidates.some(
+      (c) => c.isRendition || isNativeSubtitleCandidate(c),
+    );
     const hasPending = candidates.some(
       (c) =>
-        isExternalSyncUrl(c.url) &&
-        this.subtitleSyncCache.get(c.url) === undefined,
+        !c.isRendition &&
+        !this.isSyncSettled(c.url) &&
+        (isExternalSyncUrl(c.url) || (hasNativeRef && isVdrkSubtitleUrl(c.url))),
     );
     if (!hasPending) return;
     this.calibrationRetryGate.set(cacheKey, true);
-    void this.runSubtitleCalibration(candidates, embedUrl).catch(() => {});
+    void this.runSubtitleCalibration(candidates, embedUrl, ctx).catch(() => {});
+  }
+
+  private targetPriority(c: RawSubtitleCandidate): number {
+    if (c.isDefault) return 3;
+    const code = canonicalizeLanguageCode(c.language || c.label);
+    if (code === "vi") return 2;
+    if (code === "en") return 1;
+    return 0;
   }
 
   private async runSubtitleCalibration(
     candidates: RawSubtitleCandidate[],
     embedUrl: string,
+    ctx?: SubtitleCalibrationContext,
   ): Promise<void> {
-    const targets = candidates
-      .filter(
-        (c) =>
-          !c.isRendition &&
-          (c.format === "srt" || c.format === "vtt") &&
-          isExternalSyncUrl(c.url) &&
-          this.subtitleSyncCache.get(c.url) === undefined,
-      )
-      .slice(0, 3);
-    if (targets.length === 0) return;
-
-    const refs: RawSubtitleCandidate[] = [];
+    const nativeRefs: RawSubtitleCandidate[] = [];
     const renditionRef = this.pickRenditionReference(
       candidates.filter((c) => c.isRendition),
     );
-    if (renditionRef) refs.push(renditionRef);
-    const vdrkRef = await this.findVdrkSyncReference(embedUrl, targets);
-    if (vdrkRef && !refs.some((r) => r.url === vdrkRef.url)) refs.push(vdrkRef);
-    if (refs.length === 0) return;
+    if (renditionRef) nativeRefs.push(renditionRef);
+    const nativeDirectRef = this.pickRenditionReference(
+      candidates.filter((c) => isNativeSubtitleCandidate(c)),
+    );
+    if (
+      nativeDirectRef &&
+      !nativeRefs.some((r) => r.url === nativeDirectRef.url)
+    ) {
+      nativeRefs.push(nativeDirectRef);
+    }
 
-    for (const ref of refs) {
-      let anyCalibrated = false;
-      for (const target of targets) {
-        if (this.subtitleSyncCache.get(target.url) !== undefined) continue;
-        const ok = await this.calibrateSubtitleTrack(target, ref).catch(
-          () => false,
-        );
-        anyCalibrated = anyCalibrated || ok;
+    const externalTargets = candidates.filter(
+      (c) =>
+        !c.isRendition &&
+        (c.format === "srt" || c.format === "vtt") &&
+        isExternalSyncUrl(c.url) &&
+        !this.isSyncSettled(c.url) &&
+        !this.inFlightCalibrations.has(c.url),
+    );
+    const vdrkTargets =
+      nativeRefs.length > 0
+        ? candidates.filter(
+            (c) =>
+              !c.isRendition &&
+              isVdrkSubtitleUrl(c.url) &&
+              !this.isSyncSettled(c.url) &&
+              !this.inFlightCalibrations.has(c.url),
+          )
+        : [];
+
+    const targets = [...externalTargets, ...vdrkTargets]
+      .sort((a, b) => this.targetPriority(b) - this.targetPriority(a))
+      .slice(0, 4);
+    if (targets.length === 0) return;
+
+    const deferreds = new Map<
+      string,
+      { promise: Promise<void>; resolve: () => void }
+    >();
+    for (const t of targets) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => {
+        resolve = res;
+      });
+      deferreds.set(t.url, { promise, resolve });
+      this.inFlightCalibrations.set(t.url, promise);
+    }
+
+    const finishTarget = (url: string) => {
+      const entry = deferreds.get(url);
+      if (!entry) return;
+      if (this.inFlightCalibrations.get(url) === entry.promise) {
+        this.inFlightCalibrations.delete(url);
       }
-      if (anyCalibrated) return;
+      entry.resolve();
+    };
+
+    try {
+      for (const ref of nativeRefs) {
+        for (const target of targets) {
+          if (this.isSyncSettled(target.url)) continue;
+          await this.calibrateSubtitleTrack(target, ref, ctx).catch(
+            () => false,
+          );
+          if (this.isSyncSettled(target.url)) {
+            finishTarget(target.url);
+          }
+        }
+        if (targets.every((t) => this.isSyncSettled(t.url))) {
+          return;
+        }
+      }
+
+      // vdrk targets never calibrate against findVdrkSyncReference
+      for (const t of targets) {
+        if (isVdrkSubtitleUrl(t.url)) {
+          finishTarget(t.url);
+        }
+      }
+
+      const uncalibratedExternal = externalTargets.filter(
+        (t) => targets.includes(t) && !this.isSyncSettled(t.url),
+      );
+      if (uncalibratedExternal.length === 0) return;
+
+      const vdrkRef = await this.findVdrkSyncReference(
+        embedUrl,
+        uncalibratedExternal,
+      );
+      if (!vdrkRef) return;
+
+      for (const target of uncalibratedExternal) {
+        if (!this.isSyncSettled(target.url)) {
+          await this.calibrateSubtitleTrack(target, vdrkRef, ctx).catch(
+            () => false,
+          );
+        }
+        finishTarget(target.url);
+      }
+    } finally {
+      for (const url of deferreds.keys()) {
+        finishTarget(url);
+      }
     }
   }
 
@@ -507,18 +812,26 @@ export class SubtitleService {
   private async calibrateSubtitleTrack(
     target: RawSubtitleCandidate,
     ref: RawSubtitleCandidate,
+    ctx?: SubtitleCalibrationContext,
   ): Promise<boolean> {
-    const [targetVtt, refVtt] = await Promise.all([
-      this.getSubtitle(target.url).catch(() => null),
-      this.getReferenceSubtitleForSync(ref).catch(() => null),
+    const [targetVtt, refResult] = await Promise.all([
+      this.getRawSubtitle(target.url).catch(() => null),
+      this.getReferenceSubtitleForSync(ref, undefined, ctx).catch(() => null),
     ]);
-    if (!targetVtt || !refVtt) return false;
+    if (!targetVtt || !refResult) return false;
 
-    const result = alignSubtitleCues(refVtt, targetVtt, {
+    const result = alignSubtitleCues(refResult.vtt, targetVtt, {
       windowSec: CONFIG.SUBTITLE_SYNC_WINDOW_S,
+      sparseRef: refResult.sparse,
     });
     const shortUrl = target.url.slice(0, 90);
     if (!result.ok) {
+      if (
+        result.reason === "already_synced" ||
+        result.reason === "not_better_than_identity"
+      ) {
+        this.verifiedSyncedCache.set(target.url, true, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      }
       const unchanged =
         result.reason === "low_confidence" ||
         result.reason === "not_better_than_identity" ||
@@ -566,6 +879,7 @@ export class SubtitleService {
       return [];
     }
 
+    this.registerCandidateMetadata(candidates);
     logger.info(
       `Wyzie fallback: ${candidates.length} direct link(s) (${subtitles.map((s) => s.language).join(",")})`,
       "SubtitleService",
@@ -623,6 +937,7 @@ export class SubtitleService {
       return [];
     }
 
+    this.registerCandidateMetadata(candidates);
     logger.info(
       `Subdl fallback: ${candidates.length} direct link(s) (${res.subtitles.map((s) => s.language).join(",")})`,
       "SubtitleService",
@@ -682,6 +997,7 @@ export class SubtitleService {
     );
 
     const found = results.filter((c): c is RawSubtitleCandidate => c !== null);
+    this.registerCandidateMetadata(found);
     if (!signal?.aborted && !transportFailed) {
       this.vdrkProbeCache.set(probeKey, found);
     }

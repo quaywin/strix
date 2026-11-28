@@ -52,6 +52,8 @@ export interface AlignOptions {
    * tuned via the module constants below (deliberately not configurable —
    * the gates' relationship to each other is what makes no-harm hold). */
   windowSec?: number;
+  /** True when refVtt is a sparse subset sampled from a long HLS rendition. */
+  sparseRef?: boolean;
 }
 
 // --- Tuning constants (documented WHY, not WHAT) ---------------------------
@@ -68,9 +70,11 @@ const MIN_MATCHES = 10;
 // A real sync between two tracks of the same title matches at least a third
 // of the cues; coincidence matches stay well under that.
 const MIN_SCORE = 0.3;
+const MIN_SCORE_SPARSE = 0.45;
 // The single most important gate: an already-in-sync track must be left
 // alone, so a candidate fit has to clearly beat doing nothing.
 const MIN_IMPROVEMENT = 0.1;
+const MIN_IMPROVEMENT_SPARSE = 0.15;
 // Offsets under a quarter second are imperceptible; don't touch the track.
 const NEGLIGIBLE_OFFSET_S = 0.25;
 const NEGLIGIBLE_SCALE_DELTA = 0.0005;
@@ -140,12 +144,7 @@ function nearestIndex(sorted: number[], needle: number): number {
   return Math.abs(a - needle) <= Math.abs(b - needle) ? lo : hi;
 }
 
-/**
- * Counts how many transformed target onsets land within tolerance of a ref
- * onset (greedy nearest-neighbor, one ref onset can serve multiple targets —
- * translations legitimately collapse several cues into one).
- */
-function matchFraction(
+function targetMatchCount(
   refOnsets: number[],
   targetOnsets: number[],
   scale: number,
@@ -159,7 +158,49 @@ function matchFraction(
     const idx = nearestIndex(refOnsets, transformed);
     if (Math.abs(refOnsets[idx]! - transformed) <= tolerance) matched++;
   }
-  return matched / targetOnsets.length;
+  return matched;
+}
+
+/**
+ * Counts how many transformed target onsets land within tolerance of a ref
+ * onset (greedy nearest-neighbor, one ref onset can serve multiple targets —
+ * translations legitimately collapse several cues into one).
+ */
+function matchFraction(
+  refOnsets: number[],
+  targetOnsets: number[],
+  scale: number,
+  offset: number,
+  tolerance: number,
+): number {
+  if (targetOnsets.length === 0) return 0;
+  return (
+    targetMatchCount(refOnsets, targetOnsets, scale, offset, tolerance) /
+    targetOnsets.length
+  );
+}
+
+/**
+ * Counts how many sparse reference onsets have a matching transformed target
+ * onset within tolerance — used when refVtt only sampled a fraction of segments.
+ */
+function refMatchCount(
+  refOnsets: number[],
+  targetOnsets: number[],
+  scale: number,
+  offset: number,
+  tolerance: number,
+): number {
+  if (refOnsets.length === 0 || targetOnsets.length === 0) return 0;
+  let matched = 0;
+  for (const r of refOnsets) {
+    const invR = (r - offset) / scale;
+    const idx = nearestIndex(targetOnsets, invR);
+    if (Math.abs(targetOnsets[idx]! * scale + offset - r) <= tolerance) {
+      matched++;
+    }
+  }
+  return matched;
 }
 
 /**
@@ -326,13 +367,29 @@ export function alignSubtitleCues(
   if (!topOffsets.includes(0)) topOffsets.push(0);
 
   // Stage C+D — nearest-neighbor refinement and robust fit per seed.
-  const identityScore = matchFraction(
-    refOnsets,
-    targetOnsets,
-    1,
-    0,
-    MATCH_TOLERANCE_S,
-  );
+  const isSparseRef = Boolean(opts.sparseRef);
+  const totalForScore = isSparseRef
+    ? Math.min(refOnsets.length, targetOnsets.length)
+    : targetOnsets.length;
+  const countMatches = (scale: number, offset: number): number => {
+    const tMatches = targetMatchCount(
+      refOnsets,
+      targetOnsets,
+      scale,
+      offset,
+      MATCH_TOLERANCE_S,
+    );
+    if (!isSparseRef) return tMatches;
+    const rMatches = refMatchCount(
+      refOnsets,
+      targetOnsets,
+      scale,
+      offset,
+      MATCH_TOLERANCE_S,
+    );
+    return Math.min(rMatches, tMatches);
+  };
+  const identityScore = countMatches(1, 0) / totalForScore;
   const fits: Array<{
     scale: number;
     offset: number;
@@ -353,12 +410,8 @@ export function alignSubtitleCues(
     if (pairs.length < MIN_MATCHES) continue;
     const fit = fitPairs(pairs, s0, MATCH_TOLERANCE_S);
     // Recount against the FIT (not the seed) — this is the score the gates see.
-    const matched = targetOnsets.filter((t) => {
-      const transformed = t * fit.scale + fit.offset;
-      const idx = nearestIndex(refOnsets, transformed);
-      return Math.abs(refOnsets[idx]! - transformed) <= MATCH_TOLERANCE_S;
-    }).length;
-    const score = matched / targetOnsets.length;
+    const matched = countMatches(fit.scale, fit.offset);
+    const score = matched / totalForScore;
     const inlierSpan = fit.inliers.length >= 2
       ? fit.inliers[fit.inliers.length - 1]!.t - fit.inliers[0]!.t
       : 0;
@@ -380,11 +433,13 @@ export function alignSubtitleCues(
   const best = contenders[0]!;
 
   // Stage F — gates, each falling through to "serve unchanged".
+  const minScore = isSparseRef ? MIN_SCORE_SPARSE : MIN_SCORE;
+  const minImprovement = isSparseRef ? MIN_IMPROVEMENT_SPARSE : MIN_IMPROVEMENT;
   if (best.inlierSpan < Math.min(MIN_SPREAD_S, 0.1 * targetSpan)) {
     return { ok: false, reason: "insufficient_spread" };
   }
-  if (best.score < MIN_SCORE) return { ok: false, reason: "low_confidence" };
-  if (best.score < identityScore + MIN_IMPROVEMENT) {
+  if (best.score < minScore) return { ok: false, reason: "low_confidence" };
+  if (best.score < identityScore + minImprovement) {
     return { ok: false, reason: "not_better_than_identity" };
   }
   if (
@@ -401,7 +456,7 @@ export function alignSubtitleCues(
       offset: best.offset,
       score: best.score,
       matched: best.matched,
-      total: targetOnsets.length,
+      total: totalForScore,
       identityScore,
     },
   };

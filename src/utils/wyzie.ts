@@ -1,4 +1,8 @@
-import type { RawSubtitleCandidate } from "./subtitles";
+import {
+  canonicalizeLanguageCode,
+  scoreSubtitleRelease,
+  type RawSubtitleCandidate,
+} from "./subtitles";
 import { withTimeoutSignal } from "./http";
 
 /**
@@ -13,10 +17,11 @@ const WYZIE_API_BASE = "https://sub.wyzie.io";
 
 export interface WyzieSubtitle {
   url: string;
-  /** Lowercased language code as Wyzie reports it, e.g. "en", "vi", "en-US". */
+  /** Normalized ISO language code, e.g. "en", "vi". */
   language: string;
   format: string;
   release: string;
+  backupUrls?: string[];
 }
 
 interface WyzieApiEntry {
@@ -24,13 +29,16 @@ interface WyzieApiEntry {
   language?: string;
   format?: string;
   release?: string;
+  display?: string;
+  source?: string;
+  isHearingImpaired?: boolean;
+  hi?: boolean;
 }
 
 /**
- * Queries Wyzie for subtitles of a TMDB title. Keeps the first exact-match
- * per configured language code (variants like "en-US" are ignored — the
- * plain "en" entries are the canonical releases). Results come ranked by
- * Wyzie already.
+ * Queries Wyzie for subtitles of a TMDB title. Scores releases to prefer clean
+ * WEB-DL/BluRay dialogue tracks over CAM/TS/Forced/SDH/machine-translated entries,
+ * keeps the best track per configured language, and attaches backup URLs.
  */
 export async function fetchWyzieSubtitles(
   apiKey: string,
@@ -63,22 +71,59 @@ export async function fetchWyzieSubtitles(
   }
   if (!Array.isArray(body)) return [];
 
-  const allowed = new Set(opts.languages.map((l) => l.toLowerCase()));
-  const seenLanguages = new Set<string>();
-  const picked: WyzieSubtitle[] = [];
-  for (const entry of body) {
+  const allowed = new Set(
+    opts.languages.map((l) => canonicalizeLanguageCode(l)).filter(Boolean),
+  );
+  const grouped = new Map<
+    string,
+    Array<{ item: WyzieSubtitle; score: number; order: number }>
+  >();
+
+  for (let i = 0; i < body.length; i++) {
+    const entry = body[i]!;
     const url = entry.url || "";
-    const language = (entry.language || "").toLowerCase();
-    if (!url.startsWith("http") || !language) continue;
-    if (allowed.size > 0 && !allowed.has(language)) continue;
-    if (seenLanguages.has(language)) continue; // first-listed wins per language
-    seenLanguages.add(language);
-    picked.push({
+    const rawLang = (entry.language || "").trim().toLowerCase();
+    const langCode = canonicalizeLanguageCode(rawLang);
+    if (!url.startsWith("http") || !langCode) continue;
+    if (allowed.size > 0 && !allowed.has(langCode)) continue;
+
+    const format = (entry.format || "srt").toLowerCase();
+    if (format !== "srt" && format !== "vtt") continue;
+
+    const release = entry.release || entry.display || "";
+    const score = scoreSubtitleRelease({
+      release,
       url,
-      language,
-      format: (entry.format || "srt").toLowerCase(),
-      release: entry.release || "",
+      isHearingImpaired: Boolean(entry.isHearingImpaired || entry.hi),
+      isExactLanguage: rawLang === langCode,
+      format,
     });
+
+    const list = grouped.get(langCode) ?? [];
+    list.push({
+      item: { url, language: langCode, format, release },
+      score,
+      order: i,
+    });
+    grouped.set(langCode, list);
+  }
+
+  const picked: WyzieSubtitle[] = [];
+  for (const entries of grouped.values()) {
+    entries.sort((a, b) => b.score - a.score || a.order - b.order);
+    const best = entries[0]!;
+    const backups: string[] = [];
+    for (let j = 1; j < entries.length && backups.length < 2; j++) {
+      const candidateUrl = entries[j]!.item.url;
+      if (candidateUrl !== best.item.url && !backups.includes(candidateUrl)) {
+        backups.push(candidateUrl);
+      }
+    }
+    const out: WyzieSubtitle = { ...best.item };
+    if (backups.length > 0) {
+      out.backupUrls = backups;
+    }
+    picked.push(out);
   }
   return picked;
 }
@@ -89,10 +134,16 @@ export function wyzieToCandidates(
 ): RawSubtitleCandidate[] {
   return subtitles
     .filter((s) => s.format === "srt" || s.format === "vtt")
-    .map((s) => ({
-      url: s.url,
-      language: s.language,
-      format: (s.format as "vtt" | "srt") || "srt",
-      isDefault: false,
-    }));
+    .map((s) => {
+      const candidate: RawSubtitleCandidate = {
+        url: s.url,
+        language: s.language,
+        format: (s.format as "vtt" | "srt") || "srt",
+        isDefault: false,
+      };
+      if (s.backupUrls && s.backupUrls.length > 0) {
+        candidate.backupUrls = s.backupUrls;
+      }
+      return candidate;
+    });
 }

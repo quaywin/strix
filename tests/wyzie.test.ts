@@ -158,4 +158,49 @@ describe("srtToVtt ad filtering", () => {
     const vtt = srtToVtt(raw);
     expect(vtt).toContain("Are you free tomorrow?");
   });
+
+  it("ranks clean WEB-DL releases over CAM/HI/Forced/translate and keeps backups", async () => {
+    const entries = [
+      {
+        url: "https://sub.wyzie.io/c/cam?format=srt",
+        language: "vi",
+        format: "srt",
+        release: "Movie.2026.HDCAM.Forced",
+      },
+      {
+        url: "https://sub.wyzie.io/c/hi?format=srt",
+        language: "vi",
+        format: "srt",
+        release: "Movie.2026.1080p.WEB-DL",
+        isHearingImpaired: true,
+      },
+      {
+        url: "https://sub.wyzie.io/c/best?format=srt",
+        language: "vi-VN",
+        format: "srt",
+        release: "Movie.2026.1080p.NF.WEB-DL.DDP5.1",
+      },
+    ];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mock(() =>
+      Promise.resolve(new Response(JSON.stringify(entries), { status: 200 })),
+    ) as any;
+    try {
+      const subs = await fetchWyzieSubtitles("key", {
+        tmdbId: "999",
+        languages: ["vi"],
+      });
+      expect(subs.length).toBe(1);
+      expect(subs[0]!.language).toBe("vi");
+      expect(subs[0]!.url).toContain("/c/best");
+      expect(subs[0]!.backupUrls).toEqual([
+        "https://sub.wyzie.io/c/hi?format=srt",
+        "https://sub.wyzie.io/c/cam?format=srt",
+      ]);
+      const candidates = wyzieToCandidates(subs);
+      expect(candidates[0]!.backupUrls).toEqual(subs[0]!.backupUrls);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

@@ -361,4 +361,29 @@ describe("SRT sanitization, language canonicalization & encoding detection", () 
     const cp1252 = new Uint8Array([0x43, 0x61, 0x66, 0xe9]); // "Café"
     expect(decodeSubtitleBuffer(cp1252)).toBe("Café");
   });
+
+  it("rebases HLS WebVTT segments to zero-based movie time for sync calibration", () => {
+    const seg0 = [
+      "WEBVTT",
+      "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000", // 10s
+      "",
+      "00:00:00.500 --> 00:00:02.000",
+      "First",
+    ].join("\n");
+    const seg1 = [
+      "WEBVTT",
+      "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:1440000", // 16s (+6s)
+      "",
+      "00:00:01.000 --> 00:00:03.000",
+      "Second",
+    ].join("\n");
+
+    const rebasedAuto = mergeHlsVttSegments([seg0, seg1], { rebaseToZero: true });
+    expect(rebasedAuto).toContain("00:00:00.500 --> 00:00:02.000");
+    expect(rebasedAuto).toContain("00:00:07.000 --> 00:00:09.000");
+
+    const rebasedExplicit = mergeHlsVttSegments([seg0, seg1], { baseOffsetSec: 10 });
+    expect(rebasedExplicit).toContain("00:00:00.500 --> 00:00:02.000");
+    expect(rebasedExplicit).toContain("00:00:07.000 --> 00:00:09.000");
+  });
 });

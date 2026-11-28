@@ -2,6 +2,7 @@ import zlib from "node:zlib";
 import {
   canonicalizeLanguageCode,
   decodeSubtitleBuffer,
+  scoreSubtitleRelease,
   type RawSubtitleCandidate,
 } from "./subtitles";
 
@@ -22,11 +23,16 @@ export interface SubdlSubtitle {
   format: string;
   release: string;
   episode?: number;
+  backupUrls?: string[];
 }
 
 export interface SubdlApiRawEntry {
   release_name?: string;
   name?: string;
+  releases?: string[];
+  author?: string;
+  comment?: string;
+  hi?: boolean;
   lang?: string;
   language?: string;
   url?: string;
@@ -176,16 +182,30 @@ export function extractSubtitleFromZip(
   if (entries.length === 0) return null;
 
   let picked = entries[0]!;
-  if (targetEpisode !== undefined && entries.length > 1) {
-    const ep = String(targetEpisode);
-    const ep2 = ep.padStart(2, "0");
-    const matched = entries.find((e) =>
-      new RegExp(
+  if (entries.length > 1) {
+    let pool = entries;
+    if (targetEpisode !== undefined) {
+      const ep = String(targetEpisode);
+      const ep2 = ep.padStart(2, "0");
+      const epRegex = new RegExp(
         `(?:s\\d+e0*${ep}|e0*${ep}|\\b${ep2}\\b|episode\\s*0*${ep})`,
         "i",
-      ).test(e.name),
-    );
-    if (matched) picked = matched;
+      );
+      const epMatches = entries.filter((e) => epRegex.test(e.name));
+      if (epMatches.length > 0) pool = epMatches;
+    }
+
+    picked = pool
+      .slice()
+      .sort((a, b) => {
+        const scoreA =
+          scoreSubtitleRelease({ release: a.name, format: "srt" }) +
+          (a.compSize >= 1000 ? 15 : 0);
+        const scoreB =
+          scoreSubtitleRelease({ release: b.name, format: "srt" }) +
+          (b.compSize >= 1000 ? 15 : 0);
+        return scoreB - scoreA || b.compSize - a.compSize;
+      })[0]!;
   }
 
   if (picked.dataOffset + picked.compSize > buffer.length) return null;
@@ -272,14 +292,20 @@ export async function fetchSubdlSubtitles(
     return { ok: true, status: 200, subtitles: [] };
   }
 
-  const allowed = new Set(opts.languages.map((l) => l.toLowerCase()));
-  const pickedByLang = new Map<string, SubdlSubtitle>();
+  const allowed = new Set(
+    opts.languages.map((l) => canonicalizeLanguageCode(l)).filter(Boolean),
+  );
+  const grouped = new Map<
+    string,
+    Array<{ item: SubdlSubtitle; score: number; order: number }>
+  >();
 
-  for (const entry of entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
     const rawPath = entry.url || "";
     if (!rawPath) continue;
     const langCode = normalizeSubdlLang(entry);
-    if (allowed.size > 0 && !allowed.has(langCode)) continue;
+    if (!langCode || (allowed.size > 0 && !allowed.has(langCode))) continue;
 
     // Build absolute download URL with episode hint
     let fullUrl = rawPath.startsWith("http")
@@ -290,33 +316,64 @@ export async function fetchSubdlSubtitles(
       fullUrl += `${fullUrl.includes("?") ? "&" : "?"}target_ep=${opts.episode}`;
     }
 
-    const item: SubdlSubtitle = {
+    const combinedRelease = [
+      entry.release_name,
+      entry.name,
+      ...(entry.releases || []),
+      entry.comment,
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const score = scoreSubtitleRelease({
+      release: combinedRelease,
       url: fullUrl,
-      language: langCode,
-      format: "zip",
-      release: entry.release_name || entry.name || "",
-      episode: opts.episode,
-    };
+      isHearingImpaired: Boolean(entry.hi),
+      isExactLanguage: true,
+      isExactEpisode: Boolean(
+        opts.episode && entry.episode === opts.episode && !entry.full_season,
+      ),
+      isFullSeason: Boolean(entry.full_season),
+      format: "srt",
+    });
 
-    const existing = pickedByLang.get(langCode);
-    if (!existing) {
-      pickedByLang.set(langCode, item);
-      continue;
-    }
+    const list = grouped.get(langCode) ?? [];
+    list.push({
+      item: {
+        url: fullUrl,
+        language: langCode,
+        format: "zip",
+        release: entry.release_name || entry.name || "",
+        episode: opts.episode,
+      },
+      score,
+      order: i,
+    });
+    grouped.set(langCode, list);
+  }
 
-    // If searching for an episode, prefer exact episode matches over full-season packs
-    if (opts.episode) {
-      const isExactMatch = entry.episode === opts.episode && !entry.full_season;
-      if (isExactMatch) {
-        pickedByLang.set(langCode, item);
+  const subtitles: SubdlSubtitle[] = [];
+  for (const list of grouped.values()) {
+    list.sort((a, b) => b.score - a.score || a.order - b.order);
+    const best = list[0]!;
+    const backups: string[] = [];
+    for (let j = 1; j < list.length && backups.length < 2; j++) {
+      const candidateUrl = list[j]!.item.url;
+      if (candidateUrl !== best.item.url && !backups.includes(candidateUrl)) {
+        backups.push(candidateUrl);
       }
     }
+    const picked: SubdlSubtitle = { ...best.item };
+    if (backups.length > 0) {
+      picked.backupUrls = backups;
+    }
+    subtitles.push(picked);
   }
 
   return {
     ok: true,
     status: 200,
-    subtitles: Array.from(pickedByLang.values()),
+    subtitles,
   };
 }
 
@@ -326,10 +383,16 @@ export async function fetchSubdlSubtitles(
 export function subdlToCandidates(
   subtitles: SubdlSubtitle[],
 ): RawSubtitleCandidate[] {
-  return subtitles.map((s) => ({
-    url: s.url,
-    language: s.language,
-    format: "srt",
-    isDefault: false,
-  }));
+  return subtitles.map((s) => {
+    const candidate: RawSubtitleCandidate = {
+      url: s.url,
+      language: s.language,
+      format: "srt",
+      isDefault: false,
+    };
+    if (s.backupUrls && s.backupUrls.length > 0) {
+      candidate.backupUrls = s.backupUrls;
+    }
+    return candidate;
+  });
 }

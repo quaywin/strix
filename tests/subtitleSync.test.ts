@@ -352,3 +352,48 @@ describe("applyVttTimeTransform", () => {
     expect(out).not.toContain("00:00:04.5001");
   });
 });
+
+describe("alignSubtitleCues sparseRef mode", () => {
+  it("calibrates 6% sampled HLS reference against full 1200-cue shifted+drifted target", () => {
+    const fullMovieOnsets = dialogueOnsets(20, 7200, 1200, 101);
+    // Keep only 6% of cues (evenly distributed windows across the 2h movie)
+    const sparseRefCues = fullMovieOnsets
+      .filter((_, idx) => idx % 17 === 0)
+      .map((t) => [t, t + 2] as [number, number]);
+    expect(sparseRefCues.length).toBeGreaterThan(60);
+
+    const ratio = 24 / 23.976;
+    const shift = 8.4;
+    const targetCues = fullMovieOnsets.map(
+      (t) => [t * ratio + shift, t * ratio + shift + 2] as [number, number],
+    );
+
+    // Without sparseRef: 6% overlap falls below target MIN_SCORE (0.3) and fails
+    const denseAttempt = alignSubtitleCues(vtt(sparseRefCues), vtt(targetCues));
+    expect(denseAttempt.ok).toBe(false);
+
+    // With sparseRef: aligns against reference cues accurately
+    const sparseAttempt = alignSubtitleCues(vtt(sparseRefCues), vtt(targetCues), {
+      sparseRef: true,
+    });
+    expect(sparseAttempt.ok).toBe(true);
+    if (!sparseAttempt.ok) return;
+    expect(sparseAttempt.transform.score).toBeGreaterThan(0.75);
+    expect(sparseAttempt.transform.scale).toBeCloseTo(23.976 / 24, 3);
+    expect(sparseAttempt.transform.offset).toBeCloseTo(-shift / ratio, 0);
+
+    // Still rejects already-synced sparse ref and unrelated sparse random ref
+    const syncedSparse = vtt(sparseRefCues);
+    const fullInSync = vtt(fullMovieOnsets.map((t) => [t, t + 2]));
+    expect(alignSubtitleCues(syncedSparse, fullInSync, { sparseRef: true }).ok).toBe(false);
+
+    const rand = rng(777);
+    const randomFull = vtt(
+      Array.from({ length: 1200 }, (_, i) => {
+        const s = 10 + i * 6 + rand() * 3;
+        return [s, s + 2] as [number, number];
+      }),
+    );
+    expect(alignSubtitleCues(syncedSparse, randomFull, { sparseRef: true }).ok).toBe(false);
+  });
+});

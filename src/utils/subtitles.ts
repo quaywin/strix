@@ -10,6 +10,7 @@ export interface RawSubtitleCandidate {
   format?: "vtt" | "srt" | "m3u8";
   isRendition?: boolean;
   isDefault?: boolean;
+  backupUrls?: string[];
 }
 
 export interface SubtitleTrack {
@@ -242,6 +243,11 @@ export const SUBTITLE_AD_PATTERNS: RegExp[] = [
   /become a? VIP member/i,
   // Subscene & common rip site ads
   /subscene\.(?:com|org|icu)/i,
+  // Subdl, Addic7ed, and Vietnamese rip site banners
+  /subdl\.com/i,
+  /addic7ed\.com/i,
+  /phudeviet\.(?:org|com|net)/i,
+  /subnhanh\.(?:com|net|tv|org)/i,
   // Generic subtitle downloader/uploader watermarks
   /downloaded from (?:www\.)?(?:opensubtitles|subscene|yifysubtitles)/i,
 ];
@@ -249,6 +255,87 @@ export const SUBTITLE_AD_PATTERNS: RegExp[] = [
 /** Checks if a subtitle text block contains promotional / ad content. */
 export function isSubtitleAd(text: string): boolean {
   return SUBTITLE_AD_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+export interface SubtitleQualityInput {
+  release?: string;
+  url?: string;
+  isHearingImpaired?: boolean;
+  isExactLanguage?: boolean;
+  isExactEpisode?: boolean;
+  isFullSeason?: boolean;
+  format?: string;
+}
+
+/**
+ * Scores a subtitle candidate by release lineage and metadata so clean
+ * WEB-DL/BluRay dialogue tracks beat CAM/TS, Forced, SDH/HI, and MT tracks.
+ */
+export function scoreSubtitleRelease(info: SubtitleQualityInput): number {
+  let score = 0;
+
+  if (info.isExactEpisode === true) score += 40;
+  if (info.isFullSeason === true) score -= 20;
+  if (info.isExactLanguage === true) score += 15;
+  if (info.format === "srt" || info.format === "vtt") score += 5;
+
+  const rel = info.release || "";
+  if (rel) {
+    if (
+      /\b(web[-.\s]?dl|webrip|web|nf|netflix|amzn|amazon|dsnp|disney|atvp|appletv|hmax|hulu|pcok|pmtp)\b/i.test(
+        rel,
+      )
+    ) {
+      score += 35;
+    } else if (/\b(bluray|blu-ray|bdrip|brrip|remux)\b/i.test(rel)) {
+      score += 25;
+    } else if (/\b(hdtv|dvdrip)\b/i.test(rel)) {
+      score += 10;
+    }
+
+    if (/\b(2160p|1080p|720p)\b/i.test(rel)) {
+      score += 5;
+    }
+
+    if (
+      /\b(hdcam|camrip|cam|hdts|telesync|ts|tc|telecine|dvdscr|screener|workprint|wp|r5)\b/i.test(
+        rel,
+      )
+    ) {
+      score -= 80;
+    }
+
+    if (/\b(forced|foreign|signs?\s*(?:&|and)?\s*songs?)\b/i.test(rel)) {
+      score -= 90;
+    }
+
+    if (/\b(trailer|sample|preview|teaser)\b/i.test(rel)) {
+      score -= 100;
+    }
+  }
+
+  const isMachineTranslated =
+    Boolean(info.url && /\/translate\b/i.test(info.url)) ||
+    /\b(auto[-.\s]?translat\w*|machine[-.\s]?translat\w*|google[-.\s]?translat\w*|ai[-.\s]?translat\w*)\b/i.test(
+      rel,
+    );
+  if (isMachineTranslated) {
+    score -= 40;
+  }
+
+  const isHi =
+    info.isHearingImpaired === true ||
+    /\b(sdh|hi|hearing[\s._-]?impaired)\b/i.test(rel);
+  if (isHi) {
+    score -= 25;
+  }
+
+  return score;
+}
+
+/** True when a candidate URL points at the static vdrk subtitle cache. */
+export function isVdrkSubtitleUrl(url: string): boolean {
+  return /cache\.vdrk\.site/i.test(url);
 }
 
 /** True when a candidate URL points at the Wyzie subtitle host. */
@@ -496,7 +583,7 @@ export function parseCueTimingLine(line: string): CueTimingLine | null {
 }
 
 /** Parses the LOCAL/MPEGTS offset mapping from an HLS WebVTT segment. */
-function parseTimestampMap(lines: string[]): number {
+function parseTimestampMapNullable(lines: string[]): number | null {
   for (const line of lines) {
     const m = line.match(/X-TIMESTAMP-MAP[:=]\s*LOCAL:([\d:.]+),\s*MPEGTS:(\d+)/i);
     if (!m) continue;
@@ -504,28 +591,53 @@ function parseTimestampMap(lines: string[]): number {
     const mpegtsSec = parseInt(m[2] ?? "0", 10) / 90000; // 90kHz MPEG clock
     if (localSec !== null) return mpegtsSec - localSec;
   }
-  return 0;
+  return null;
 }
 
 /**
  * Merges HLS WebVTT segments (each with its own WEBVTT header and optional
  * X-TIMESTAMP-MAP offset) into one clean WebVTT document:
- * - Applies each segment's MPEGTS offset to its cue timestamps
+ * - Applies each segment's MPEGTS offset to its cue timestamps (optionally rebased to 0)
  * - Drops repeated WEBVTT / NOTE / header lines from later segments
  * - Repairs double-encoded text per segment
  * - Deduplicates identical cues that overlap at segment boundaries
  */
-export function mergeHlsVttSegments(segments: string[]): string {
-  const outBlocks: string[] = [];
-  const seen = new Set<string>();
+export function mergeHlsVttSegments(
+  segments: string[],
+  options?: { baseOffsetSec?: number; rebaseToZero?: boolean },
+): string {
+  const prepared: Array<{ text: string; segOffset: number; hasMap: boolean }> = [];
+  let minMappedOffset = Infinity;
 
   for (const raw of segments) {
     if (!raw) continue;
     const text = maybeFixMojibake(
       raw.replace(/^﻿/, "").replace(/\r\n|\r/g, "\n"),
     );
-    const segOffset = parseTimestampMap(text.split("\n"));
+    const parsedOffset = parseTimestampMapNullable(text.split("\n"));
+    const hasMap = parsedOffset !== null;
+    const segOffset = parsedOffset ?? 0;
+    if (hasMap && segOffset < minMappedOffset) {
+      minMappedOffset = segOffset;
+    }
+    prepared.push({ text, segOffset, hasMap });
+  }
 
+  let baseSec = 0;
+  if (
+    options?.baseOffsetSec !== undefined &&
+    Number.isFinite(options.baseOffsetSec) &&
+    options.baseOffsetSec >= 0
+  ) {
+    baseSec = options.baseOffsetSec;
+  } else if (options?.rebaseToZero && Number.isFinite(minMappedOffset) && minMappedOffset > 0) {
+    baseSec = minMappedOffset;
+  }
+
+  const outBlocks: string[] = [];
+  const seen = new Set<string>();
+
+  for (const { text, segOffset } of prepared) {
     for (const block of text.split(/\n\s*\n/)) {
       const lines = block.split("\n").filter((l) => l.trim() !== "");
       if (lines.length === 0) continue;
@@ -544,8 +656,8 @@ export function mergeHlsVttSegments(segments: string[]): string {
 
       const timingLine = filtered[timingIdx]!;
       const timing = parseCueTimingLine(timingLine)!;
-      const newStart = timing.start + segOffset;
-      const newEnd = timing.end + segOffset;
+      const newStart = Math.max(0, timing.start + segOffset - baseSec);
+      const newEnd = Math.max(0, timing.end + segOffset - baseSec);
       if (newEnd <= newStart) continue;
 
       const body = filtered.slice(timingIdx + 1).join("\n");

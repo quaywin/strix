@@ -239,4 +239,71 @@ describe("extractSubtitleFromZip", () => {
     expect(normalizeSubdlLang({ lang: "Swedish" })).toBe("sv");
     expect(normalizeSubdlLang({ language: "EN-US", lang: "English" })).toBe("en");
   });
+
+  it("ranks exact WEB-DL Subdl releases over HI/later CAM entries and picks full dialogue SRT inside movie ZIP", async () => {
+    const rankedJson = {
+      status: true,
+      subtitles: [
+        {
+          release_name: "Show.S01E02.1080p.AMZN.WEB-DL",
+          lang: "Vietnamese",
+          language: "VI",
+          url: "/subtitle/best-webdl.zip",
+          episode: 2,
+          full_season: false,
+          hi: false,
+        },
+        {
+          release_name: "Show.S01E02.HDCAM.Forced",
+          lang: "Vietnamese",
+          language: "VI",
+          url: "/subtitle/worse-later-cam.zip",
+          episode: 2,
+          full_season: false,
+          hi: false,
+        },
+        {
+          release_name: "Show.S01E02.1080p.WEB-DL.SDH",
+          lang: "Vietnamese",
+          language: "VI",
+          url: "/subtitle/second-hi.zip",
+          episode: 2,
+          full_season: false,
+          hi: true,
+        },
+      ],
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mock(() =>
+      Promise.resolve(new Response(JSON.stringify(rankedJson), { status: 200 })),
+    ) as any;
+    try {
+      const res = await fetchSubdlSubtitles("subdl_key", {
+        tmdbId: "555",
+        season: 1,
+        episode: 2,
+        languages: ["vi"],
+      });
+      expect(res.ok).toBe(true);
+      expect(res.subtitles.length).toBe(1);
+      // Should keep best WEB-DL instead of overwriting with later CAM entry
+      expect(res.subtitles[0]!.url).toContain("best-webdl.zip");
+      expect(res.subtitles[0]!.backupUrls?.length).toBe(2);
+      expect(res.subtitles[0]!.backupUrls![0]).toContain("second-hi.zip");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Movie ZIP with Forced track first and full 1080p WEB-DL second
+    const forcedBody = "1\n00:00:05,000 --> 00:00:07,000\nSign";
+    const fullDialogue = Array.from({ length: 80 }, (_, i) => `${i + 1}\n00:00:${String(i % 50).padStart(2, "0")},000 --> 00:00:${String((i % 50) + 1).padStart(2, "0")},000\nFull movie dialogue line number ${i + 1} with substantial text`).join("\n\n");
+    const multiMovieZip = createZipBuffer([
+      { name: "Movie.2026.Forced.srt", content: forcedBody },
+      { name: "Movie.2026.1080p.WEB-DL.srt", content: fullDialogue },
+    ]);
+    const extracted = extractSubtitleFromZip(multiMovieZip);
+    expect(extracted).toContain("Full movie dialogue line number 1");
+    expect(extracted).not.toBe(forcedBody);
+  });
 });

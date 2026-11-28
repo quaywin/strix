@@ -105,7 +105,7 @@ export const CONFIG = {
   // The `|| 120` catches non-numeric values: parseInt yields NaN there and
   // NaN would silently disable every alignment downstream.
   SUBTITLE_SYNC_WINDOW_S:
-    parseInt(process.env.SUBTITLE_SYNC_WINDOW_S || "120", 10) || 120,
+    parseInt(process.env.SUBTITLE_SYNC_WINDOW_S || "180", 10) || 180,
   // Maximum video resolution to include/prioritize in HLS playlists (default: 1920x1080 to exclude 4K/1440p)
   MAX_RESOLUTION_WIDTH: maxResolution.width,
   MAX_RESOLUTION_HEIGHT: maxResolution.height,

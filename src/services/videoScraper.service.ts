@@ -14,6 +14,7 @@ import {
 } from "../utils/m3u8";
 import { isSubdlSubtitleUrl } from "../utils/subdl";
 import {
+  canonicalizeLanguageCode,
   filterTracksByLanguages,
   isWyzieSubtitleUrl,
   missingLanguages,
@@ -106,6 +107,10 @@ export class VideoScraperService {
 
   hasSubtitleSync(url: string): boolean {
     return subtitleService.hasSubtitleSync(url);
+  }
+
+  isCalibrationPending(url: string): boolean {
+    return subtitleService.isCalibrationPending(url);
   }
 
   getSubtitle(
@@ -326,6 +331,11 @@ export class VideoScraperService {
             cacheKey,
             url,
             cached.subCandidates,
+            {
+              videoHeaders: cached.video.headers,
+              videoUrl: cached.video.url,
+              firstPts: cached.firstPts,
+            },
           );
           if (cached.video.headers?.cookie) {
             scraperService.cacheCookie(url, cached.video.url, cached.video.headers);
@@ -474,6 +484,22 @@ export class VideoScraperService {
       } catch (_) {}
     }
 
+    const mergeVdrkAfterNative = (vdrkList: RawSubtitleCandidate[]) => {
+      if (vdrkList.length === 0) return;
+      const existingLangs = new Set(
+        (payload.subCandidates || [])
+          .map((c) => canonicalizeLanguageCode(c.language || c.label))
+          .filter(Boolean),
+      );
+      const extraVdrk = vdrkList.filter((v) => {
+        const code = canonicalizeLanguageCode(v.language || v.label);
+        return !code || !existingLangs.has(code);
+      });
+      if (extraVdrk.length > 0) {
+        payload.subCandidates = [...(payload.subCandidates || []), ...extraVdrk];
+      }
+    };
+
     const discoverSubtitles = async (): Promise<void> => {
       if (vdrkProbe) {
         try {
@@ -486,10 +512,7 @@ export class VideoScraperService {
             }),
           ]);
           if (vdrkCandidates.length > 0) {
-            payload.subCandidates = [
-              ...vdrkCandidates,
-              ...(payload.subCandidates || []),
-            ];
+            mergeVdrkAfterNative(vdrkCandidates);
             logger.info(
               `vdrk caption cache: ${vdrkCandidates.length} track(s) (${vdrkCandidates.map((c) => c.language).join(",")}) for: ${url}`,
               "VideoScraperService",
@@ -498,8 +521,8 @@ export class VideoScraperService {
           if (capped) {
             void vdrkProbe.then((late) => {
               if (late.length === 0) return;
-              payload.subCandidates = [...late, ...(payload.subCandidates || [])];
-              subtitleService.prefetchDefaultSubtitles(late);
+              mergeVdrkAfterNative(late);
+              subtitleService.prefetchDefaultSubtitles(late, url);
               logger.info(
                 `vdrk caption cache (late): +${late.length} track(s) merged into cached payload for: ${url}`,
                 "VideoScraperService",
@@ -564,10 +587,7 @@ export class VideoScraperService {
       }
 
       if (payload.subCandidates && payload.subCandidates.length > 0) {
-        subtitleService.prefetchDefaultSubtitles(payload.subCandidates);
-        if (format === "m3u8") {
-          subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url);
-        }
+        subtitleService.prefetchDefaultSubtitles(payload.subCandidates, url);
       }
     };
 
@@ -659,6 +679,14 @@ export class VideoScraperService {
       if (signal?.aborted) {
         throw new DOMException("The operation was aborted", "AbortError");
       }
+    }
+
+    if (format === "m3u8" && payload.subCandidates && payload.subCandidates.length > 0) {
+      subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url, {
+        videoHeaders: payload.video.headers,
+        videoUrl: payload.video.url,
+        firstPts: payload.firstPts,
+      });
     }
 
     scraperService.cacheCookie(url, payload.video.url, payload.video.headers);

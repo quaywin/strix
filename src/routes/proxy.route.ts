@@ -341,7 +341,9 @@ export const proxySubHandler = async (
     }
 
     const needsShortCacheUntilSynced =
-      isWyzieSubtitleUrl(subUrl) || isSubdlSubtitleUrl(subUrl);
+      isWyzieSubtitleUrl(subUrl) ||
+      isSubdlSubtitleUrl(subUrl) ||
+      videoScraperService.isCalibrationPending(subUrl);
     const cacheMaxAge =
       videoScraperService.hasSubtitleSync(subUrl) || !needsShortCacheUntilSynced
         ? 21600

@@ -21,7 +21,7 @@ import { PlaylistHarvesterService } from "../src/services/playlistHarvester.serv
 import { videoScraperService } from "../src/services/videoScraper.service";
 import { scraperEngine } from "../src/scraper/ScraperEngine";
 import { scraperService } from "../src/services/scraper.service";
-import { subtitleService } from "../src/services/subtitle.service";
+import { SubtitleService, subtitleService } from "../src/services/subtitle.service";
 
 describe("Subtitles Utilities (srtToVtt)", () => {
   it("converts standard SRT format to WebVTT", () => {
@@ -1330,5 +1330,307 @@ describe("/scrape-video Endpoint", () => {
     expect(warm2).toContain("MPEGTS:200");
     expect(warm1).toContain("Early cue");
     expect(warm2).toContain("Early cue");
+  });
+
+  it("calibrates sparse MPEGTS:900000 HLS rendition without double-shift, forwards CDN headers, and awaits sync in getSubtitle", async () => {
+    const svc = new SubtitleService();
+    let seenRefReferer = null as string | null;
+    let seenSegReferer = null as string | null;
+    const fmt = (sec: number) => {
+      const totalMs = Math.max(0, Math.round(sec * 1000));
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s}.${ms}`;
+    };
+
+    const segCues: Array<[number, number]> = [];
+    // 100 segments (>80 sparse threshold), dialogue starting every ~25s across 2500s
+    for (let i = 0; i < 100; i++) {
+      const startSec = 10 + i * 25 + ((i * 7) % 5);
+      segCues.push([startSec, startSec + 2]);
+    }
+
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/subs/ref.m3u8") {
+          seenRefReferer = req.headers.get("referer");
+          const lines = ["#EXTM3U", "#EXT-X-TARGETDURATION:25"];
+          for (let i = 0; i < 100; i++) {
+            lines.push("#EXTINF:25.0,", `/subs/s-${i}.vtt`);
+          }
+          return new Response(lines.join("\n"));
+        }
+        if (p.startsWith("/subs/s-")) {
+          seenSegReferer = req.headers.get("referer");
+          const idx = Number(p.slice(8, -4));
+          const [startSec] = segCues[idx]!;
+          // Upstream HLS VTT carries MPEGTS:900000 (+10s) and local timestamps; after rebase = startSec
+          return new Response(
+            `WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000\n\n${fmt(startSec)} --> ${fmt(startSec + 2)}\nRef ${idx}\n`,
+          );
+        }
+        if (p === "/ext-wyzie.srt") {
+          // Intentionally shifted +4s late so target_t = movie_t + 4; expect offset ≈ -4s (NOT +6s!)
+          await Bun.sleep(25);
+          const blocks = segCues.map(
+            ([s, e], i) =>
+              `${i + 1}\n${fmt(s + 4).replace(".", ",")} --> ${fmt(e + 4).replace(".", ",")}\nLine ${i}`,
+          );
+          return new Response(blocks.join("\n\n"));
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const realFetch = globalThis.fetch;
+    const localExtUrl = "https://sub.wyzie.io/c/ext-wyzie.srt";
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === localExtUrl) {
+        return realFetch(`http://localhost:${srv.port}/ext-wyzie.srt`, init);
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const refUrl = `http://localhost:${srv.port}/subs/ref.m3u8`;
+
+      svc.calibrateWyzieSubtitles(
+        [
+          { url: refUrl, language: "en", format: "m3u8", isRendition: true },
+          { url: localExtUrl, language: "vi", format: "srt" },
+        ],
+        "https://vidnest.fun/movie/100",
+        {
+          videoHeaders: { referer: "https://cdn-player.example.com/" },
+          firstPts: 900000,
+        },
+      );
+
+      // Immediately request subtitle — getSubtitle awaits bounded calibration so first fetch is synced!
+      const syncedVtt = await svc.getSubtitle(localExtUrl);
+      expect(seenRefReferer).toBe("https://cdn-player.example.com/");
+      expect(seenSegReferer).toBe("https://cdn-player.example.com/");
+      expect(svc.hasSubtitleSync(localExtUrl)).toBe(true);
+      // Cue 0 was at startSec+4 (14s) and must shift back by -4s to ~10s (not +6s -> 20s)
+      expect(syncedVtt).toContain("00:00:10.000 --> 00:00:12.000");
+    } finally {
+      globalThis.fetch = realFetch;
+      srv.stop(true);
+    }
+  });
+
+  it("falls back cleanly to backupUrls when primary subtitle fails or is a short forced stub", async () => {
+    const svc = new SubtitleService();
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/primary-stub.srt") {
+          return new Response("1\n00:00:05,000 --> 00:00:07,000\nOnly forced line");
+        }
+        if (p === "/backup-full.srt") {
+          const cues = Array.from(
+            { length: 8 },
+            (_, i) => `${i + 1}\n00:00:${String(i * 5 + 1).padStart(2, "0")},000 --> 00:00:${String(i * 5 + 3).padStart(2, "0")},000\nBackup line ${i + 1}`,
+          ).join("\n\n");
+          return new Response(cues);
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const primaryUrl = `http://localhost:${srv.port}/primary-stub.srt`;
+      const backupUrl = `http://localhost:${srv.port}/backup-full.srt`;
+      svc.normalizeCandidates(
+        [{ url: primaryUrl, language: "vi", format: "srt", backupUrls: [backupUrl] }],
+        "http://localhost:5005",
+      );
+      const out = await svc.getSubtitle(primaryUrl);
+      expect(out).toContain("Backup line 1");
+      expect(out).toContain("Backup line 8");
+      expect(out).not.toContain("Only forced line");
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  it("prioritizes native player subtitles ahead of vdrk and calibrates vdrk against native track", async () => {
+    const cues = Array.from({ length: 40 }, (_, i) => [15 + i * 20 + (i % 3) * 2, 17 + i * 20 + (i % 3) * 2] as const);
+    const fmt = (sec: number) => {
+      const totalMs = Math.round(sec * 1000);
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      return `${h}:${m}:${s}.000`;
+    };
+
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v1.m3u8\n");
+        if (p === "/v1.m3u8") return new Response("#EXTM3U\n#EXTINF:60.0,\n/seg0.ts\n");
+        if (p === "/seg0.ts") return new Response(new Uint8Array([0x47, 0x40, 0x00, 0x10]) as BodyInit);
+        if (p === "/native-en.vtt") {
+          return new Response(
+            `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s)} --> ${fmt(e)}\nNative ${i}`).join("\n\n")}\n`,
+          );
+        }
+        if (p === "/native-vi.vtt") {
+          return new Response("WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nNative Vietnamese\n");
+        }
+        if (p === "/vdrk-vi.vtt") {
+          // Shifted +3s late vs native EN
+          return new Response(
+            `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s + 3)} --> ${fmt(e + 3)}\nVdrk ${i}`).join("\n\n")}\n`,
+          );
+        }
+        return new Response("ok");
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/movie/424242`;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    videoScraperService.invalidateCache(pageUrl);
+
+    try {
+      // 1. Native Vietnamese takes priority over vdrk Vietnamese (vdrk 'vi' deduplicated out)
+      scraperEngine.collectVideo = (async () => ({
+        url: `http://localhost:${cdn.port}/master.m3u8`,
+        method: "GET",
+        headers: { referer: pageUrl },
+        resource_type: "xhr",
+        post_data: null,
+        body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v1.m3u8\n",
+        subtitles: [
+          { url: `http://localhost:${cdn.port}/native-en.vtt`, label: "English", language: "en", format: "vtt" },
+          { url: `http://localhost:${cdn.port}/native-vi.vtt`, label: "Vietnamese", language: "vi", format: "vtt", isDefault: true },
+        ],
+      })) as typeof scraperEngine.collectVideo;
+      subtitleService.probeVdrkSubtitleCache = async () => [
+        { url: `https://cache.vdrk.site/v2/movie/424242/Vietnamese.vtt`, label: "Vietnamese", language: "vi", format: "vtt", isDefault: false },
+      ];
+
+      const resNative = await videoScraperService.extractVideo(pageUrl, "http://localhost:5005");
+      expect(resNative.subtitles.map((s) => s.url)).toEqual([
+        `http://localhost:${cdn.port}/native-en.vtt`,
+        `http://localhost:${cdn.port}/native-vi.vtt`,
+      ]);
+      expect(resNative.subtitles.find((s) => s.language === "vi")?.default).toBe(true);
+
+      // 2. When player has only native EN, vdrk VI (tagged cache.vdrk.site) gets calibrated against native EN!
+      const svc = new SubtitleService();
+      const vdrkMockUrl = `https://cache.vdrk.site/v2/movie/424242/Vietnamese.vtt`;
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input.toString();
+        if (u === vdrkMockUrl) {
+          return realFetch(`http://localhost:${cdn.port}/vdrk-vi.vtt`, init);
+        }
+        return realFetch(input, init);
+      }) as typeof fetch;
+      try {
+        svc.calibrateWyzieSubtitles(
+          [
+            { url: `http://localhost:${cdn.port}/native-en.vtt`, language: "en", format: "vtt" },
+            { url: vdrkMockUrl, language: "vi", format: "vtt" },
+          ],
+          pageUrl,
+        );
+        const syncedVdrk = await svc.getSubtitle(vdrkMockUrl);
+        expect(svc.hasSubtitleSync(vdrkMockUrl)).toBe(true);
+        // Cue 0 was at 15+3 = 18s -> calibrated back to ~15s!
+        expect(syncedVdrk).toContain("00:00:15.000 --> 00:00:17.000");
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    } finally {
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      videoScraperService.invalidateCache(pageUrl);
+    }
+  });
+
+  it("marks already_synced tracks as settled (skipping redundant vdrk/retry) and resolves vi calibration before slower tracks", async () => {
+    const svc = new SubtitleService();
+    const fmt = (sec: number) => {
+      const totalMs = Math.round(sec * 1000);
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      return `${h}:${m}:${s}.000`;
+    };
+    const cues = Array.from({ length: 40 }, (_, i) => [15 + i * 20 + (i % 3) * 2, 17 + i * 20 + (i % 3) * 2] as const);
+    const refBody = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s)} --> ${fmt(e)}\nRef ${i}`).join("\n\n")}\n`;
+    const shiftedEnBody = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s + 3)} --> ${fmt(e + 3)}\nSlow ${i}`).join("\n\n")}\n`;
+
+    let vdrkCalled = false;
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/ref-en.vtt") return new Response(refBody);
+        if (p === "/fast-vi.srt") return new Response(refBody); // already in sync!
+        if (p === "/slow-en.srt") {
+          await Bun.sleep(500);
+          return new Response(shiftedEnBody);
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const realFetch = globalThis.fetch;
+    const viUrl = "https://sub.wyzie.io/c/fast-vi.srt";
+    const slowUrl = "https://sub.wyzie.io/c/slow-en.srt";
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === viUrl) return realFetch(`http://localhost:${srv.port}/fast-vi.srt`, init);
+      if (u === slowUrl) return realFetch(`http://localhost:${srv.port}/slow-en.srt`, init);
+      if (u.includes("cache.vdrk.site")) {
+        vdrkCalled = true;
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const refUrl = `http://localhost:${srv.port}/ref-en.vtt`;
+      const candidates = [
+        { url: refUrl, language: "en", format: "vtt" as const },
+        // Put slow EN first in input to verify priority sorting checks VI first!
+        { url: slowUrl, language: "es", format: "srt" as const },
+        { url: viUrl, language: "vi", format: "srt" as const },
+      ];
+
+      const t0 = performance.now();
+      svc.calibrateWyzieSubtitles(candidates, "https://vidnest.fun/movie/77777");
+
+      // Fast VI (already_synced) must resolve well before 500ms slow-en completes!
+      const viOut = await svc.getSubtitle(viUrl);
+      const elapsedVi = performance.now() - t0;
+      expect(elapsedVi).toBeLessThan(350);
+      expect(viOut).toContain("Ref 0");
+      expect(svc.hasSubtitleSync(viUrl)).toBe(true);
+
+      // Slow track eventually finishes too, and verifiedSyncedCache prevents vdrk fallback
+      const slowOut = await svc.getSubtitle(slowUrl);
+      expect(slowOut).toContain("00:00:15.000 --> 00:00:17.000");
+      expect(vdrkCalled).toBe(false);
+
+      // maybeRetryCalibration is a no-op once both tracks are settled
+      svc.maybeRetryCalibration("gate-check", "https://vidnest.fun/movie/77777", candidates);
+      await Bun.sleep(20);
+      expect(vdrkCalled).toBe(false);
+    } finally {
+      globalThis.fetch = realFetch;
+      srv.stop(true);
+    }
   });
 });
