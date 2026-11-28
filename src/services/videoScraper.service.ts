@@ -1152,32 +1152,27 @@ export class VideoScraperService {
 
     scraperService.cacheCookie(url, payload.video.url, payload.video.headers);
 
-    const readyPromises: Promise<unknown>[] = [];
-    if (prefetchPromise) {
-      readyPromises.push(prefetchPromise);
-    }
-    if (format === "m3u8" && payload.subCandidates && payload.subCandidates.length > 0) {
-      readyPromises.push(
-        subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url, {
-          videoHeaders: payload.video.headers,
-          videoUrl: payload.video.url,
-          videoBody: payload.video.body,
-          firstPts: payload.firstPts,
-          duration: payload.duration,
-          unplayableVariantUrls: payload.unplayableVariantUrls,
-        }),
-      );
-    }
     if (
-      readyPromises.length > 0 &&
+      prefetchPromise &&
       CONFIG.SUBTITLE_READY_WAIT_MS > 0 &&
       !signal?.aborted
     ) {
       await waitWithCap(
-        Promise.all(readyPromises),
+        prefetchPromise,
         CONFIG.SUBTITLE_READY_WAIT_MS,
         signal,
       );
+    }
+
+    if (format === "m3u8" && payload.subCandidates && payload.subCandidates.length > 0) {
+      void subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url, {
+        videoHeaders: payload.video.headers,
+        videoUrl: payload.video.url,
+        videoBody: payload.video.body,
+        firstPts: payload.firstPts,
+        duration: payload.duration,
+        unplayableVariantUrls: payload.unplayableVariantUrls,
+      });
     }
 
     this.videoCache.set(cacheKey, payload, CONFIG.VOD_CACHE_TTL_MS);

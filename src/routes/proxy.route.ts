@@ -930,6 +930,14 @@ function attachStreamAutoCleanup(
   return outcome;
 }
 
+function isM3u8Pathname(rawUrl: string): boolean {
+  let pathname = rawUrl.split(/[?#]/)[0] || rawUrl;
+  try {
+    pathname = new URL(rawUrl).pathname;
+  } catch {}
+  return /\.m3u8$/i.test(pathname);
+}
+
 function isExtm3uBuffer(buf: Uint8Array): boolean {
   return (
     buf.length >= 7 &&
@@ -947,6 +955,7 @@ async function processUpstreamChunk(
   upstream: Response,
   opts: {
     chunkUrl: string;
+    isKey: boolean;
     isKeyOrPlaylist: boolean;
     isKnownMediaExt: boolean;
     wantExplicitUnwrap: boolean;
@@ -960,6 +969,7 @@ async function processUpstreamChunk(
 ): Promise<CoalescedChunkOutcome> {
   const {
     chunkUrl,
+    isKey,
     isKeyOrPlaylist,
     isKnownMediaExt,
     wantExplicitUnwrap,
@@ -1001,7 +1011,7 @@ async function processUpstreamChunk(
 
   const upstreamCt = (upstream.headers.get("Content-Type") || "").toLowerCase();
   const isPlaylistCandidate =
-    chunkUrl.includes(".m3u8") ||
+    isM3u8Pathname(chunkUrl) ||
     upstreamCt.includes("mpegurl") ||
     upstreamCt.includes("application/x-mpegurl");
 
@@ -1072,7 +1082,8 @@ async function processUpstreamChunk(
   const isStandardMedia = isKnownMediaExt || isKnownMediaMime;
 
   const shouldInspectForUnwrap =
-    !isKeyOrPlaylist &&
+    !isKey &&
+    (!isKeyOrPlaylist || wantExplicitUnwrap) &&
     !isSubtitleChunk &&
     upstreamLen <= MAX_UNWRAP_BYTES &&
     (wantExplicitUnwrap || !isStandardMedia);
@@ -1287,7 +1298,7 @@ export const proxyChunkHandler = async (
       chunkUrl.includes(".key") ||
       chunkUrl.includes("/key") ||
       chunkUrl.includes("encryption.key");
-    const isKeyOrPlaylist = isKey || chunkUrl.includes(".m3u8");
+    const isKeyOrPlaylist = isKey || isM3u8Pathname(chunkUrl);
     const isSubtitleChunk =
       isSubMedia || /\.(vtt|webvtt|srt)(\?|%|$)/i.test(chunkUrl);
     const wantExplicitUnwrap = query.unwrap === "1" || query.unwrap === "true";
@@ -1324,6 +1335,7 @@ export const proxyChunkHandler = async (
           );
           return processUpstreamChunk(upstream, {
             chunkUrl,
+            isKey,
             isKeyOrPlaylist,
             isKnownMediaExt,
             wantExplicitUnwrap,
@@ -1349,6 +1361,7 @@ export const proxyChunkHandler = async (
     );
     const outcome = await processUpstreamChunk(upstream, {
       chunkUrl,
+      isKey,
       isKeyOrPlaylist,
       isKnownMediaExt,
       wantExplicitUnwrap,

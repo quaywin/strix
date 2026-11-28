@@ -104,7 +104,12 @@ export function resolveUrlWithBaseParams(uri: string, baseUrl: string): string {
   const baseObj = new URL(baseUrl);
   const resolved = new URL(uri, baseUrl);
 
-  if (!resolved.search && baseObj.search) {
+  // Do not copy a proxy wrapper's `?url=...` onto resolved child paths on the
+  // same host (otherwise every segment inherits the upstream master URL).
+  const isWrapperProxyBase =
+    baseObj.searchParams.has("url") && resolved.pathname !== baseObj.pathname;
+
+  if (!resolved.search && baseObj.search && !isWrapperProxyBase) {
     const isRelative =
       !uri.startsWith("http://") &&
       !uri.startsWith("https://") &&
@@ -260,7 +265,23 @@ export function proxyChunkUrl(
   // Disguised fMP4 playlists (#EXT-X-MAP) keep .mp4 even when unwrap=1 is active.
   // .m3u8 keeps nested-playlist children semantically named (ffmpeg's hls
   // demuxer re-parses those by content, and the extension is allowlisted).
-  const m = targetUrl.match(/\.(ts|m4s|mp4|m3u8)(\?|%|$)/i);
+  // Prefer extension on targetUrl's pathname so disguised `.html?url=...bigtits.m3u8`
+  // segments are not misclassified as `.m3u8` nested playlists. Only inspect the
+  // query string when pathname itself has no media/disguised extension (e.g. megacloud ts-proxy).
+  let targetPathname = targetUrl.split(/[?#]/)[0] || targetUrl;
+  try {
+    targetPathname = new URL(targetUrl).pathname;
+  } catch {}
+  const pathMediaMatch = targetPathname.match(/\.(ts|m4s|mp4|m3u8)$/i);
+  const hasDisguisedPathExt =
+    /\.(image|png|webp|jpg|jpeg|gif|bmp|ico|avif|html|xml|js|txt|css)$/i.test(
+      targetPathname,
+    );
+  const m =
+    pathMediaMatch ??
+    (!hasDisguisedPathExt
+      ? targetUrl.match(/\.(ts|m4s|mp4)(\?|%|$)/i)
+      : null);
   const raw = m?.[1]?.toLowerCase();
   const wantsUnwrap = /(?:^|&)unwrap=(?:1|true)(?:&|$)/i.test(query);
   const ext =

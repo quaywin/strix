@@ -140,11 +140,11 @@ export const CONFIG = {
     parseInt(process.env.SUBTITLE_SYNC_WINDOW_S || "180", 10) || 180,
   // Audio-VAD subtitle verification & sync mode: "verify" | "fallback" | "off"
   SUBTITLE_AUDIO_SYNC: parseAudioSyncMode(),
-  // Max time (ms) /scrape-video waits for priority subtitle prefetch + sync
-  // calibration before returning master.m3u8 on cold scrapes (0 disables wait).
+  // Max time (ms) /scrape-video waits for priority subtitle prefetch before
+  // returning master.m3u8 (keeps cold scrapes under ~5s player startup watchdogs).
   SUBTITLE_READY_WAIT_MS: parseNonNegativeInt(
     process.env.SUBTITLE_READY_WAIT_MS,
-    5000,
+    1500,
   ),
   // Grace period (ms) to keep an in-flight VOD scrape alive after the last
   // caller disconnects so fast player retries/engine fallbacks coalesce onto it.

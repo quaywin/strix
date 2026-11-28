@@ -399,9 +399,15 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
+const PNG_STANDARD_NON_MEDIA_CHUNKS = new Set([
+  "IHDR", "PLTE", "IDAT", "IEND",
+  "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "pHYs", "sBIT", "bKGD", "hIST", "tIME",
+  "iTXt", "zTXt", "tEXt",
+]);
+
 /**
- * Inspects raw PNG chunks (IDAT, eXIf, etc.) for direct uncompressed MPEG-TS payloads.
- * Supports single and split IDAT chunks.
+ * Inspects raw PNG chunks (`IDAT`, `eXIf`, and custom ancillary media chunks
+ * like `tsDa`) for uncompressed MPEG-TS / fMP4 payloads.
  */
 function unwrapPngChunks(data: Uint8Array): Uint8Array | null {
   if (!isPng(data) || data.length < 16) return null;
@@ -409,6 +415,10 @@ function unwrapPngChunks(data: Uint8Array): Uint8Array | null {
   let offset = 8;
   const idatChunks: Uint8Array[] = [];
   let totalIdatLength = 0;
+  const customChunkGroups = new Map<
+    string,
+    { parts: Uint8Array[]; total: number }
+  >();
 
   while (offset + 8 <= data.length) {
     const size = readUInt32BE(data, offset);
@@ -425,12 +435,38 @@ function unwrapPngChunks(data: Uint8Array): Uint8Array | null {
     if (tag === "IDAT") {
       idatChunks.push(payload);
       totalIdatLength += payload.length;
+    } else if (tag === "IEND") {
+      break;
     } else if (tag.toLowerCase() === "exif") {
       const media = extractFromExifOrRaw(payload);
       if (media) return media;
+    } else if (!PNG_STANDARD_NON_MEDIA_CHUNKS.has(tag) && payload.length > 0) {
+      const directCustom = extractFromExifOrRaw(payload);
+      if (directCustom) return directCustom;
+      let group = customChunkGroups.get(tag);
+      if (!group) {
+        group = { parts: [], total: 0 };
+        customChunkGroups.set(tag, group);
+      }
+      if (group.total + payload.length <= MAX_UNWRAP_OUTPUT_BYTES) {
+        group.parts.push(payload);
+        group.total += payload.length;
+      }
     }
 
     offset += 12 + size; // 4 (len) + 4 (type) + size + 4 (crc)
+  }
+
+  for (const group of customChunkGroups.values()) {
+    if (group.parts.length <= 1 || group.total < 8) continue;
+    const combined = new Uint8Array(group.total);
+    let pos = 0;
+    for (const chunk of group.parts) {
+      combined.set(chunk, pos);
+      pos += chunk.length;
+    }
+    const media = extractPlayableMedia(combined);
+    if (media) return media;
   }
 
   // If IDAT chunks contain uncompressed raw MPEG-TS or fMP4
@@ -1384,7 +1420,7 @@ function unwrapSyncCommon(data: Uint8Array): Uint8Array | null {
 }
 
 export const DISGUISED_SEGMENT_REGEX =
-  /(?:tiktok-obj|~tplv-|\.(?:image|png|webp|jpg|jpeg|gif|bmp|ico|avif)(?:$|\?))/i;
+  /(?:tiktok-obj|~tplv-|\.(?:image|png|webp|jpg|jpeg|gif|bmp|ico|avif|html)(?:$|\?))/i;
 
 /**
  * Checks whether an M3U8 playlist contains media segments disguised as

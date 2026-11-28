@@ -2607,9 +2607,6 @@ describe("/scrape-video Endpoint", () => {
         true,
       );
 
-      expect(videoScraperService.hasSubtitleSync(wyzieViUrl, pageUrl)).toBe(true);
-      expect(videoScraperService.isCalibrationPending(wyzieViUrl, pageUrl)).toBe(false);
-
       const viSub = res.subtitles.find((s) => s.language === "vi")!;
       expect(viSub).toBeDefined();
       const capUrl = viSub.proxyUrl
@@ -2617,6 +2614,8 @@ describe("/scrape-video Endpoint", () => {
         .replace("http://localhost:5005", "http://localhost");
       const capRes = await app.handle(new Request(capUrl));
       expect(capRes.status).toBe(200);
+      expect(videoScraperService.hasSubtitleSync(wyzieViUrl, pageUrl)).toBe(true);
+      expect(videoScraperService.isCalibrationPending(wyzieViUrl, pageUrl)).toBe(false);
       expect(capRes.headers.get("Cache-Control")).toBe("public, max-age=21600");
       const capText = await capRes.text();
       // Shifted +10s cues were aligned back to ~00:00:10.000 immediately on first load
@@ -2634,6 +2633,61 @@ describe("/scrape-video Endpoint", () => {
       globalThis.fetch = realFetch;
       videoScraperService.invalidateCache(pageUrl);
       scraperService.invalidateCache(pageUrl);
+      cdn.stop(true);
+    }
+  });
+
+  it("unwraps disguised .html?url=...bigtits.m3u8 PNG tsDa segments via /proxy-chunk into video/mp2t", async () => {
+    const ts = new Uint8Array(188 * 3);
+    ts[0] = 0x47;
+    ts[188] = 0x47;
+    ts[376] = 0x47;
+    const makePngChunk = (type: string, data: Uint8Array) => {
+      const out = new Uint8Array(12 + data.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, data.length);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(data, 8);
+      return out;
+    };
+    const ihdr = new Uint8Array(13);
+    ihdr[3] = 1;
+    ihdr[7] = 1;
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const disguisedPng = new Uint8Array(
+      Buffer.concat([
+        new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+        makePngChunk("IHDR", ihdr),
+        makePngChunk("tsDa", ts),
+        makePngChunk("IEND", new Uint8Array(0)),
+      ]),
+    );
+
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/f/seg0.html") {
+          return new Response(disguisedPng as BodyInit, {
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const targetUrl = `http://localhost:${cdn.port}/f/seg0.html?url=https%3A%2F%2Fvercetti.org%2Fbigtits.m3u8&type=/index.m3u8`;
+      const res = await app.handle(
+        new Request(
+          `http://localhost/proxy-chunk/segment.ts?url=${encodeURIComponent(targetUrl)}&unwrap=1`,
+        ),
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toBe("video/mp2t");
+      const outBytes = new Uint8Array(await res.arrayBuffer());
+      expect(outBytes).toEqual(ts);
+    } finally {
       cdn.stop(true);
     }
   });

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { getSubtitleLanguagePriority } from "../src/config";
-import { isNonDialogueSubtitleUrl } from "../src/scraper/ScraperEngine";
+import {
+  isLikelyHlsSegmentUrl,
+  isNonDialogueSubtitleUrl,
+} from "../src/scraper/ScraperEngine";
 import {
   buildMasterPlaylistWithSubtitles,
   parseHlsSubtitleRenditions,
@@ -609,5 +612,20 @@ describe("SRT sanitization, language canonicalization & encoding detection", () 
     );
     expect(customDefaultTracks.find((t) => t.language === "es")?.default).toBe(true);
     expect(customDefaultTracks.find((t) => t.language === "en")?.default).toBe(false);
+  });
+
+  it("identifies wrapped HLS segment URLs without rejecting direct MP4 URLs", () => {
+    expect(
+      isLikelyHlsSegmentUrl(
+        "https://proxy1.flikhub.net/api?url=https%3A%2F%2Fimg.hscow.com%2Fhls%2Fab8f%2F720%2Fs_0.jpg&sd=1",
+      ),
+    ).toBe(true);
+    expect(isLikelyHlsSegmentUrl("https://cdn.example.com/seg_0.png")).toBe(true);
+    expect(isLikelyHlsSegmentUrl("https://cdn.example.com/chunk-1.m4s?tok=1")).toBe(true);
+    expect(
+      isLikelyHlsSegmentUrl(
+        "https://proxy.yenime.net/file?url=https%3A%2F%2Fbcdnxw.hakunaymatata.com%2Fconvert-h264%2Fb939.mp4",
+      ),
+    ).toBe(false);
   });
 });

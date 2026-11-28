@@ -15,7 +15,7 @@ import {
   unwrapChunk,
   unwrapChunkAsync,
 } from "../src/utils/cvUnwrap";
-import { proxyChunkUrl } from "../src/utils/m3u8";
+import { proxyChunkUrl, resolveUrlWithBaseParams } from "../src/utils/m3u8";
 
 describe("cvUnwrap", () => {
   const TS_SYNC = 0x47;
@@ -1172,6 +1172,51 @@ https://p19-common-sign.tiktokcdn-us.com/tiktok-obj-tx/test~tplv-tiktokx-origin.
       const pngBytes = encodePng(rgbaPixels, width, height, 6);
       expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
       expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+    });
+
+    it("unwraps PNG custom ancillary chunk (tsDa) wrapping MPEG-TS packets", async () => {
+      const ts = makeTs(4);
+      const ihdr = new Uint8Array(13);
+      ihdr[3] = 1;
+      ihdr[7] = 1;
+      ihdr[8] = 8;
+      ihdr[9] = 2;
+      const pngBytes = new Uint8Array(
+        Buffer.concat([
+          new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+          makeChunk("IHDR", ihdr),
+          makeChunk("tsDa", ts),
+          makeChunk("IEND", new Uint8Array(0)),
+        ]),
+      );
+      expect(needsUnwrap(pngBytes)).toBe(true);
+      expect(Buffer.from(unwrapChunk(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+      expect(Buffer.from(await unwrapChunkAsync(pngBytes)).equals(Buffer.from(ts))).toBe(true);
+    });
+
+    it("classifies disguised .html?url=...master.m3u8 segments as segment.ts and avoids copying proxy query onto child segments", () => {
+      const disguisedHtml = proxyChunkUrl(
+        "http://localhost:5005",
+        "https://s1.flixcdn.cyou/f/seg0.html?url=https%3A%2F%2Fvercetti.org%2Fbigtits.m3u8&type=/index.m3u8",
+        "url=test&unwrap=1",
+      );
+      expect(disguisedHtml).toBe(
+        "http://localhost:5005/proxy-chunk/segment.ts?url=test&unwrap=1",
+      );
+
+      expect(
+        resolveUrlWithBaseParams(
+          "/f/seg0.html",
+          "https://s1.flixcdn.cyou/proxy?url=https%3A%2F%2Fvercetti.org%2Fbigtits.m3u8&type=/index.m3u8",
+        ),
+      ).toBe("https://s1.flixcdn.cyou/f/seg0.html");
+
+      expect(
+        resolveUrlWithBaseParams(
+          "seg0.ts",
+          "https://cdn.example.com/hls/v1.m3u8?t=123&s=abc",
+        ),
+      ).toBe("https://cdn.example.com/hls/seg0.ts?t=123&s=abc");
     });
   });
 });

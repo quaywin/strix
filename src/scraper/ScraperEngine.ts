@@ -64,6 +64,36 @@ export function isNonDialogueSubtitleUrl(rawUrl: string): boolean {
 }
 
 /**
+ * Returns true when a URL looks like an individual HLS media segment (`.ts`/`.m4s`
+ * or disguised `/hls/.../s_0.jpg` / `seg_0.png` wrapped inside proxy parameters),
+ * so direct-media sniffing never latches onto a single HLS chunk instead of its master.
+ */
+export function isLikelyHlsSegmentUrl(rawUrl: string): boolean {
+  let decoded = rawUrl;
+  const variants = [rawUrl];
+  for (let i = 0; i < 2; i++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      variants.push(next);
+      decoded = next;
+    } catch {
+      break;
+    }
+  }
+  return variants.some(
+    (v) =>
+      /\.(?:m4s|ts)(?:$|[?&])/i.test(v) ||
+      /\/hls\/[^?#]*\.(?:jpg|jpeg|png|webp|gif|html|js|ts|m4s|bin)(?:$|[?&])/i.test(
+        v,
+      ) ||
+      /(?:^|[/_.-])(?:seg|segment|chunk|frag|part|s)[_-]?\d+\.(?:ts|m4s|jpg|jpeg|png|webp|gif|html|js|bin)(?:$|[?&])/i.test(
+        v,
+      ),
+  );
+}
+
+/**
  * Validates whether a URL is a genuine .m3u8 playlist stream rather than
  * a tracking beacon, analytics image, or an embed player container.
  */
@@ -1035,8 +1065,10 @@ export class ScraperEngine {
               const isDirectMedia =
                 !isM3u8StreamUrl(resUrl) &&
                 !isMpdStreamUrl(resUrl) &&
+                !isLikelyHlsSegmentUrl(resUrl) &&
                 !contentType.includes("mpegurl") &&
                 !contentType.includes("dash+xml") &&
+                !contentType.includes("mp2t") &&
                 (/\.(mp4|mkv|webm)($|\?)/i.test(resUrl) ||
                   rType === "media" ||
                   contentType.startsWith("video/"));
