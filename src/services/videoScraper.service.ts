@@ -1,7 +1,6 @@
 import { CONFIG } from "../config";
 import { logger } from "../logger";
-import { CinejoyExtractor } from "../scraper/extractors/CinejoyExtractor";
-import { scraperEngine, type RequestData } from "../scraper/ScraperEngine";
+import { scraperEngine } from "../scraper/ScraperEngine";
 import { parseEmbedVideoIdentity } from "../utils/embedSubtitles";
 import { extractMasterVideoMeta } from "../utils/hlsMedia";
 import { DEFAULT_USER_AGENT, smartFetch, withTimeoutSignal } from "../utils/http";
@@ -323,9 +322,7 @@ export class VideoScraperService {
         if (cached.isNotFound) {
           throw new Error("No playable video source found on page");
         }
-        const revalidateMs = CinejoyExtractor.canHandle(url)
-          ? Math.max(CONFIG.STREAM_REVALIDATE_MS, 10 * 60 * 1000)
-          : CONFIG.STREAM_REVALIDATE_MS;
+        const revalidateMs = CONFIG.STREAM_REVALIDATE_MS;
         const lastCheck = cached.lastVerifiedAt ?? cached.extractedAt;
         const needsRevalidate = Date.now() - lastCheck >= revalidateMs;
         const isAlive = !needsRevalidate
@@ -407,36 +404,13 @@ export class VideoScraperService {
           .catch(() => [] as RawSubtitleCandidate[])
       : null;
 
-    let videoReq: RequestData | null = null;
-    if (CinejoyExtractor.canHandle(url)) {
-      try {
-        const extracted = await CinejoyExtractor.extract(url, signal);
-        videoReq = {
-          url: extracted.url,
-          method: "GET",
-          headers: extracted.headers ?? {},
-          resource_type: "media",
-          post_data: null,
-          body: extracted.body,
-        };
-      } catch (e) {
-        if (signal?.aborted) {
-          throw new DOMException("The operation was aborted", "AbortError");
-        }
-        logger.warn(
-          `Cinejoy extractor failed for ${url}: ${(e as Error).message}`,
-          "VideoScraperService",
-        );
-      }
-    } else {
-      videoReq = await scraperEngine.collectVideo(
-        url,
-        CONFIG.SCRAPER.DEFAULT_TIMEOUT / 1000,
-        isEmbed,
-        signal,
-        server,
-      );
-    }
+    const videoReq = await scraperEngine.collectVideo(
+      url,
+      CONFIG.SCRAPER.DEFAULT_TIMEOUT / 1000,
+      isEmbed,
+      signal,
+      server,
+    );
 
     if (!videoReq) {
       if (signal?.aborted) {
@@ -780,11 +754,7 @@ export class VideoScraperService {
       if (signal?.aborted) {
         throw new DOMException("The operation was aborted", "AbortError");
       }
-      if (
-        harvested === 0 &&
-        !server &&
-        (videoReq.hasServerMenu || url.includes("vidnest.fun"))
-      ) {
+      if (harvested === 0 && !server && videoReq.hasServerMenu) {
         const fallbackServers = ["alfa", "prime", "lamda"];
         const recoveryDeadline = Date.now() + 45_000;
         for (const altServer of fallbackServers) {

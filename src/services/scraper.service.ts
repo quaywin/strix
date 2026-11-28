@@ -1,14 +1,11 @@
 import { CONFIG } from "../config";
 import { logger } from "../logger";
-import { CinejoyExtractor } from "../scraper/extractors/CinejoyExtractor";
-import { PitSportExtractor } from "../scraper/extractors/PitSportExtractor";
-import { StrmFreeExtractor } from "../scraper/extractors/StrmFreeExtractor";
 import {
   isM3u8StreamUrl,
   isMpdStreamUrl,
   scraperEngine,
 } from "../scraper/ScraperEngine";
-import { getHeader, smartFetch, withTimeoutSignal } from "../utils/http";
+import { getHeader, smartFetch } from "../utils/http";
 import { isOverMaxResolution } from "../utils/m3u8";
 import { TtlCache } from "../utils/ttlCache";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
@@ -276,129 +273,6 @@ export class ScraperService {
       "ScraperService",
     );
 
-    // Fast-path: try specialized direct HTTP extractors if available
-    const originalUrl = url;
-    if (CinejoyExtractor.canHandle(url)) {
-      try {
-        logger.info(
-          `Attempting cinejoy headless extraction for: ${url}`,
-          "ScraperService",
-        );
-        const extracted = await CinejoyExtractor.extract(url, signal);
-        const result: ExtractedStreamResult = {
-          url: extracted.url,
-          headers: extracted.headers,
-          body: extracted.body,
-          extractedAt: Date.now(),
-        };
-        // cinejoy UUIDs are long-lived (≥50min observed vs megacloud-family
-        // minutes) — cache at the VOD TTL; videoScraperService's payload
-        // liveness ping recovers dead URLs before TTL anyway.
-        streamCache.set(cacheKey, result, CONFIG.VOD_CACHE_TTL_MS);
-        this.recordCookieIndex(originalUrl, result.url, result.headers);
-        logger.info(
-          `Extracted stream URL via cinejoy extractor: ${extracted.url}`,
-          "ScraperService",
-        );
-        return { ...result, fromCache: false };
-      } catch (e) {
-        if (signal?.aborted) {
-          throw new DOMException("The operation was aborted", "AbortError");
-        }
-        logger.warn(
-          `Cinejoy extractor failed for ${url}, falling back to browser scraper: ${(e as Error).message}`,
-          "ScraperService",
-        );
-      }
-    }
-
-    if (PitSportExtractor.canHandle(url)) {
-      try {
-        logger.info(
-          `Attempting direct PitSport API extraction for: ${url}`,
-          "ScraperService",
-        );
-        const extracted = await PitSportExtractor.extract(url, signal);
-        if (extracted?.url) {
-          // Point URL to the extracted embed stream URL for subsequent processing
-          url = extracted.url;
-          isEmbed = true;
-          logger.info(
-            `PitSport resolved to underlying embed: ${url}`,
-            "ScraperService",
-          );
-        }
-      } catch (e) {
-        if (signal?.aborted) {
-          throw new DOMException("The operation was aborted", "AbortError");
-        }
-        logger.warn(
-          `PitSport direct extractor failed for ${url}: ${(e as Error).message}`,
-          "ScraperService",
-        );
-      }
-    }
-
-    if (StrmFreeExtractor.canHandle(url)) {
-      try {
-        logger.info(
-          `Attempting direct HTTP extraction for: ${url}`,
-          "ScraperService",
-        );
-        const extracted = await StrmFreeExtractor.extract(url, signal);
-        if (extracted?.url) {
-          let streamUrl = extracted.url;
-          let playlistBody: string | undefined;
-          if (sub && isM3u8StreamUrl(streamUrl)) {
-            try {
-              const res = await smartFetch(streamUrl, {
-                headers: {
-                  ...extracted.headers,
-                  "accept-encoding": "identity",
-                },
-                signal: withTimeoutSignal(5000, signal),
-              });
-              if (res.ok) {
-                const body = await res.text();
-                const resolved = this.resolveM3u8Playlist(streamUrl, body);
-                if (resolved === streamUrl) {
-                  playlistBody = body;
-                } else {
-                  streamUrl = resolved;
-                }
-              }
-            } catch (e) {
-              logger.warn(
-                `Direct extractor sub-resolution failed: ${(e as Error).message}`,
-                "ScraperService",
-              );
-            }
-          }
-          const result: ExtractedStreamResult = {
-            url: streamUrl,
-            headers: extracted.headers,
-            body: playlistBody,
-            extractedAt: Date.now(),
-          };
-          streamCache.set(cacheKey, result, CONFIG.CACHE_TTL_MS);
-          this.recordCookieIndex(originalUrl, result.url, result.headers);
-          logger.info(
-            `Extracted stream URL via direct extractor: ${streamUrl}`,
-            "ScraperService",
-          );
-          return { ...result, fromCache: false };
-        }
-      } catch (e) {
-        if (signal?.aborted) {
-          throw new DOMException("The operation was aborted", "AbortError");
-        }
-        logger.warn(
-          `Direct extractor failed for ${url}, falling back to browser scraper: ${(e as Error).message}`,
-          "ScraperService",
-        );
-      }
-    }
-
     const requests = await scraperEngine.collectRequests(
       url,
       CONFIG.SCRAPER.STREAM_TIMEOUT / 1000,
@@ -519,7 +393,7 @@ export class ScraperService {
     };
 
     streamCache.set(cacheKey, result, CONFIG.CACHE_TTL_MS);
-    this.recordCookieIndex(originalUrl, result.url, result.headers);
+    this.recordCookieIndex(url, result.url, result.headers);
     logger.info(`Extracted stream URL: ${streamUrl}`, "ScraperService");
     return { ...result, fromCache: false };
   }

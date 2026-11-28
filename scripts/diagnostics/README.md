@@ -7,7 +7,6 @@ This directory contains standalone diagnostic, benchmarking, and reverse-enginee
 
 ## Scripts Overview
 
-* **`diag_cinejoy.ts`**: Headless resolver probe for Cinejoy streams, verifying CDN headers (`Origin: https://cinejoy.pk`) and resolve latency.
 * **`diag_wyzie.ts`**: Subtitle API verification and probe script for Wyzie subtitle endpoints.
 * **`diag_subtitles.ts`**: Diagnostic utility for testing multilingual subtitle discovery and format conversion.
 * **`diag_network.ts`**: Network packet and request interception probe for reverse engineering target video embeds.

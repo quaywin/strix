@@ -92,7 +92,7 @@ export class PlaywrightBrowserProvider {
   // Shared singleton: launchPersistentContext takes an exclusive lock on its
   // profile dir (ProcessSingleton), so two provider instances in one process
   // must never point at the same userDataDir. Everything browser-backed
-  // (ScraperEngine, CinejoyExtractor) acquires from this one instance.
+  // (ScraperEngine) acquires from this one instance.
   static readonly shared = new PlaywrightBrowserProvider();
   // Promise-based singleton so concurrent callers (e.g. eager warmup racing
   // with the first request) await the SAME in-flight creation instead of

@@ -8,7 +8,6 @@ import {
   UnwrappedChunkCache,
 } from "../src/routes/proxy.route";
 import { scraperEngine } from "../src/scraper/ScraperEngine";
-import { StrmFreeExtractor } from "../src/scraper/extractors/StrmFreeExtractor";
 import { PlaylistHarvesterService } from "../src/services/playlistHarvester.service";
 import { scraperService } from "../src/services/scraper.service";
 import {
@@ -548,7 +547,7 @@ describe("cvUnwrap async & fMP4 fast-path", () => {
   });
 });
 
-describe("StrmFree fast-path single fetch", () => {
+describe("Media playlist single-fetch reuse", () => {
   it("preserves media playlist body so /scrape-stream?proxy=1 fetches index.m3u8 only once", async () => {
     let playlistHits = 0;
     const server = Bun.serve({
@@ -565,13 +564,18 @@ describe("StrmFree fast-path single fetch", () => {
       },
     });
 
-    const embedUrl = "https://strmfree.st/embed/test-single-fetch";
+    const embedUrl = "https://example.com/embed/test-single-fetch";
     scraperService.invalidateCache(embedUrl);
-    const origExtract = StrmFreeExtractor.extract;
-    StrmFreeExtractor.extract = async () => ({
-      url: `http://localhost:${server.port}/live/ch1/index.m3u8`,
-      headers: { referer: embedUrl },
-    });
+    const origCollect = scraperEngine.collectRequests.bind(scraperEngine);
+    scraperEngine.collectRequests = async () => [
+      {
+        url: `http://localhost:${server.port}/live/ch1/index.m3u8`,
+        method: "GET",
+        headers: { referer: embedUrl },
+        resource_type: "xhr",
+        post_data: null,
+      },
+    ];
 
     try {
       const res = await handleScrapeStream(
@@ -583,7 +587,7 @@ describe("StrmFree fast-path single fetch", () => {
       expect(body).toContain(`http://localhost:${server.port}/live/ch1/seg1.js`);
       expect(playlistHits).toBe(1);
     } finally {
-      StrmFreeExtractor.extract = origExtract;
+      scraperEngine.collectRequests = origCollect;
       scraperService.invalidateCache(embedUrl);
       server.stop(true);
     }

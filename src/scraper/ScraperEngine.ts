@@ -266,7 +266,7 @@ export class ScraperEngine {
 
   /**
    * Runs a browser-backed task under the shared scrape concurrency semaphore.
-   * Used by specialized browser extractors (e.g. CinejoyExtractor) so all
+   * Used by specialized browser extractors so all
    * Chromium tabs respect MAX_CONCURRENT_SCRAPES while reserving a slot for
    * fast live-stream scrapes when MAX_CONCURRENT >= 2.
    */
@@ -864,7 +864,6 @@ export class ScraperEngine {
       let preferredServerName = "";
       let preferredServerSwitchedAt = 0;
       let sessionStartedAt = 0;
-      let upstreamSourceApiFailed = false;
       // Server-cycling state (scoped to the frame hosting ServerMenu)
       let cycleStartedAt = 0;
       let lastCycleAt = 0;
@@ -955,35 +954,11 @@ export class ScraperEngine {
               }
             });
 
-            s.page.on("requestfailed", (req) => {
-              const u = req.url().toLowerCase();
-              if (
-                u.includes("new.vidnest.fun") ||
-                u.includes("/yflix/") ||
-                u.includes("/ophim/") ||
-                u.includes("/vs_src.php")
-              ) {
-                upstreamSourceApiFailed = true;
-              }
-            });
-
             // Capture video streams that actually succeed (HTTP 200 / 206)
             s.page.on("response", (response: Response) => {
               const status = response.status();
               const resUrl = response.url();
-              const resUrlLower = resUrl.toLowerCase();
 
-              if (status >= 400) {
-                if (
-                  resUrlLower.includes("new.vidnest.fun") ||
-                  resUrlLower.includes("/yflix/") ||
-                  resUrlLower.includes("/ophim/") ||
-                  resUrlLower.includes("/vs_src.php")
-                ) {
-                  upstreamSourceApiFailed = true;
-                }
-                return;
-              }
               if (status < 200 || status >= 300) return;
               const isSegment = /\.(ts|m4s)($|\?)/i.test(resUrl);
               if (isSegment) return;
@@ -1173,8 +1148,6 @@ export class ScraperEngine {
           },
           processFrame: async (frame, s) => {
             const checkNotFound = !capturedVideo && !stagedFallbackVideo;
-            const checkVidnest =
-              url.includes("vidnest.fun") && !capturedVideo && !stagedFallbackVideo;
             const checkMenu =
               !preferredServerAttempted &&
               !preferredServerChecking &&
@@ -1185,11 +1158,9 @@ export class ScraperEngine {
                 (args: {
                   selectors: string[];
                   checkNotFound: boolean;
-                  checkVidnest: boolean;
                   checkMenu: boolean;
                 }) => {
                   let notFoundState: string | null = null;
-                  let isStuckFetching = false;
                   let upperText: string | null = null;
                   const getUpperText = () => {
                     if (upperText === null) {
@@ -1217,36 +1188,13 @@ export class ScraperEngine {
                     }
                   }
 
-                  if (args.checkVidnest && !notFoundState) {
-                    const hasLoading = Boolean(
-                      document.querySelector('[class*="LoadingState"]'),
-                    );
-                    const text = getUpperText();
-                    const hasFetching = text.includes("FETCHING, ONE MOMENT");
-                    const hasVideo = Boolean(document.querySelector("video"));
-                    const hasServerMenu = Boolean(
-                      document.querySelector('[class*="ServerMenu"]'),
-                    );
-                    const hasPlayer = Boolean(
-                      document.querySelector(
-                        "#player, .jwplayer, .art-video-player, iframe",
-                      ),
-                    );
-                    isStuckFetching =
-                      (hasLoading || hasFetching) &&
-                      !hasVideo &&
-                      !hasServerMenu &&
-                      !hasPlayer;
-                  }
-
                   const hasMenu = args.checkMenu
                     ? Boolean(document.querySelector('[class*="ServerMenu"]'))
                     : false;
 
-                  if (notFoundState || isStuckFetching) {
+                  if (notFoundState) {
                     return {
                       notFoundState,
-                      isStuckFetching,
                       hasMenu,
                       videoSrc: "",
                       tracks: [] as Array<{
@@ -1320,7 +1268,6 @@ export class ScraperEngine {
 
                   return {
                     notFoundState,
-                    isStuckFetching,
                     hasMenu,
                     videoSrc,
                     tracks,
@@ -1329,7 +1276,6 @@ export class ScraperEngine {
                 {
                   selectors: VOD_CLICK_SELECTORS,
                   checkNotFound,
-                  checkVidnest,
                   checkMenu,
                 },
               )
@@ -1360,22 +1306,6 @@ export class ScraperEngine {
               );
               s.markDone();
               return;
-            }
-
-            // 2. Fail-fast on Vidnest when upstream source API failed or page is stuck in loading
-            if (checkVidnest && evalRes.isStuckFetching) {
-              const elapsed =
-                sessionStartedAt > 0 ? Date.now() - sessionStartedAt : 0;
-              if (
-                (upstreamSourceApiFailed && elapsed >= 3000) ||
-                elapsed >= 6000
-              ) {
-                console.log(
-                  `[SCRAPER-VOD] Fail-fast: Vidnest upstream source unavailable (stuck loading, apiFailed: ${upstreamSourceApiFailed}, elapsed: ${elapsed}ms) for ${url}`,
-                );
-                s.markDone();
-                return;
-              }
             }
 
             // Proactive high-quality server selection:
