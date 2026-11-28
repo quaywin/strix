@@ -22,8 +22,10 @@ import { proxyChunkUrl, rewriteM3u8Playlist } from "../utils/m3u8";
 import { isSubdlSubtitleUrl } from "../utils/subdl";
 import {
   applyVttTimestampMap,
+  decodeSubtitleBuffer,
   isWyzieSubtitleUrl,
   sliceVttSegment,
+  srtToVtt,
 } from "../utils/subtitles";
 import { rejectInvalidUrl } from "./helpers";
 
@@ -197,15 +199,22 @@ export const proxySubHandler = async (
   },
   request: Request,
 ): Promise<Response> => {
+  const startedAt = Date.now();
+  const reqUa = (request.headers.get("user-agent") || "").slice(0, 60);
+  const reqRange = request.headers.get("range") || "";
   const subUrl = query.url;
   if (!subUrl) {
+    logger.warn(`ProxySub 400 missing url (ua=${reqUa})`, "ProxySub");
     return new Response(JSON.stringify({ error: "Missing 'url' parameter" }), {
       status: 400,
       headers: { "Content-Type": "application/json" },
     });
   }
   const invalidSubRes = rejectInvalidUrl(subUrl);
-  if (invalidSubRes) return invalidSubRes;
+  if (invalidSubRes) {
+    logger.warn(`ProxySub 400 invalid url (ua=${reqUa}) for: ${subUrl.slice(0, 90)}`, "ProxySub");
+    return invalidSubRes;
+  }
 
   const referer = query.referer;
   const userAgent =
@@ -317,6 +326,10 @@ export const proxySubHandler = async (
         ...segmentLines,
         "#EXT-X-ENDLIST",
       ].join("\n");
+      logger.info(
+        `ProxySub playlist 200 (${playlist.length}B, dur=${totalDuration}s, mpegts=${resolvedMpegts ?? 0}, ${Date.now() - startedAt}ms, ua=${reqUa}) for: ${subUrl.slice(0, 90)}`,
+        "ProxySub",
+      );
       return new Response(playlist, {
         status: 200,
         headers: {
@@ -363,6 +376,10 @@ export const proxySubHandler = async (
         ? 21600
         : 120;
 
+    logger.info(
+      `ProxySub vtt 200 (${vttOut.length}B, mpegts=${resolvedMpegts ?? 0}, range=${reqRange || "none"}, ${Date.now() - startedAt}ms, ua=${reqUa}) for: ${subUrl.slice(0, 90)}`,
+      "ProxySub",
+    );
     return new Response(vttOut, {
       status: 200,
       headers: {
@@ -374,8 +391,16 @@ export const proxySubHandler = async (
     });
   } catch (e: any) {
     if (request.signal?.aborted || e.name === "AbortError") {
+      logger.warn(
+        `ProxySub 499 (${Date.now() - startedAt}ms, ua=${reqUa}, err=aborted) for: ${subUrl.slice(0, 90)}`,
+        "ProxySub",
+      );
       return new Response(null, { status: 499 });
     }
+    logger.warn(
+      `ProxySub 502 (${Date.now() - startedAt}ms, ua=${reqUa}, err=${e?.message || "unknown"}) for: ${subUrl.slice(0, 90)}`,
+      "ProxySub",
+    );
     return new Response(
       JSON.stringify({ error: e.message || "Failed to load subtitle" }),
       {
@@ -389,6 +414,7 @@ export const proxySubHandler = async (
 function sniffPlayableContentType(
   headBuf: Uint8Array,
   streamDone: boolean,
+  isAudioMedia?: boolean,
 ): string | null {
   if (
     isMpegTsStream(headBuf, 0) ||
@@ -400,7 +426,7 @@ function sniffPlayableContentType(
     return "video/mp2t";
   }
   if (isFmp4Segment(headBuf)) {
-    return "video/mp4";
+    return isAudioMedia ? "audio/mp4" : "video/mp4";
   }
   const isEbml =
     headBuf.length >= 4 &&
@@ -516,6 +542,7 @@ async function readUpstreamForUnwrap(
   upstream: Response,
   maxBytes: number,
   signal?: AbortSignal,
+  isAudioMedia?: boolean,
 ): Promise<
   | { kind: "passthrough"; stream: ReadableStream<Uint8Array>; contentType?: string }
   | { kind: "buffered"; rawBytes: Uint8Array }
@@ -551,7 +578,7 @@ async function readUpstreamForUnwrap(
       return { kind: "buffered", rawBytes: new Uint8Array(0) };
     }
 
-    const sniffed = sniffPlayableContentType(headBuf, streamDone);
+    const sniffed = sniffPlayableContentType(headBuf, streamDone, isAudioMedia);
     if (sniffed) {
       handedOffToPassthrough = true;
       return {
@@ -606,6 +633,7 @@ function resolveDefaultContentType(
   upstreamContentType: string | null,
   chunkUrl: string,
   sniffedContentType?: string,
+  isAudioMedia?: boolean,
 ): string {
   if (/\.(vtt|webvtt)(\?|%|$)/i.test(chunkUrl)) {
     if (upstreamContentType && /text\/vtt/i.test(upstreamContentType)) {
@@ -619,7 +647,18 @@ function resolveDefaultContentType(
     }
     return "application/x-subrip; charset=utf-8";
   }
-  if (sniffedContentType && isDisguisedOrGenericContentType(upstreamContentType)) {
+  if (
+    isAudioMedia &&
+    upstreamContentType &&
+    /^video\/mp4/i.test(upstreamContentType.trim())
+  ) {
+    return "audio/mp4";
+  }
+  if (
+    sniffedContentType &&
+    (isDisguisedOrGenericContentType(upstreamContentType) ||
+      (isAudioMedia && sniffedContentType === "audio/mp4"))
+  ) {
     return sniffedContentType;
   }
   if (upstreamContentType) return upstreamContentType;
@@ -631,13 +670,14 @@ function resolveDefaultContentType(
 function detectUnwrappedContentType(
   finalBytes: Uint8Array,
   rawBytes: Uint8Array,
+  isAudioMedia?: boolean,
 ): string | null {
   if (finalBytes === rawBytes) return null;
   if (isMpegTsStream(finalBytes, 0) || finalBytes[0] === 0x47) {
     return "video/mp2t";
   }
   if (isFmp4Segment(finalBytes)) {
-    return "video/mp4";
+    return isAudioMedia ? "audio/mp4" : "video/mp4";
   }
   return null;
 }
@@ -646,6 +686,7 @@ function buildPassthroughHeaders(
   upstream: Response,
   chunkUrl: string,
   sniffedContentType?: string,
+  isAudioMedia?: boolean,
 ): Headers {
   const resHeaders = new Headers();
   resHeaders.set(
@@ -654,6 +695,7 @@ function buildPassthroughHeaders(
       upstream.headers.get("Content-Type"),
       chunkUrl,
       sniffedContentType,
+      isAudioMedia,
     ),
   );
   const contentRange = upstream.headers.get("Content-Range");
@@ -677,11 +719,13 @@ function buildRewrittenPlaylistResponse(
     ua?: string;
     source?: string;
     unwrap?: string;
+    media?: string;
   },
   request: Request,
 ): Response {
   const isDisguised = hasDisguisedMediaSegments(text);
   const isFmp4 = /#EXT-X-MAP:/i.test(text);
+  const isSubPlaylist = query.media === "sub";
   const requestOrigin = getRequestOrigin(request);
   const rewritten = rewriteM3u8Playlist(text, chunkUrl, {
     proxySegmentUrl: (targetUrl) => {
@@ -690,11 +734,15 @@ function buildRewrittenPlaylistResponse(
       if (query.origin) params.set("origin", query.origin);
       if (query.ua) params.set("ua", query.ua);
       if (query.source) params.set("source", query.source);
-      const isVttTarget = /\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl);
+      if (query.media) params.set("media", query.media);
+      const isVttTarget = isSubPlaylist || /\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl);
       if (!isVttTarget && (isDisguised || query.unwrap === "1" || query.unwrap === "true")) {
         params.set("unwrap", "1");
       }
-      return proxyChunkUrl(requestOrigin, targetUrl, params.toString(), { isFmp4 });
+      return proxyChunkUrl(requestOrigin, targetUrl, params.toString(), {
+        isFmp4,
+        isSub: isSubPlaylist,
+      });
     },
   });
 
@@ -874,6 +922,9 @@ async function processUpstreamChunk(
     isKeyOrPlaylist: boolean;
     isKnownMediaExt: boolean;
     wantExplicitUnwrap: boolean;
+    isAudioMedia?: boolean;
+    isSubMedia?: boolean;
+    resolvedMpegts?: number;
     cacheKey?: string;
     signal: AbortSignal;
     autoCleanupUnclaimed?: boolean;
@@ -884,6 +935,9 @@ async function processUpstreamChunk(
     isKeyOrPlaylist,
     isKnownMediaExt,
     wantExplicitUnwrap,
+    isAudioMedia,
+    isSubMedia,
+    resolvedMpegts,
     cacheKey,
     signal,
     autoCleanupUnclaimed,
@@ -896,7 +950,12 @@ async function processUpstreamChunk(
     const out: Extract<CoalescedChunkOutcome, { kind: "stream" }> = {
       kind: "stream",
       status: upstream.status,
-      headers: buildPassthroughHeaders(upstream, chunkUrl, sniffedContentType),
+      headers: buildPassthroughHeaders(
+        upstream,
+        chunkUrl,
+        sniffedContentType,
+        isAudioMedia,
+      ),
       stream,
       claimed: false,
     };
@@ -934,6 +993,37 @@ async function processUpstreamChunk(
     prebufferedBytes = playlistRes.rawBytes;
   }
 
+  if (isSubMedia) {
+    let subBytes = prebufferedBytes;
+    if (subBytes === null) {
+      const subRes = await readPlaylistCandidate(upstream);
+      if (subRes.kind === "passthrough") {
+        return makeStreamOutcome(subRes.stream);
+      }
+      subBytes = subRes.rawBytes;
+    }
+    let subText = decodeSubtitleBuffer(subBytes).trimStart();
+    if (!/^WEBVTT/i.test(subText)) {
+      subText = srtToVtt(subText);
+    } else if (!subText.startsWith("WEBVTT")) {
+      subText = `WEBVTT${subText.slice(6)}`;
+    }
+    const sepMatch = /\r?\n[ \t]*\r?\n/.exec(subText);
+    const headerBlock = sepMatch ? subText.slice(0, sepMatch.index) : subText;
+    const hasExistingMap = /^X-TIMESTAMP-MAP[:=]/im.test(headerBlock);
+    const normalizedVtt = applyVttTimestampMap(
+      subText,
+      hasExistingMap ? undefined : resolvedMpegts,
+    );
+    return {
+      kind: "bytes",
+      status: upstream.status,
+      bytes: new TextEncoder().encode(normalizedVtt),
+      contentType: "text/vtt; charset=utf-8",
+      cacheControl: upstream.headers.get("Cache-Control"),
+    };
+  }
+
   const isSubtitleChunk =
     /\.(vtt|webvtt|srt)(\?|%|$)/i.test(chunkUrl) || upstreamCt.includes("text/vtt");
   const upstreamLen = Number(upstream.headers.get("Content-Length") || 0);
@@ -956,7 +1046,9 @@ async function processUpstreamChunk(
         contentType: resolveDefaultContentType(
           upstream.headers.get("Content-Type"),
           chunkUrl,
-          sniffPlayableContentType(prebufferedBytes, true) ?? undefined,
+          sniffPlayableContentType(prebufferedBytes, true, isAudioMedia) ??
+            undefined,
+          isAudioMedia,
         ),
         cacheControl: upstream.headers.get("Cache-Control"),
       };
@@ -968,7 +1060,12 @@ async function processUpstreamChunk(
   if (prebufferedBytes !== null) {
     rawBytes = prebufferedBytes;
   } else {
-    const peeked = await readUpstreamForUnwrap(upstream, MAX_UNWRAP_BYTES, signal);
+    const peeked = await readUpstreamForUnwrap(
+      upstream,
+      MAX_UNWRAP_BYTES,
+      signal,
+      isAudioMedia,
+    );
     if (peeked.kind === "passthrough") {
       return makeStreamOutcome(peeked.stream, peeked.contentType);
     }
@@ -976,7 +1073,11 @@ async function processUpstreamChunk(
   }
 
   const finalBytes = await unwrapChunkAsync(rawBytes);
-  const unwrappedCt = detectUnwrappedContentType(finalBytes, rawBytes);
+  const unwrappedCt = detectUnwrappedContentType(
+    finalBytes,
+    rawBytes,
+    isAudioMedia,
+  );
   if (unwrappedCt) {
     if (cacheKey) {
       unwrappedChunkCache.set(cacheKey, {
@@ -1014,7 +1115,8 @@ async function processUpstreamChunk(
     contentType: resolveDefaultContentType(
       upstream.headers.get("Content-Type"),
       chunkUrl,
-      sniffPlayableContentType(rawBytes, true) ?? undefined,
+      sniffPlayableContentType(rawBytes, true, isAudioMedia) ?? undefined,
+      isAudioMedia,
     ),
     cacheControl: upstream.headers.get("Cache-Control"),
     contentRange: upstream.headers.get("Content-Range"),
@@ -1032,6 +1134,7 @@ function outcomeToResponse(
       ua?: string;
       source?: string;
       unwrap?: string;
+      media?: string;
     };
     request: Request;
   },
@@ -1088,6 +1191,7 @@ export const proxyChunkHandler = async (
     ua?: string;
     source?: string;
     unwrap?: string;
+    media?: string;
   },
   request: Request,
 ): Promise<Response> => {
@@ -1134,12 +1238,18 @@ export const proxyChunkHandler = async (
     : chunkTimeout;
 
   try {
+    const isAudioMedia = query.media === "audio";
+    const isSubMedia = query.media === "sub";
+    const resolvedMpegts = isSubMedia
+      ? videoScraperService.getFirstPts(query.source || query.referer)
+      : undefined;
     const isKey =
       chunkUrl.includes(".key") ||
       chunkUrl.includes("/key") ||
       chunkUrl.includes("encryption.key");
     const isKeyOrPlaylist = isKey || chunkUrl.includes(".m3u8");
-    const isSubtitleChunk = /\.(vtt|webvtt|srt)(\?|%|$)/i.test(chunkUrl);
+    const isSubtitleChunk =
+      isSubMedia || /\.(vtt|webvtt|srt)(\?|%|$)/i.test(chunkUrl);
     const wantExplicitUnwrap = query.unwrap === "1" || query.unwrap === "true";
     const unwrapped = unwrapProxyUrl(chunkUrl);
     const isKnownMediaExt = /\.(ts|m4s|mp4|webm|mkv)($|\?)/i.test(chunkUrl);
@@ -1151,7 +1261,7 @@ export const proxyChunkHandler = async (
       (wantExplicitUnwrap || DISGUISED_SEGMENT_REGEX.test(chunkUrl));
 
     if (canCoalesce) {
-      const cacheKey = `${chunkUrl}|r=${headers.get("referer") || ""}|o=${headers.get("origin") || ""}|c=${headers.get("cookie") || ""}|u=${wantExplicitUnwrap ? "1" : "0"}`;
+      const cacheKey = `${chunkUrl}|r=${headers.get("referer") || ""}|o=${headers.get("origin") || ""}|c=${headers.get("cookie") || ""}|u=${wantExplicitUnwrap ? "1" : "0"}|m=${query.media || ""}`;
       const cached = unwrappedChunkCache.get(cacheKey);
       if (cached) {
         const resHeaders = new Headers();
@@ -1177,6 +1287,9 @@ export const proxyChunkHandler = async (
             isKeyOrPlaylist,
             isKnownMediaExt,
             wantExplicitUnwrap,
+            isAudioMedia,
+            isSubMedia,
+            resolvedMpegts,
             cacheKey,
             signal: sharedSignal,
             autoCleanupUnclaimed: true,
@@ -1199,6 +1312,9 @@ export const proxyChunkHandler = async (
       isKeyOrPlaylist,
       isKnownMediaExt,
       wantExplicitUnwrap,
+      isAudioMedia,
+      isSubMedia,
+      resolvedMpegts,
       signal: chunkSignal,
     });
     const directRes = outcomeToResponse(outcome, { chunkUrl, query, request });

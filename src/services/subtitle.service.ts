@@ -673,11 +673,35 @@ export class SubtitleService {
     );
     if (directOnly.length === 0) return;
 
-    const preferred = directOnly.filter((c) => {
-      const tag = candidateLangTag(c);
-      return /vietnamese|\bvi\b/.test(tag) || /english|\ben\b/.test(tag);
-    });
-    const targets = (preferred.length > 0 ? preferred : directOnly).slice(0, 2);
+    // Pick at most one track per language in priority order ("vi" then "en") so
+    // multiple English variants cannot crowd out Vietnamese prefetching.
+    const targets: RawSubtitleCandidate[] = [];
+    const seenUrls = new Set<string>();
+    for (const targetLang of ["vi", "en"]) {
+      const match = directOnly.find((c) => {
+        const code = canonicalizeLanguageCode(c.language || c.label);
+        if (code === targetLang) return true;
+        const tag = candidateLangTag(c);
+        return targetLang === "vi"
+          ? /vietnamese|\bvi\b/.test(tag)
+          : /english|\ben\b/.test(tag);
+      });
+      if (match && !seenUrls.has(match.url)) {
+        seenUrls.add(match.url);
+        targets.push(match);
+      }
+    }
+
+    if (targets.length === 0) {
+      for (const c of directOnly) {
+        if (targets.length >= 2) break;
+        if (!seenUrls.has(c.url)) {
+          seenUrls.add(c.url);
+          targets.push(c);
+        }
+      }
+    }
+
     for (const candidate of targets) {
       void this.getSubtitle(candidate.url, referer).catch(() => {});
     }

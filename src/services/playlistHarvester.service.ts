@@ -131,6 +131,7 @@ export class PlaylistHarvesterService {
     origin?: string,
     source?: string,
     ua?: string,
+    media?: string,
   ): Promise<string> {
     const headers: Record<string, string> = {};
     if (referer) headers["referer"] = referer;
@@ -149,6 +150,13 @@ export class PlaylistHarvesterService {
     const isDisguised = hasDisguisedMediaSegments(normalized);
     const isFmp4 = /#EXT-X-MAP:/i.test(normalized);
     const isNestedMaster = normalized.includes("#EXT-X-STREAM-INF");
+    const isSubPlaylist = media === "sub";
+    const isAudioPlaylist = media === "audio";
+    const mediaParam = isSubPlaylist
+      ? "&media=sub"
+      : isAudioPlaylist
+        ? "&media=audio"
+        : "";
     const refererParam = encodeURIComponent(referer || playlistUrl);
     const originParam = origin ? `&origin=${encodeURIComponent(origin)}` : "";
     const sourceParam = source ? `&source=${encodeURIComponent(source)}` : "";
@@ -157,15 +165,16 @@ export class PlaylistHarvesterService {
     return rewriteM3u8Playlist(normalized, playlistUrl, {
       proxySegmentUrl: (targetUrl) => {
         if (isNestedMaster) {
-          return `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}`;
+          return `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}${mediaParam}`;
         }
-        const isVttTarget = /\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl);
+        const isVttTarget =
+          isSubPlaylist || /\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl);
         const segUnwrap = isVttTarget ? "" : unwrapParam;
         return proxyChunkUrl(
           requestOrigin,
           targetUrl,
-          `url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}${segUnwrap}`,
-          { isFmp4 },
+          `url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}${segUnwrap}${mediaParam}`,
+          { isFmp4, isSub: isSubPlaylist },
         );
       },
     });

@@ -982,12 +982,20 @@ export class ScraperEngine {
               const isSubMime =
                 contentType.includes("text/vtt") ||
                 contentType.includes("application/x-subrip");
+              const isNonDialogueVtt =
+                /(?:^|[/_.-])(?:thumb(?:nail)?s?|sprite|storyboard|preview|chapters?|bif|trickplay)(?:[/_.-]|$)/i.test(
+                  resUrl,
+                );
               const isChunkedHlsSubSeg =
                 /(?:seg|segment|chunk|part|frag|sub|caption)[_-]?\d+\.vtt($|\?)/i.test(
                   resUrl,
-                ) || /[_-]\d+\.vtt($|\?)/i.test(resUrl);
+                ) ||
+                /[_-]\d+\.vtt($|\?)/i.test(resUrl) ||
+                /\/0*\d+\.vtt($|\?)/i.test(resUrl) ||
+                /fileSequence\d+\.vtt($|\?)/i.test(resUrl);
               if (
                 (isSubUrl || isSubMime) &&
+                !isNonDialogueVtt &&
                 !isChunkedHlsSubSeg &&
                 !isM3u8StreamUrl(resUrl) &&
                 capturedSubtitles.size < 12
@@ -1419,6 +1427,7 @@ export class ScraperEngine {
                     preferredServerName = switched;
                     preferredServerSwitchedAt = Date.now();
                     stagedFallbackVideo = null;
+                    capturedSubtitles.clear();
                     console.log(
                       `[SCRAPER-VOD] Switched to preferred high-quality server: "${switched}" (radio #${targetIdx})`,
                     );
@@ -1535,6 +1544,7 @@ export class ScraperEngine {
                 .catch(() => false);
               if (switched) {
                 cycleIndex++;
+                capturedSubtitles.clear();
                 console.log(
                   `[SCRAPER-VOD] No stream yet — cycling embed server (option #${cycleIndex})`,
                 );

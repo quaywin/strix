@@ -8,6 +8,7 @@ import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
 import {
   buildMasterPlaylistWithSubtitles,
   extractDurationFromMediaPlaylist,
+  extractFirstSegmentUrl,
   extractPlaylistDuration,
   flattenMasterChain,
   parseHlsSubtitleRenditions,
@@ -18,6 +19,7 @@ import {
   filterTracksByLanguages,
   isWyzieSubtitleUrl,
   missingLanguages,
+  scoreSubtitleRelease,
   type RawSubtitleCandidate,
   type SubtitleTrack,
 } from "../utils/subtitles";
@@ -53,6 +55,80 @@ interface CachedVideoPayload extends HarvestableVideoPayload {
   isNotFound?: boolean;
   subCandidates?: RawSubtitleCandidate[];
   unplayableSubtitleUrls?: Set<string>;
+  directSubtitleUrls?: Set<string>;
+}
+
+function decodeSubtitleUrlHint(rawUrl: string): string {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    const lastSeg = pathname.split("/").filter(Boolean).pop() || "";
+    if (/^[A-Za-z0-9_-]{24,}$/.test(lastSeg)) {
+      const b64 = lastSeg.replace(/-/g, "+").replace(/_/g, "/");
+      const decoded = Buffer.from(b64, "base64").toString("utf8");
+      if (/[\x20-\x7e]{10,}/.test(decoded)) {
+        return `${rawUrl} ${decoded}`;
+      }
+    }
+  } catch {}
+  return rawUrl;
+}
+
+type CapturedSubItem = {
+  url: string;
+  label?: string;
+  language?: string;
+  format?: "vtt" | "srt";
+  isDefault?: boolean;
+};
+
+function dedupeCapturedSubtitles(subs: CapturedSubItem[]): RawSubtitleCandidate[] {
+  const byLang = new Map<string, { item: CapturedSubItem; score: number }>();
+  let unknownPicked: CapturedSubItem | null = null;
+
+  for (const s of subs) {
+    const code = canonicalizeLanguageCode(s.language || s.label);
+    if (!code) {
+      if (!unknownPicked) unknownPicked = s;
+      continue;
+    }
+    const hint = `${s.label || ""} ${decodeSubtitleUrlHint(s.url)}`;
+    const score = scoreSubtitleRelease({
+      release: hint,
+      url: s.url,
+      format: s.format,
+      isExactLanguage: true,
+    });
+    const prev = byLang.get(code);
+    if (!prev || score > prev.score) {
+      byLang.set(code, {
+        item: prev?.item.isDefault && !s.isDefault ? { ...s, isDefault: true } : s,
+        score,
+      });
+    } else if (s.isDefault && !prev.item.isDefault) {
+      prev.item = { ...prev.item, isDefault: true };
+    }
+  }
+
+  const out: RawSubtitleCandidate[] = [];
+  for (const { item } of byLang.values()) {
+    out.push({
+      url: item.url,
+      label: item.label,
+      language: item.language,
+      format: item.format,
+      isDefault: item.isDefault,
+    });
+  }
+  if (unknownPicked) {
+    out.push({
+      url: unknownPicked.url,
+      label: unknownPicked.label,
+      language: unknownPicked.language,
+      format: unknownPicked.format,
+      isDefault: unknownPicked.isDefault,
+    });
+  }
+  return out;
 }
 
 /**
@@ -131,6 +207,7 @@ export class VideoScraperService {
     origin?: string,
     source?: string,
     ua?: string,
+    media?: string,
   ): Promise<string> {
     return playlistHarvesterService.getProxiedPlaylist(
       playlistUrl,
@@ -140,6 +217,7 @@ export class VideoScraperService {
       origin,
       source,
       ua,
+      media,
     );
   }
 
@@ -282,13 +360,27 @@ export class VideoScraperService {
           videoBody: effectiveBody,
           proxySegmentUrl: (targetUrl: string) =>
             `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(cdnReferer)}${cdnOriginParam}${cdnSourceParam}${cdnUaParam}`,
+          proxyAudioUrl: (targetUrl: string) =>
+            `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(cdnReferer)}${cdnOriginParam}${cdnSourceParam}${cdnUaParam}&media=audio`,
           proxySubtitleUrl: (targetUrl: string) => {
             const params = new URLSearchParams({ url: targetUrl, referer: url });
             const q = `${params.toString()}${durationParam}${ptsParam}`.replace(/\./g, "%2E");
             return `${requestOrigin}/proxy-sub/subs.m3u8?${q}`;
           },
+          proxySubtitlePlaylistUrl: (targetUrl: string) => {
+            const params = new URLSearchParams({
+              url: targetUrl,
+              referer: cdnReferer,
+            });
+            if (forwardable.origin) params.set("origin", forwardable.origin);
+            params.set("source", url);
+            if (forwardable["user-agent"]) params.set("ua", forwardable["user-agent"]);
+            params.set("media", "sub");
+            return `${requestOrigin}/playlist/subs.m3u8?${params.toString().replace(/\./g, "%2E")}`;
+          },
           excludedVariantUrls: payload.unplayableVariantUrls,
           excludedSubtitleUrls: payload.unplayableSubtitleUrls,
+          directSubtitleUrls: payload.directSubtitleUrls,
         })
       : undefined;
 
@@ -451,15 +543,9 @@ export class VideoScraperService {
     };
 
     if (videoReq.subtitles && videoReq.subtitles.length > 0) {
-      payload.subCandidates = videoReq.subtitles.map((s) => ({
-        url: s.url,
-        label: s.label,
-        language: s.language,
-        format: s.format,
-        isDefault: s.isDefault,
-      }));
+      payload.subCandidates = dedupeCapturedSubtitles(videoReq.subtitles);
       logger.info(
-        `Captured ${videoReq.subtitles.length} subtitle track(s) from page/player for: ${url}`,
+        `Captured ${videoReq.subtitles.length} subtitle track(s) (${payload.subCandidates.length} deduplicated) from page/player for: ${url}`,
         "VideoScraperService",
       );
     }
@@ -553,7 +639,73 @@ export class VideoScraperService {
       if (!baseHeaders["referer"]) baseHeaders["referer"] = url;
 
       const deadSubUrls = new Set<string>();
+      const directSubUrls = new Set<string>();
       const MAX_PROBE_BODY_BYTES = 262144;
+
+      const fetchWith403Fallback = async (
+        targetUrl: string,
+        reqHeaders: Record<string, string>,
+        timeoutMs: number,
+      ): Promise<Response> => {
+        let res = await smartFetch(targetUrl, {
+          headers: reqHeaders,
+          signal: withTimeoutSignal(timeoutMs, signal),
+        });
+        if (res.status === 403 && reqHeaders["referer"]) {
+          res.body?.cancel().catch(() => {});
+          const noRef = { ...reqHeaders };
+          delete noRef["referer"];
+          res = await smartFetch(targetUrl, {
+            headers: noRef,
+            signal: withTimeoutSignal(timeoutMs, signal),
+          });
+        }
+        if (res.status === 403 && reqHeaders["origin"]) {
+          res.body?.cancel().catch(() => {});
+          const noOrig = { ...reqHeaders };
+          delete noOrig["origin"];
+          delete noOrig["referer"];
+          res = await smartFetch(targetUrl, {
+            headers: noOrig,
+            signal: withTimeoutSignal(timeoutMs, signal),
+          });
+        }
+        return res;
+      };
+
+      const isFirstSubSegmentDead = async (
+        segUrl: string,
+        reqHeaders: Record<string, string>,
+      ): Promise<boolean> => {
+        try {
+          const segRes = await fetchWith403Fallback(segUrl, reqHeaders, 2500);
+          if (!segRes.ok) {
+            segRes.body?.cancel().catch(() => {});
+            return segRes.status >= 400 && segRes.status < 500 && segRes.status !== 429;
+          }
+          const segReader = segRes.body?.getReader();
+          let segHead = "";
+          if (segReader) {
+            let segBytes = 0;
+            const dec = new TextDecoder();
+            while (segBytes < 4096) {
+              const { value, done } = await segReader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                segHead += dec.decode(value, { stream: true });
+                segBytes += value.byteLength;
+              }
+            }
+            segReader.cancel().catch(() => {});
+          } else {
+            segHead = (await segRes.text()).slice(0, 4096);
+          }
+          return /^\s*<(?:!doctype|html)\b/i.test(segHead);
+        } catch {
+          return false;
+        }
+      };
+
       await Promise.all(
         selected.map(async (c) => {
           const reqHeaders: Record<string, string> = { ...baseHeaders };
@@ -562,29 +714,7 @@ export class VideoScraperService {
             if (cookie) reqHeaders["cookie"] = cookie;
           }
           try {
-            let res = await smartFetch(c.url, {
-              headers: reqHeaders,
-              signal: withTimeoutSignal(3000, signal),
-            });
-            if (res.status === 403 && reqHeaders["referer"]) {
-              res.body?.cancel().catch(() => {});
-              const noRef = { ...reqHeaders };
-              delete noRef["referer"];
-              res = await smartFetch(c.url, {
-                headers: noRef,
-                signal: withTimeoutSignal(3000, signal),
-              });
-            }
-            if (res.status === 403 && reqHeaders["origin"]) {
-              res.body?.cancel().catch(() => {});
-              const noOrig = { ...reqHeaders };
-              delete noOrig["origin"];
-              delete noOrig["referer"];
-              res = await smartFetch(c.url, {
-                headers: noOrig,
-                signal: withTimeoutSignal(3000, signal),
-              });
-            }
+            const res = await fetchWith403Fallback(c.url, reqHeaders, 3000);
             if (!res.ok) {
               res.body?.cancel().catch(() => {});
               // Only drop on definitive 4xx failures (not transient 429 / 5xx / synthetic 502).
@@ -624,11 +754,18 @@ export class VideoScraperService {
             const validDirectSub = /WEBVTT/i.test(head) || head.includes("-->");
             if (!validHls && !validDirectSub) {
               deadSubUrls.add(c.url);
-            } else if (validHls && completed && (/\.m3u8(\?|$)/i.test(c.url) || head.includes("#EXTM3U"))) {
-              playlistHarvesterService.cacheVariantBody(c.url, head);
-              if (!payload.variantUrls) payload.variantUrls = [];
-              if (!payload.variantUrls.includes(c.url)) {
-                payload.variantUrls.push(c.url);
+            } else if (validDirectSub && !validHls) {
+              directSubUrls.add(c.url);
+            } else if (validHls) {
+              const firstSegUrl = extractFirstSegmentUrl(head, c.url);
+              if (firstSegUrl && (await isFirstSubSegmentDead(firstSegUrl, reqHeaders))) {
+                deadSubUrls.add(c.url);
+              } else if (completed && (/\.m3u8(\?|$)/i.test(c.url) || head.includes("#EXTM3U"))) {
+                playlistHarvesterService.cacheVariantBody(c.url, head);
+                if (!payload.variantUrls) payload.variantUrls = [];
+                if (!payload.variantUrls.includes(c.url)) {
+                  payload.variantUrls.push(c.url);
+                }
               }
             }
           } catch {
@@ -636,6 +773,10 @@ export class VideoScraperService {
           }
         }),
       );
+
+      if (directSubUrls.size > 0) {
+        payload.directSubtitleUrls = directSubUrls;
+      }
 
       if (deadSubUrls.size > 0) {
         payload.unplayableSubtitleUrls = deadSubUrls;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import zlib from "node:zlib";
 import { app } from "../index";
+import { CONFIG } from "../src/config";
 import {
   buildMasterPlaylistWithSubtitles,
   extractDurationFromMediaPlaylist,
@@ -314,11 +315,14 @@ describe("buildMasterPlaylistWithSubtitles", () => {
     expect(result).toContain(
       '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,SUBTITLES="subs",CLOSED-CAPTIONS=NONE',
     );
-    expect(result).not.toContain("CHARACTERISTICS=");
+    expect(result).toContain(
+      'CHARACTERISTICS="public.accessibility.transcribes-spoken-dialog"',
+    );
+    expect(result).not.toContain("describes-music-and-sound");
     expect(result).toContain("https://cdn.example.com/movies/media.m3u8");
   });
 
-  it("enforces AVPlayer master rules: unique NAMEs, version >= 6, CLOSED-CAPTIONS=NONE, and no SDH characteristics", () => {
+  it("enforces AVPlayer master rules: unique NAMEs, version >= 6, CLOSED-CAPTIONS=NONE, and spoken-dialog characteristics", () => {
     const masterV3 = [
       "#EXTM3U",
       "#EXT-X-VERSION:3",
@@ -353,7 +357,10 @@ describe("buildMasterPlaylistWithSubtitles", () => {
       videoBody: masterV3,
     });
 
-    expect(out).not.toContain("CHARACTERISTICS=");
+    expect(out).toContain(
+      'CHARACTERISTICS="public.accessibility.transcribes-spoken-dialog"',
+    );
+    expect(out).not.toContain("describes-music-and-sound");
     expect(out).toContain("#EXT-X-VERSION:6");
     expect(out).not.toContain("#EXT-X-VERSION:3");
     expect(out).toContain('NAME="Vietnamese"');
@@ -1211,7 +1218,10 @@ describe("/scrape-video Endpoint", () => {
       );
       expect(masterRes.status).toBe(200);
       const masterText = await masterRes.text();
-      expect(masterText).not.toContain("CHARACTERISTICS=");
+      expect(masterText).toContain(
+        'CHARACTERISTICS="public.accessibility.transcribes-spoken-dialog"',
+      );
+      expect(masterText).not.toContain("describes-music-and-sound");
       expect(masterText).toContain("CLOSED-CAPTIONS=NONE");
       const subUriMatch = masterText.match(/#EXT-X-MEDIA:TYPE=SUBTITLES[^\n]*URI="([^"]+)"/);
       expect(subUriMatch?.[1]).toBeDefined();
@@ -2022,7 +2032,8 @@ describe("/scrape-video Endpoint", () => {
       expect(res.masterPlaylist).not.toContain("dead-vi.m3u8");
       expect(res.masterPlaylist).toContain("working-vi");
       // en1 recovered via retry without Referer and its body was cached in PlaylistHarvester
-      expect(res.masterPlaylist).toContain("en1.m3u8");
+      expect(res.masterPlaylist).toContain("/playlist/subs.m3u8?");
+      expect(res.masterPlaylist).toContain("en1%2Em3u8");
       expect(playlistHarvesterService.getVariantBody(`http://localhost:${cdn.port}/en1.m3u8`)).toBe(
         validEnM3u8,
       );
@@ -2051,7 +2062,7 @@ describe("/scrape-video Endpoint", () => {
         undefined,
         true,
       );
-      expect(transientRes.masterPlaylist).toContain("transient-sub.m3u8");
+      expect(transientRes.masterPlaylist).toContain("transient-sub%2Em3u8");
       expect(transientRes.masterPlaylist).toContain('NAME="Vietnamese"');
 
       // /proxy-chunk returns application/x-subrip; charset=utf-8 for .srt missing Content-Type
@@ -2068,6 +2079,205 @@ describe("/scrape-video Endpoint", () => {
       videoScraperService.invalidateCache(`http://localhost:${cdn.port}/watch/transient-sub-probe`);
       scraperService.invalidateCache(pageUrl);
       scraperService.invalidateCache(`http://localhost:${cdn.port}/watch/transient-sub-probe`);
+      cdn.stop(true);
+    }
+  });
+
+  it("serves audio fMP4 as audio/mp4, normalizes media=sub VTT timestamps, routes extensionless direct sub, drops dead sub segments, and dedupes captured subs", async () => {
+    const fmp4Moof = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18, 0x6d, 0x6f, 0x6f, 0x66,
+      ...new Array(16).fill(0),
+    ]);
+    const fmp4Init = new Uint8Array([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+      0x69, 0x73, 0x6f, 0x35, ...new Array(12).fill(0),
+    ]);
+
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response(
+            [
+              "#EXTM3U",
+              '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="/audio.m3u8"',
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="es",LANGUAGE="es",URI="/direct-es-no-ext"',
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="fr",LANGUAGE="fr",URI="/sub-fr-dead-seg.m3u8"',
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="de",LANGUAGE="de",URI="/sub-de-live.m3u8"',
+              '#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO="aud",SUBTITLES="subs"',
+              "/video.m3u8",
+            ].join("\n"),
+          );
+        }
+        if (p === "/audio.m3u8") {
+          return new Response(
+            '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MAP:URI="/a-init.png"\n#EXTINF:6.0,\n/a-seg0.png\n',
+          );
+        }
+        if (p === "/video.m3u8") {
+          return new Response(
+            '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MAP:URI="/v-init.png"\n#EXTINF:6.0,\n/v-seg0.png\n',
+          );
+        }
+        if (p === "/a-init.png" || p === "/v-init.png") {
+          return new Response(fmp4Init as BodyInit, {
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        if (p === "/a-seg0.png" || p === "/v-seg0.png") {
+          return new Response(fmp4Moof as BodyInit, {
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        if (p === "/direct-es-no-ext") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHola\n");
+        }
+        if (p === "/sub-fr-dead-seg.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:6.0,\n/fr-missing.vtt\n");
+        }
+        if (p === "/fr-missing.vtt") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (p === "/sub-de-live.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:6.0,\n/de-seg0\n");
+        }
+        if (p === "/de-seg0") {
+          return new Response("WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nHallo\n", {
+            headers: { "Content-Type": "text/plain" },
+          });
+        }
+        if (p === "/sub/VGhlLkhvdXNlbWFpZC4yMDI1LjEwODBwLlRTLlYyLkVOLVJHQi5zcnQ") {
+          return new Response("1\n00:00:01,000 --> 00:00:02,000\nTS rip\n");
+        }
+        if (p === "/sub/VGhlLkhvdXNlbWFpZC4yMDI1LjEwODBwLldFQlJpcC5OZW9Ob2lyLmVuLnNydA") {
+          return new Response("1\n00:00:01,000 --> 00:00:02,000\nWEBRip clean\n");
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/watch/istb-4fixes`;
+    const prevSubLangs = CONFIG.SUBTITLE_LANGUAGES;
+    CONFIG.SUBTITLE_LANGUAGES = "*";
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    videoScraperService.invalidateCache(pageUrl);
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: pageUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: [
+        "#EXTM3U",
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="/audio.m3u8"',
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="es",LANGUAGE="es",URI="/direct-es-no-ext"',
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="fr",LANGUAGE="fr",URI="/sub-fr-dead-seg.m3u8"',
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="de",LANGUAGE="de",URI="/sub-de-live.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO="aud",SUBTITLES="subs"',
+        "/video.m3u8",
+      ].join("\n"),
+      subtitles: [
+        {
+          url: `http://localhost:${cdn.port}/sub/VGhlLkhvdXNlbWFpZC4yMDI1LjEwODBwLlRTLlYyLkVOLVJHQi5zcnQ`,
+          label: "English",
+          language: "en",
+          format: "srt",
+        },
+        {
+          url: `http://localhost:${cdn.port}/sub/VGhlLkhvdXNlbWFpZC4yMDI1LjEwODBwLldFQlJpcC5OZW9Ob2lyLmVuLnNydA`,
+          label: "English",
+          language: "en",
+          format: "srt",
+        },
+      ],
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      const res = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      const master = res.masterPlaylist || "";
+
+      // Captured TS vs WEBRip deduplicated to WEBRip only
+      const enCaptured = res.subtitles.filter((s) => s.language === "en");
+      expect(enCaptured.length).toBe(1);
+      expect(enCaptured[0]!.url).toContain("LldFQlJpcC5OZW9Ob2ly");
+
+      // Dead first segment sub rendition dropped
+      expect(master).not.toContain("sub-fr-dead-seg");
+      // Extensionless direct VTT routed via /proxy-sub/subs.m3u8
+      expect(master).toContain("proxy-sub/subs.m3u8?url=");
+      expect(master).toContain("direct-es-no-ext");
+
+      // Audio playlist carries media=audio and serves audio/mp4 chunks; video keeps video/mp4
+      const audioPlMatch = master.match(/TYPE=AUDIO[^\n]*URI="([^"]+)"/);
+      expect(audioPlMatch?.[1]).toContain("media=audio");
+      const audioPlRes = await app.handle(
+        new Request(audioPlMatch![1]!.replace("http://localhost:5005", "http://localhost")),
+      );
+      expect(audioPlRes.status).toBe(200);
+      const audioPlBody = await audioPlRes.text();
+      const audioMapMatch = audioPlBody.match(/#EXT-X-MAP:URI="([^"]+)"/);
+      expect(audioMapMatch?.[1]).toContain("media=audio");
+      const audioSegLine = audioPlBody
+        .split("\n")
+        .find((l) => l.startsWith("http://") && l.includes("/proxy-chunk/segment.mp4"))!;
+      expect(audioSegLine).toContain("media=audio");
+      const audioInitRes = await app.handle(
+        new Request(audioMapMatch![1]!.replace("http://localhost:5005", "http://localhost")),
+      );
+      expect(audioInitRes.status).toBe(200);
+      expect(audioInitRes.headers.get("Content-Type")).toBe("audio/mp4");
+      const audioSegRes = await app.handle(
+        new Request(audioSegLine.replace("http://localhost:5005", "http://localhost")),
+      );
+      expect(audioSegRes.status).toBe(200);
+      expect(audioSegRes.headers.get("Content-Type")).toBe("audio/mp4");
+
+      const videoPlLine = master.split("\n").find((l) => l.startsWith("http://") && (l.includes("video%2Em3u8") || l.includes("video.m3u8")))!;
+      const videoPlRes = await app.handle(
+        new Request(videoPlLine.replace("http://localhost:5005", "http://localhost")),
+      );
+      const videoPlBody = await videoPlRes.text();
+      const videoSegLine = videoPlBody
+        .split("\n")
+        .find((l) => l.startsWith("http://") && l.includes("/proxy-chunk/segment.mp4"))!;
+      const videoSegRes = await app.handle(
+        new Request(videoSegLine.replace("http://localhost:5005", "http://localhost")),
+      );
+      expect(videoSegRes.status).toBe(200);
+      expect(videoSegRes.headers.get("Content-Type")).toBe("video/mp4");
+
+      // Upstream subtitle playlist routes via /playlist/subs.m3u8 and segments get X-TIMESTAMP-MAP
+      const deSubMatch = master.match(/NAME="German"[^\n]*URI="([^"]+)"/);
+      expect(deSubMatch?.[1]).toContain("/playlist/subs.m3u8?");
+      const dePlRes = await app.handle(
+        new Request(deSubMatch![1]!.replace("http://localhost:5005", "http://localhost")),
+      );
+      expect(dePlRes.status).toBe(200);
+      const dePlBody = await dePlRes.text();
+      const deSegLine = dePlBody
+        .split("\n")
+        .find((l) => l.startsWith("http://") && l.includes("/proxy-chunk/segment.vtt"))!;
+      expect(deSegLine).toContain("media=sub");
+      const deSegRes = await app.handle(
+        new Request(deSegLine.replace("http://localhost:5005", "http://localhost")),
+      );
+      expect(deSegRes.status).toBe(200);
+      expect(deSegRes.headers.get("Content-Type")).toBe("text/vtt; charset=utf-8");
+      const deSegText = await deSegRes.text();
+      expect(deSegText).toContain("X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0");
+      expect(deSegText).toContain("Hallo");
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevSubLangs;
+      scraperEngine.collectVideo = origCollect;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
       cdn.stop(true);
     }
   });

@@ -38,6 +38,9 @@ export const app = new Elysia()
     handleScrapeVideo(query, request),
   )
   .get("/playlist", ({ query, request }) => handlePlaylist(query, request))
+  .get("/playlist/:filename", ({ query, request }) =>
+    handlePlaylist(query, request),
+  )
   .get("/proxy-sub/subs.m3u8", ({ query, request }) =>
     proxySubHandler(query, request),
   )

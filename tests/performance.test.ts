@@ -404,6 +404,33 @@ describe("VideoScraperService & SubtitleService optimizations", () => {
     }
   });
 
+  it("prefetchDefaultSubtitles picks one track per priority language (vi then en) when multiple en tracks precede vi", async () => {
+    const subService = new SubtitleService();
+    const requestedUrls: string[] = [];
+    const origGet = subService.getSubtitle.bind(subService);
+    subService.getSubtitle = async (u) => {
+      requestedUrls.push(u);
+      return "WEBVTT\n\n";
+    };
+
+    try {
+      subService.prefetchDefaultSubtitles([
+        { url: "https://cdn.example.com/en-1.srt", language: "en", format: "srt" },
+        { url: "https://cdn.example.com/en-2.srt", language: "en", format: "srt" },
+        { url: "https://cdn.example.com/en-3.srt", language: "en", format: "srt" },
+        { url: "https://cdn.example.com/vi-wyzie.srt", language: "vi", format: "srt" },
+      ]);
+
+      await Bun.sleep(10);
+      expect(requestedUrls).toEqual([
+        "https://cdn.example.com/vi-wyzie.srt",
+        "https://cdn.example.com/en-1.srt",
+      ]);
+    } finally {
+      subService.getSubtitle = origGet;
+    }
+  });
+
   it("runs harvestVariantPlaylists concurrently with subtitle discovery", async () => {
     const events: string[] = [];
     const server = Bun.serve({

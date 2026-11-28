@@ -235,7 +235,7 @@ export function proxyChunkUrl(
   requestOrigin: string,
   targetUrl: string,
   query: string,
-  options?: { isFmp4?: boolean },
+  options?: { isFmp4?: boolean; isSub?: boolean },
 ): string {
   // Key URLs (e.g. encryption.key) are raw key bytes (AES-128 / 16 bytes), not media segments.
   // Bypass cosmetic segment extension and redundant 307 redirect.
@@ -248,8 +248,10 @@ export function proxyChunkUrl(
   }
 
   // Keep WebVTT subtitle segments as .vtt so HLS players and /proxy-chunk serve text/vtt.
-  if (/\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl)) {
-    return `${requestOrigin}/proxy-chunk/segment.vtt?${query}`;
+  // Encode dots in query as %2E when `isSub` is set so extension-strict demuxers resolve `.vtt`.
+  if (options?.isSub || /\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl)) {
+    const finalQuery = options?.isSub ? query.replace(/\./g, "%2E") : query;
+    return `${requestOrigin}/proxy-chunk/segment.vtt?${finalQuery}`;
   }
 
   // % also terminates the match: wrapped URLs (megacloud ts-proxy) carry the
@@ -432,9 +434,12 @@ export function buildMasterPlaylistWithSubtitles(
   options: {
     videoBody?: string;
     proxySegmentUrl?: (url: string) => string;
+    proxyAudioUrl?: (url: string) => string;
     proxySubtitleUrl?: (url: string) => string;
+    proxySubtitlePlaylistUrl?: (url: string) => string;
     excludedVariantUrls?: Set<string>;
     excludedSubtitleUrls?: Set<string>;
+    directSubtitleUrls?: Set<string>;
     maxResolutionWidth?: number;
     maxResolutionHeight?: number;
   } = {},
@@ -509,7 +514,7 @@ export function buildMasterPlaylistWithSubtitles(
             t.proxyUrl.includes("/subs.m3u8") || t.proxyUrl.includes("playlist=1")
               ? t.proxyUrl
               : `${t.proxyUrl}${t.proxyUrl.includes("?") ? "&" : "?"}playlist=1`;
-          return `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="${uniqueName}",DEFAULT=${t.default ? "YES" : "NO"},AUTOSELECT=YES,FORCED=NO,LANGUAGE="${t.language}",URI="${subUri}"`;
+          return `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="${uniqueName}",DEFAULT=${t.default ? "YES" : "NO"},AUTOSELECT=YES,FORCED=NO,LANGUAGE="${t.language}",CHARACTERISTICS="public.accessibility.transcribes-spoken-dialog",URI="${subUri}"`;
         })
         .join("\n")
     : "";
@@ -696,18 +701,29 @@ export function buildMasterPlaylistWithSubtitles(
           }
         }
         const uri = extMediaAttr(tag, "URI");
-        if (uri && (options.proxySegmentUrl || options.proxySubtitleUrl)) {
+        if (
+          uri &&
+          (options.proxySegmentUrl ||
+            options.proxySubtitleUrl ||
+            options.proxySubtitlePlaylistUrl)
+        ) {
           try {
             const absoluteUri = resolveUrlWithBaseParams(uri, videoUrl);
             const isDirectSubFile =
-              /\.(vtt|webvtt|srt)(\?|$)/i.test(absoluteUri) &&
-              !/\.m3u8(\?|$)/i.test(absoluteUri);
+              (/\.(vtt|webvtt|srt)(\?|$)/i.test(absoluteUri) &&
+                !/\.m3u8(\?|$)/i.test(absoluteUri)) ||
+              Boolean(
+                options.directSubtitleUrls?.has(absoluteUri) ||
+                  options.directSubtitleUrls?.has(uri),
+              );
             const wrappedUri =
               isDirectSubFile && options.proxySubtitleUrl
                 ? options.proxySubtitleUrl(absoluteUri)
-                : options.proxySegmentUrl
-                  ? options.proxySegmentUrl(absoluteUri)
-                  : absoluteUri;
+                : options.proxySubtitlePlaylistUrl
+                  ? options.proxySubtitlePlaylistUrl(absoluteUri)
+                  : options.proxySegmentUrl
+                    ? options.proxySegmentUrl(absoluteUri)
+                    : absoluteUri;
             resultLines.push(tag.replace(/URI=["'][^"']+["']/i, `URI="${wrappedUri}"`));
             continue;
           } catch {}
@@ -717,11 +733,12 @@ export function buildMasterPlaylistWithSubtitles(
       }
 
       // Upstream audio rendition playlists route through strix
+      const audioProxy = options.proxyAudioUrl ?? options.proxySegmentUrl;
       if (trimmed.startsWith("#EXT-X-MEDIA:") && /TYPE=AUDIO/i.test(trimmed)) {
         const uri = extMediaAttr(trimmed, "URI");
-        if (uri && options.proxySegmentUrl) {
+        if (uri && audioProxy) {
           try {
-            const wrappedUri = options.proxySegmentUrl(
+            const wrappedUri = audioProxy(
               resolveUrlWithBaseParams(uri, videoUrl),
             );
             resultLines.push(trimmed.replace(/URI="([^"]+)"/i, `URI="${wrappedUri}"`));

@@ -105,6 +105,8 @@ export const handleScrapeVideo = async (
       return proxyChunkUrl(requestOrigin, extracted.video.url, params.toString());
     })();
 
+    const reqUa = (request.headers.get("user-agent") || "").slice(0, 60);
+
     if (wantJson) {
       const fallbackParam = fallback
         ? `&fallback=${encodeURIComponent(fallback)}`
@@ -114,6 +116,10 @@ export const handleScrapeVideo = async (
         ? `${requestOrigin}/scrape-video/master.m3u8?url=${encodeURIComponent(effectiveUrl)}${fallbackParam}${wantEmbed ? "&embed=true" : ""}${serverParam}`
         : undefined;
 
+      logger.info(
+        `Served /scrape-video (json, subs=${extracted.subtitles.length}, cache=${Boolean(extracted.fromCache)}, ua=${reqUa}) for: ${effectiveUrl}`,
+        "ScrapeVideo",
+      );
       return new Response(
         JSON.stringify({
           format: isM3u8 ? "m3u8" : extracted.video.format,
@@ -132,10 +138,18 @@ export const handleScrapeVideo = async (
     }
 
     if (!isM3u8) {
+      logger.info(
+        `Served /scrape-video (redirect, subs=${extracted.subtitles.length}, cache=${Boolean(extracted.fromCache)}, ua=${reqUa}) for: ${effectiveUrl}`,
+        "ScrapeVideo",
+      );
       return Response.redirect(directStreamUrl, 302);
     }
 
     const playlistContent = extracted.masterPlaylist || "";
+    logger.info(
+      `Served /scrape-video (m3u8, subs=${extracted.subtitles.length}, cache=${Boolean(extracted.fromCache)}, ua=${reqUa}) for: ${effectiveUrl}`,
+      "ScrapeVideo",
+    );
     return new Response(playlistContent, {
       status: 200,
       headers: {
@@ -169,6 +183,7 @@ export const handlePlaylist = async (
     origin?: string;
     source?: string;
     ua?: string;
+    media?: string;
   },
   request: Request,
 ): Promise<Response> => {
@@ -191,6 +206,7 @@ export const handlePlaylist = async (
       query.origin,
       query.source,
       query.ua,
+      query.media,
     );
     return new Response(rewritten, {
       status: 200,
@@ -205,6 +221,10 @@ export const handlePlaylist = async (
     if (request.signal?.aborted || e.name === "AbortError") {
       return new Response(null, { status: 499 });
     }
+    logger.warn(
+      `Playlist 502 (media=${query.media || "video"}, ua=${(request.headers.get("user-agent") || "").slice(0, 60)}, err=${e?.message || "unknown"}) for: ${playlistUrl.slice(0, 120)}`,
+      "Playlist",
+    );
     return new Response(
       JSON.stringify({ error: e.message || "Failed to load playlist" }),
       {
