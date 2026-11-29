@@ -647,4 +647,63 @@ describe("Level 2 speech-activity MCC alignment & verifySpeechAlignment", () => 
       expect(palContradicted.transform.scale).toBeLessThan(1.01);
     }
   });
+
+  it("rescues shifted tracks with lingering reading-comfort tails while keeping already-synced and unrelated tracks untouched", () => {
+    // Realistic conversational bursts (~1 line every 3.5s): 1.6s spoken audio,
+    // while lingering subtitles extend up to 5.5s (clamped before next cue) -> ~85% duty wall of 1s.
+    const tightOnsets = dialogueOnsets(60, 5400, 1500, 606);
+    const tightClusters: SpeechCluster[] = [400, 1200, 2400, 3600, 4600].map(
+      (w0) => ({
+        windowStart: w0,
+        windowEnd: w0 + 60,
+        segments: tightOnsets
+          .filter((t) => t + 1.6 > w0 && t < w0 + 60)
+          .map((t) => ({
+            start: Math.max(w0, t),
+            end: Math.min(w0 + 60, t + 1.6),
+          })),
+      }),
+    );
+
+    // Subtitles shifted 14.4s early AND extended across pauses up to next cue
+    const lingeringShiftedVtt = vtt(
+      tightOnsets.map((t, idx) => {
+        const nextT = tightOnsets[idx + 1] ?? t + 5.0;
+        const end = Math.min(nextT - 0.05, t + 5.5);
+        return [t - 14.4, end - 14.4] as [number, number];
+      }),
+    );
+    const rescued = alignSpeechActivity(tightClusters, lingeringShiftedVtt, {
+      windowSec: 180,
+    });
+    expect(rescued.ok).toBe(true);
+    if (rescued.ok) {
+      expect(Math.abs(rescued.transform.offset - 14.4)).toBeLessThan(0.8);
+    }
+
+    // Already-synced track with lingering tails must NOT be shifted
+    const lingeringSyncedVtt = vtt(
+      tightOnsets.map((t, idx) => {
+        const nextT = tightOnsets[idx + 1] ?? t + 5.0;
+        return [t, Math.min(nextT - 0.05, t + 5.5)] as [number, number];
+      }),
+    );
+    const syncedCheck = alignSpeechActivity(tightClusters, lingeringSyncedVtt, {
+      windowSec: 180,
+    });
+    expect(syncedCheck.ok).toBe(false);
+
+    // Unrelated cues with lingering tails must still be rejected
+    const rand = rng(808);
+    const lingeringRandomVtt = vtt(
+      Array.from({ length: 700 }, (_, i) => {
+        const s = 40 + i * 7.5 + rand() * 3;
+        return [s, s + 5.0] as [number, number];
+      }),
+    );
+    expect(
+      alignSpeechActivity(tightClusters, lingeringRandomVtt, { windowSec: 180 })
+        .ok,
+    ).toBe(false);
+  });
 });

@@ -584,4 +584,176 @@ describe("SubtitleService Level 2 verify/fallback & scoped cache isolation", () 
       globalThis.fetch = realFetch;
     }
   });
+
+  it("cross-aligns failed Audio-VAD track via calibrated EN sibling and checks all backupUrls", async () => {
+    // Uneven dialogue rhythm across 4200s
+    const audioOnsets: number[] = [];
+    let t = 55;
+    let seed = 7;
+    while (audioOnsets.length < 180 && t < 4100) {
+      audioOnsets.push(t);
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      t += 3.5 + (seed % 11);
+    }
+
+    // 5 audio speech clusters across the movie
+    const speechClusters = [350, 1100, 1900, 2700, 3500].map((w0) => ({
+      windowStart: w0,
+      windowEnd: w0 + 180,
+      segments: audioOnsets
+        .filter((o) => o + 1.8 > w0 && o < w0 + 180)
+        .map((o) => ({
+          start: Math.max(w0, o),
+          end: Math.min(w0 + 180, o + 1.8),
+        })),
+    }));
+
+    // EN is 14.4s early linearly -> Audio-VAD calibrates EN cleanly (+14.4s)
+    const enBody = makeSpeechCuesVtt(
+      audioOnsets.map((o) => o - 14.4),
+      "EN-line",
+    );
+    // VI has a severe mid-movie cut jump (first half -14.4s, second half +12s) -> fails linear Audio-VAD,
+    // so only cross-align against calibrated EN (with piecewise refinement) can rescue VI!
+    const viBody = makeSpeechCuesVtt(
+      audioOnsets.map((o) => (o < 2100 ? o - 14.4 : o + 12.0)),
+      "VI-cut-line",
+    );
+
+    // Also verify second backupUrl promotion when primary & backup[0] are unrelated
+    const badPrimaryUrl = "https://sub.wyzie.io/c/bad-primary-99999.srt";
+    const badBackup0Url = "https://sub.wyzie.io/c/bad-backup0-99999.srt";
+    const goodBackup1Url = "https://sub.wyzie.io/c/good-backup1-99999.srt";
+    const badUnrelatedBody = makeSpeechCuesVtt(
+      Array.from({ length: 40 }, (_, i) => 1500 + i * 21),
+      "Bad-sub",
+    );
+    const goodBackup1Body = makeSpeechCuesVtt(
+      audioOnsets.map((o) => o - 5.0),
+      "Good-backup-1",
+    );
+
+    const wyzieViUrl = "https://sub.wyzie.io/c/cross-vi-99999.srt";
+    const wyzieEnUrl = "https://sub.wyzie.io/c/cross-en-99999.srt";
+    const embedUrl = "https://player.cinezo.live/embed/movie/99999";
+
+    class MockAudioSubtitleService extends SubtitleService {
+      protected override async extractAudioClusters() {
+        return {
+          clusters: speechClusters,
+          engine: "silero-vad" as const,
+          playlistIsAudioOnly: true,
+          fetchedBytes: 256_000,
+        };
+      }
+    }
+
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === wyzieViUrl) return Promise.resolve(new Response(viBody));
+      if (u === wyzieEnUrl) return Promise.resolve(new Response(enBody));
+      if (u === badPrimaryUrl || u === badBackup0Url) {
+        return Promise.resolve(new Response(badUnrelatedBody));
+      }
+      if (u === goodBackup1Url) return Promise.resolve(new Response(goodBackup1Body));
+      if (u.includes("cache.vdrk.site")) {
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      return Promise.reject(new Error(`Unexpected fetch ${u}`));
+    }) as typeof fetch;
+
+    try {
+      const svc = new MockAudioSubtitleService();
+      const candidates = [
+        { url: wyzieViUrl, language: "vi", format: "srt" as const },
+        { url: wyzieEnUrl, language: "en", format: "srt" as const },
+      ];
+      svc.normalizeCandidates(candidates, "http://localhost:5005", embedUrl);
+      svc.calibrateWyzieSubtitles(candidates, embedUrl, {
+        videoUrl: "https://cdn.example.com/99999/index.m3u8",
+        duration: 4200,
+        audioSyncMode: "verify",
+      });
+
+      const [calibratedVi, calibratedEn] = await Promise.all([
+        svc.getSubtitle(wyzieViUrl, embedUrl),
+        svc.getSubtitle(wyzieEnUrl, embedUrl),
+      ]);
+
+      const enCues = extractCueTimings(calibratedEn);
+      const viCues = extractCueTimings(calibratedVi);
+      expect(enCues[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+      expect(viCues[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+      expect(viCues[viCues.length - 1]!.start).toBeCloseTo(
+        audioOnsets[audioOnsets.length - 1]!,
+        0,
+      );
+
+      // Test backup[1] promotion when backup[0] also fails
+      const svc2 = new MockAudioSubtitleService();
+      const candidates2 = [
+        {
+          url: badPrimaryUrl,
+          language: "vi",
+          format: "srt" as const,
+          backupUrls: [badBackup0Url, goodBackup1Url],
+        },
+      ];
+      svc2.normalizeCandidates(candidates2, "http://localhost:5005", `${embedUrl}-2`);
+      svc2.calibrateWyzieSubtitles(candidates2, `${embedUrl}-2`, {
+        videoUrl: "https://cdn.example.com/99999-2/index.m3u8",
+        duration: 4200,
+        audioSyncMode: "fallback",
+      });
+      const promotedOut = await svc2.getSubtitle(badPrimaryUrl, `${embedUrl}-2`);
+      expect(promotedOut).toContain("Good-backup-1");
+      expect(extractCueTimings(promotedOut)[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+
+      // Verify waitForCalibration waits past 1200ms (up to 2800ms) for external Wyzie tracks
+      class SlowAudioSubtitleService extends SubtitleService {
+        protected override async extractAudioClusters() {
+          await Bun.sleep(1350);
+          return {
+            clusters: speechClusters,
+            engine: "silero-vad" as const,
+            playlistIsAudioOnly: true,
+            fetchedBytes: 256_000,
+          };
+        }
+      }
+      const svc3 = new SlowAudioSubtitleService();
+      const slowUrl = "https://sub.wyzie.io/c/slow-wait-99999.srt";
+      const slowBody = makeSpeechCuesVtt(
+        audioOnsets.map((o) => o - 14.4),
+        "Slow-wait",
+      );
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = ((input: RequestInfo | URL) => {
+        const u = typeof input === "string" ? input : input.toString();
+        if (u === slowUrl) return Promise.resolve(new Response(slowBody));
+        if (u.includes("cache.vdrk.site")) {
+          return Promise.resolve(new Response("Not Found", { status: 404 }));
+        }
+        return prevFetch(input, {});
+      }) as typeof fetch;
+      try {
+        svc3.calibrateWyzieSubtitles(
+          [{ url: slowUrl, language: "vi", format: "srt" as const }],
+          `${embedUrl}-3`,
+          {
+            videoUrl: "https://cdn.example.com/99999-3/index.m3u8",
+            duration: 4200,
+            audioSyncMode: "fallback",
+          },
+        );
+        const slowOut = await svc3.getSubtitle(slowUrl, `${embedUrl}-3`);
+        expect(extractCueTimings(slowOut)[0]!.start).toBeCloseTo(audioOnsets[0]!, 0);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
 });

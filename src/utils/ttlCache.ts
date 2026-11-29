@@ -59,11 +59,14 @@ export class TtlCache<T> {
     this.cache.delete(key);
   }
 
-  deletePrefix(prefix: string, predicate?: (value: T) => boolean): boolean {
+  deletePrefix(
+    prefix: string,
+    predicate?: (value: T, key: string) => boolean,
+  ): boolean {
     let deletedAny = false;
     for (const [key, entry] of this.cache.entries()) {
       if (key.startsWith(prefix)) {
-        if (!predicate || predicate(entry.value)) {
+        if (!predicate || predicate(entry.value, key)) {
           this.cache.delete(key);
           deletedAny = true;
         }
@@ -72,7 +75,10 @@ export class TtlCache<T> {
     return deletedAny;
   }
 
-  findByPrefix(prefix: string): T | undefined {
+  findByPrefix(
+    prefix: string,
+    predicate?: (value: T, key: string) => boolean,
+  ): T | undefined {
     const now = Date.now();
     for (const [key, entry] of this.cache.entries()) {
       if (key.startsWith(prefix)) {
@@ -80,7 +86,9 @@ export class TtlCache<T> {
           this.cache.delete(key);
           continue;
         }
-        return entry.value;
+        if (!predicate || predicate(entry.value, key)) {
+          return entry.value;
+        }
       }
     }
     return undefined;

@@ -976,28 +976,16 @@ function scanAudioWithPalHysteresis(
   return normalBest;
 }
 
-/**
- * Aligns a target WebVTT track directly against sampled audio speech-activity
- * clusters using Matthews Correlation Coefficient (MCC) across 100ms bins.
- */
-export function alignSpeechActivity(
-  clusters: SpeechCluster[],
-  targetVtt: string,
-  opts: { windowSec?: number; videoDuration?: number } = {},
+const LINGERING_CUE_CAP_S = 2.2;
+
+function runSpeechActivityPass(
+  raster: RasterizedClusters,
+  cues: Array<{ start: number; end: number }>,
+  windowSec: number,
+  maxClusterEnd: number,
+  videoDuration?: number,
 ): AlignmentResult {
-  const cues = extractCueTimings(targetVtt);
-  if (cues.length < MIN_CUES) {
-    return { ok: false, reason: "not_enough_cues" };
-  }
-
-  const raster = rasterizeClusters(clusters);
-  if (raster.totalSpeechBins < 60 || raster.totalSilenceBins < 60) {
-    return { ok: false, reason: "not_enough_cues" };
-  }
-
-  const windowSec = Math.max(10, Math.floor(opts.windowSec ?? COARSE_WINDOW_S));
   const maxCueEnd = cues[cues.length - 1]!.end;
-  const maxClusterEnd = Math.max(...clusters.map((c) => c.windowEnd));
   const subMask = buildSubtitleSpeechMask(
     cues,
     Math.max(maxCueEnd, maxClusterEnd) + windowSec + 30,
@@ -1008,7 +996,7 @@ export function alignSpeechActivity(
     subMask,
     windowSec,
     maxCueEnd,
-    opts.videoDuration,
+    videoDuration,
   );
   let { bestScale, bestOffset, bestMcc, bestTp } = scan;
   const { identityMcc } = scan;
@@ -1051,7 +1039,7 @@ export function alignSpeechActivity(
       );
       const jumpedToPal =
         Math.abs(bestScale - 1) <= 0.01 && Math.abs(clampedScale - 1) > 0.01;
-      if (isAudioScalePlausible(clampedScale, maxCueEnd, opts.videoDuration)) {
+      if (isAudioScalePlausible(clampedScale, maxCueEnd, videoDuration)) {
         const fitEval = computeSpeechMccRange(
           raster.audioBins,
           raster.audioBinTimes,
@@ -1121,6 +1109,62 @@ export function alignSpeechActivity(
       identityScore: Math.max(0, identityMcc),
     },
   };
+}
+
+/**
+ * Aligns a target WebVTT track directly against sampled audio speech-activity
+ * clusters using Matthews Correlation Coefficient (MCC) across 100ms bins.
+ */
+export function alignSpeechActivity(
+  clusters: SpeechCluster[],
+  targetVtt: string,
+  opts: { windowSec?: number; videoDuration?: number } = {},
+): AlignmentResult {
+  const cues = extractCueTimings(targetVtt);
+  if (cues.length < MIN_CUES) {
+    return { ok: false, reason: "not_enough_cues" };
+  }
+
+  const raster = rasterizeClusters(clusters);
+  if (raster.totalSpeechBins < 60 || raster.totalSilenceBins < 60) {
+    return { ok: false, reason: "not_enough_cues" };
+  }
+
+  const windowSec = Math.max(10, Math.floor(opts.windowSec ?? COARSE_WINDOW_S));
+  const maxClusterEnd = Math.max(...clusters.map((c) => c.windowEnd));
+
+  const primary = runSpeechActivityPass(
+    raster,
+    cues,
+    windowSec,
+    maxClusterEnd,
+    opts.videoDuration,
+  );
+  if (primary.ok || primary.reason !== "low_confidence") {
+    return primary;
+  }
+
+  // Fallback for subtitles with lingering reading-comfort tails (e.g. cues
+  // extended across pauses): cap cue durations before retrying MCC.
+  const longCueCount = cues.filter(
+    (c) => c.end - c.start > LINGERING_CUE_CAP_S + 0.25,
+  ).length;
+  if (longCueCount < cues.length * 0.2) {
+    return primary;
+  }
+
+  const trimmedCues = cues.map((c) => ({
+    start: c.start,
+    end: Math.min(c.end, c.start + LINGERING_CUE_CAP_S),
+  }));
+  const trimmed = runSpeechActivityPass(
+    raster,
+    trimmedCues,
+    windowSec,
+    maxClusterEnd,
+    opts.videoDuration,
+  );
+  return trimmed.ok ? trimmed : primary;
 }
 
 /**

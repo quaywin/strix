@@ -36,11 +36,10 @@ interface WyzieApiEntry {
 }
 
 /**
- * Queries Wyzie for subtitles of a TMDB title. Scores releases to prefer clean
- * WEB-DL/BluRay dialogue tracks over CAM/TS/Forced/SDH/machine-translated entries,
- * keeps the best track per configured language, and attaches backup URLs.
+ * Queries Wyzie for subtitles of a TMDB title and preserves HTTP status metadata
+ * so callers can distinguish transient upstream failures (429/5xx) from an empty result.
  */
-export async function fetchWyzieSubtitles(
+export async function fetchWyzieSubtitlesDetailed(
   apiKey: string,
   opts: {
     tmdbId: string;
@@ -50,7 +49,7 @@ export async function fetchWyzieSubtitles(
     signal?: AbortSignal;
     targetFps?: number;
   },
-): Promise<WyzieSubtitle[]> {
+): Promise<{ ok: boolean; status: number; subtitles: WyzieSubtitle[] }> {
   const params = new URLSearchParams({ key: apiKey, id: opts.tmdbId });
   if (opts.season) params.set("season", String(opts.season));
   if (opts.episode) params.set("episode", String(opts.episode));
@@ -62,15 +61,15 @@ export async function fetchWyzieSubtitles(
     headers: { accept: "application/json" },
     signal: withTimeoutSignal(8000, opts.signal),
   });
-  if (!res.ok) return [];
+  if (!res.ok) return { ok: false, status: res.status, subtitles: [] };
 
   let body: WyzieApiEntry[];
   try {
     body = (await res.json()) as WyzieApiEntry[];
   } catch {
-    return [];
+    return { ok: false, status: 502, subtitles: [] };
   }
-  if (!Array.isArray(body)) return [];
+  if (!Array.isArray(body)) return { ok: true, status: 200, subtitles: [] };
 
   const allowed = new Set(
     opts.languages.map((l) => canonicalizeLanguageCode(l)).filter(Boolean),
@@ -127,7 +126,27 @@ export async function fetchWyzieSubtitles(
     }
     picked.push(out);
   }
-  return picked;
+  return { ok: true, status: 200, subtitles: picked };
+}
+
+/**
+ * Queries Wyzie for subtitles of a TMDB title. Scores releases to prefer clean
+ * WEB-DL/BluRay dialogue tracks over CAM/TS/Forced/SDH/machine-translated entries,
+ * keeps the best track per configured language, and attaches backup URLs.
+ */
+export async function fetchWyzieSubtitles(
+  apiKey: string,
+  opts: {
+    tmdbId: string;
+    season?: number;
+    episode?: number;
+    languages: string[];
+    signal?: AbortSignal;
+    targetFps?: number;
+  },
+): Promise<WyzieSubtitle[]> {
+  const { subtitles } = await fetchWyzieSubtitlesDetailed(apiKey, opts);
+  return subtitles;
 }
 
 /** Maps Wyzie entries to subtitle candidates (URL is used as-is). */

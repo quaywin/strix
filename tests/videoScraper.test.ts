@@ -24,6 +24,7 @@ import { videoScraperService } from "../src/services/videoScraper.service";
 import { scraperEngine } from "../src/scraper/ScraperEngine";
 import { scraperService } from "../src/services/scraper.service";
 import { SubtitleService, subtitleService } from "../src/services/subtitle.service";
+import { DEFAULT_USER_AGENT } from "../src/utils/http";
 
 describe("Subtitles Utilities (srtToVtt)", () => {
   it("converts standard SRT format to WebVTT", () => {
@@ -892,6 +893,7 @@ describe("/scrape-video Endpoint", () => {
       ]);
     } finally {
       videoScraperService.extractVideo = origExtract;
+      videoScraperService.invalidateCache("https://vidnest.fun/movie/157336");
     }
   });
 
@@ -928,6 +930,7 @@ describe("/scrape-video Endpoint", () => {
       expect(data.masterPlaylistUrl).toContain("fallback=");
     } finally {
       videoScraperService.extractVideo = origExtract;
+      videoScraperService.invalidateCache("https://vidnest.fun/movie/157336");
     }
   });
 
@@ -2688,6 +2691,851 @@ describe("/scrape-video Endpoint", () => {
       const outBytes = new Uint8Array(await res.arrayBuffer());
       expect(outBytes).toEqual(ts);
     } finally {
+      cdn.stop(true);
+    }
+  });
+
+  it("caches fallback alias across /scrape-video calls, honors ?fresh=1, recovers when fallback dies, and guards self-fallback", async () => {
+    const origExtract = videoScraperService.extractVideo.bind(videoScraperService);
+    const primary = "https://primary.example.com/embed/movie/888888";
+    const fallback = "https://fallback.example.com/movie/888888";
+    let primaryShouldFail = true;
+    let fallbackShouldFail = false;
+    const calls: Array<{ url: string; forceFresh: boolean }> = [];
+
+    videoScraperService.extractVideo = (async (
+      url: string,
+      _origin: string,
+      _isEmbed: boolean = false,
+      _signal?: AbortSignal,
+      forceFresh: boolean = false,
+    ) => {
+      calls.push({ url, forceFresh });
+      if (url === primary) {
+        if (primaryShouldFail) {
+          throw new Error("No playable video source found on page");
+        }
+        return {
+          video: { url: "https://cdn.example.com/primary.m3u8", format: "m3u8", headers: {} },
+          subtitles: [],
+          masterPlaylist: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhttps://cdn.example.com/p.m3u8",
+          extractedAt: Date.now(),
+        };
+      }
+      if (url === fallback) {
+        if (fallbackShouldFail) {
+          throw new Error("No playable video source found on page");
+        }
+        return {
+          video: { url: "https://cdn.example.com/fallback.m3u8", format: "m3u8", headers: {} },
+          subtitles: [],
+          masterPlaylist: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhttps://cdn.example.com/f.m3u8",
+          extractedAt: Date.now(),
+        };
+      }
+      throw new Error("Unexpected URL");
+    }) as typeof videoScraperService.extractVideo;
+
+    const reqUrl = `http://localhost/scrape-video?url=${encodeURIComponent(primary)}&fallback=${encodeURIComponent(fallback)}&json=1`;
+
+    try {
+      // 1. Primary fails -> falls back and records alias
+      const res1 = await app.handle(new Request(reqUrl));
+      expect(res1.status).toBe(200);
+      expect(calls).toEqual([
+        { url: primary, forceFresh: false },
+        { url: fallback, forceFresh: false },
+      ]);
+
+      // 2. Subsequent call skips dead primary and resolves directly via fallback alias
+      calls.length = 0;
+      const res2 = await app.handle(new Request(reqUrl));
+      expect(res2.status).toBe(200);
+      expect(calls).toEqual([{ url: fallback, forceFresh: false }]);
+
+      // 3. invalidateCache(fallback) clears the alias pointing to it
+      videoScraperService.invalidateCache(fallback);
+      calls.length = 0;
+      const res3 = await app.handle(new Request(reqUrl));
+      expect(res3.status).toBe(200);
+      expect(calls).toEqual([
+        { url: primary, forceFresh: false },
+        { url: fallback, forceFresh: false },
+      ]);
+
+      // 4. invalidateCache(primary) clears the alias from primary side too
+      videoScraperService.invalidateCache(primary);
+      expect(videoScraperService.getFallbackAlias(primary)).toBeUndefined();
+
+      // Re-seed alias, then test ?fresh=1 clears alias and retries primary
+      await app.handle(new Request(reqUrl));
+      calls.length = 0;
+      primaryShouldFail = false;
+      const resFresh = await app.handle(new Request(`${reqUrl}&fresh=1`));
+      expect(resFresh.status).toBe(200);
+      expect(calls).toEqual([{ url: primary, forceFresh: true }]);
+      expect(videoScraperService.getFallbackAlias(primary)).toBeUndefined();
+
+      // 5. Re-seed alias, then simulate fallback failing later -> clears alias and recovers via primary
+      primaryShouldFail = true;
+      await app.handle(new Request(reqUrl));
+      primaryShouldFail = false;
+      fallbackShouldFail = true;
+      calls.length = 0;
+      const resRecover = await app.handle(new Request(reqUrl));
+      expect(resRecover.status).toBe(200);
+      expect(calls).toEqual([
+        { url: fallback, forceFresh: false },
+        { url: primary, forceFresh: false },
+      ]);
+      expect(videoScraperService.getFallbackAlias(primary)).toBeUndefined();
+
+      // 6. Self-fallback (url === fallback) fails once without double-calling extractVideo
+      primaryShouldFail = true;
+      calls.length = 0;
+      const resSelf = await app.handle(
+        new Request(
+          `http://localhost/scrape-video?url=${encodeURIComponent(primary)}&fallback=${encodeURIComponent(primary)}`,
+        ),
+      );
+      expect(resSelf.status).toBe(404);
+      expect(calls).toEqual([{ url: primary, forceFresh: false }]);
+    } finally {
+      videoScraperService.extractVideo = origExtract;
+      videoScraperService.invalidateCache(primary);
+      videoScraperService.invalidateCache(fallback);
+    }
+  });
+
+  it("caches and coalesces Wyzie/Subdl probes so failover reuses tokens instead of double-querying", async () => {
+    const svc = new SubtitleService();
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevSubdlKey = CONFIG.SUBDL_API_KEY;
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBDL_API_KEY = "test-subdl-key";
+
+    let wyzieSearchCalls = 0;
+    let subdlSearchCalls = 0;
+    const realFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://sub.wyzie.io/search?")) {
+        wyzieSearchCalls++;
+        const token = `tok-${wyzieSearchCalls}`;
+        await Bun.sleep(15);
+        return new Response(
+          JSON.stringify([
+            {
+              url: `https://sub.wyzie.io/c/${token}/vi.srt?id=934287&lang=vi`,
+              language: "vi",
+              format: "srt",
+              release: "WEB-DL",
+            },
+          ]),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u.startsWith("https://api.subdl.com/api/v1/subtitles?")) {
+        subdlSearchCalls++;
+        const idx = subdlSearchCalls;
+        await Bun.sleep(15);
+        return new Response(
+          JSON.stringify({
+            status: true,
+            subtitles: [
+              {
+                url: `/subtitle/${idx}.zip`,
+                language: "Vietnamese",
+                lang: "VI",
+                release_name: "BluRay",
+              },
+            ],
+          }),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const [w1, w2] = await Promise.all([
+        svc.probeWyzieSubtitles({ tmdbId: "934287" }, ["vi"]),
+        svc.probeWyzieSubtitles({ tmdbId: "934287" }, ["vi"]),
+      ]);
+      const w3 = await svc.probeWyzieSubtitles({ tmdbId: "934287" }, ["vi"]);
+      expect(wyzieSearchCalls).toBe(1);
+      expect(w1.length).toBe(1);
+      expect(w2[0]!.url).toBe(w1[0]!.url);
+      expect(w3[0]!.url).toBe(w1[0]!.url);
+
+      const [s1, s2] = await Promise.all([
+        svc.probeSubdlSubtitles({ kind: "movie", tmdbId: "934287" }, ["vi"]),
+        svc.probeSubdlSubtitles({ kind: "movie", tmdbId: "934287" }, ["vi"]),
+      ]);
+      const s3 = await svc.probeSubdlSubtitles({ kind: "movie", tmdbId: "934287" }, ["vi"]);
+      expect(subdlSearchCalls).toBe(1);
+      expect(s1.length).toBe(1);
+      expect(s2[0]!.url).toBe(s1[0]!.url);
+      expect(s3[0]!.url).toBe(s1[0]!.url);
+    } finally {
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBDL_API_KEY = prevSubdlKey;
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("auto-refreshes expired HTTP 401 Wyzie links and sends clean headers to public subtitle hosts", async () => {
+    const svc = new SubtitleService();
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+
+    const expiredUrl =
+      "https://sub.wyzie.io/translate?id=934287&tk=expired-tk&target=Vietnamese";
+    const freshUrl =
+      "https://sub.wyzie.io/translate?id=934287&tk=fresh-tk&target=Vietnamese";
+    const vdrkUrl = "https://cache.vdrk.site/v2/movie/934287/English.vtt";
+
+    let searchCount = 0;
+    let expiredHits = 0;
+    let freshHits = 0;
+    const seenHeaders: Array<{ url: string; ua: string | null; referer: string | null }> = [];
+    const realFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      const hdrs = new Headers(init?.headers);
+      if (u === expiredUrl || u === freshUrl || u === vdrkUrl) {
+        seenHeaders.push({
+          url: u,
+          ua: hdrs.get("user-agent"),
+          referer: hdrs.get("referer"),
+        });
+      }
+      if (u.startsWith("https://sub.wyzie.io/search?")) {
+        searchCount++;
+        const link = searchCount === 1 ? expiredUrl : freshUrl;
+        return new Response(
+          JSON.stringify([
+            {
+              url: link,
+              language: "vi",
+              format: "srt",
+              release: "WEB-DL",
+            },
+          ]),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u === expiredUrl) {
+        expiredHits++;
+        return new Response(
+          JSON.stringify({ code: 401, message: "Invalid download link" }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u === freshUrl) {
+        freshHits++;
+        return new Response(
+          "1\n00:00:02,000 --> 00:00:04,000\nXin chào từ link mới\n",
+          { status: 200 },
+        );
+      }
+      if (u === vdrkUrl) {
+        return new Response("WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nHello VDRK\n");
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const candidates = await svc.probeWyzieSubtitles({ tmdbId: "934287" }, ["vi"]);
+      expect(candidates[0]!.url).toBe(expiredUrl);
+
+      const stbUa =
+        "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
+      const pageRef = "https://vidnest.pro/movie/934287";
+
+      // First fetch gets 401 on expiredUrl -> auto-refreshes Wyzie search -> serves fresh VTT
+      const vtt1 = await svc.getSubtitle(expiredUrl, pageRef, stbUa);
+      expect(vtt1).toContain("Xin chào từ link mới");
+      expect(searchCount).toBe(2);
+      expect(expiredHits).toBe(1);
+      expect(freshHits).toBe(1);
+
+      // Cached under old URL too, so repeated request hits memory immediately
+      const vtt2 = await svc.getSubtitle(expiredUrl, pageRef, stbUa);
+      expect(vtt2).toBe(vtt1);
+      expect(searchCount).toBe(2);
+      expect(freshHits).toBe(1);
+
+      // Public vdrk fetch must also replace QtEmbedded UA with DEFAULT_USER_AGENT and strip embed referer
+      const vdrkOut = await svc.getSubtitle(vdrkUrl, pageRef, stbUa);
+      expect(vdrkOut).toContain("Hello VDRK");
+
+      for (const h of seenHeaders) {
+        expect(h.ua).toBe(DEFAULT_USER_AGENT);
+        expect(h.referer).toBeNull();
+      }
+    } finally {
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("re-extracts and probes subtitles cleanly when altServer recovery switches streams", async () => {
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/primary/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/primary/dead.m3u8\n");
+        }
+        if (p === "/primary/dead.m3u8") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (p === "/alfa/master.m3u8") {
+          return new Response(
+            [
+              "#EXTM3U",
+              '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="French",LANGUAGE="fr",URI="/alfa/dead-fr.m3u8"',
+              '#EXT-X-STREAM-INF:BANDWIDTH=3000000,SUBTITLES="subs"',
+              "/alfa/video.m3u8",
+            ].join("\n"),
+          );
+        }
+        if (p === "/alfa/dead-fr.m3u8") {
+          return new Response("Gone", { status: 404 });
+        }
+        if (p === "/alfa/video.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:10.0,\n/alfa/seg0.ts\n");
+        }
+        if (p === "/alfa/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        if (p === "/alfa/native-en.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nAlfa English\n");
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/movie/555123`;
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origProbeWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origProbeSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi", "en", "fr"];
+    videoScraperService.invalidateCache(pageUrl);
+
+    const vdrkViUrl = "https://cache.vdrk.site/v2/movie/555123/Vietnamese.vtt";
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === vdrkViUrl) {
+        return Promise.resolve(
+          new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nTiếng Việt vdrk\n"),
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    subtitleService.probeVdrkSubtitleCache = async () => [
+      { url: vdrkViUrl, label: "Vietnamese", language: "vi", format: "vtt", isDefault: false },
+    ];
+    subtitleService.probeWyzieSubtitles = async () => [];
+    subtitleService.probeSubdlSubtitles = async () => [];
+
+    scraperEngine.collectVideo = (async (
+      _url: string,
+      _timeout: number,
+      _isEmbed: boolean,
+      _signal?: AbortSignal,
+      srv?: string,
+    ) => {
+      if (!srv) {
+        return {
+          url: `http://localhost:${cdn.port}/primary/master.m3u8`,
+          method: "GET",
+          headers: { referer: pageUrl },
+          resource_type: "xhr",
+          post_data: null,
+          hasServerMenu: true,
+          body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/primary/dead.m3u8\n",
+        };
+      }
+      if (srv === "alfa") {
+        return {
+          url: `http://localhost:${cdn.port}/alfa/master.m3u8`,
+          method: "GET",
+          headers: { referer: pageUrl },
+          resource_type: "xhr",
+          post_data: null,
+          hasServerMenu: true,
+          body: [
+            "#EXTM3U",
+            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="French",LANGUAGE="fr",URI="/alfa/dead-fr.m3u8"',
+            '#EXT-X-STREAM-INF:BANDWIDTH=3000000,SUBTITLES="subs"',
+            "/alfa/video.m3u8",
+          ].join("\n"),
+          subtitles: [
+            {
+              url: `http://localhost:${cdn.port}/alfa/native-en.vtt`,
+              label: "English",
+              language: "en",
+              format: "vtt",
+            },
+          ],
+        };
+      }
+      return null;
+    }) as typeof scraperEngine.collectVideo;
+
+    try {
+      const res = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      expect(res.video.url).toContain("/alfa/master.m3u8");
+      // Dead fr rendition on alfa was probed and dropped; fresh alfa native en + preserved vdrk vi are present
+      expect(res.masterPlaylist).not.toContain("dead-fr.m3u8");
+      expect(res.subtitles.some((s) => s.language === "en" && s.url.includes("/alfa/native-en.vtt"))).toBe(true);
+      expect(res.subtitles.some((s) => s.language === "vi" && s.url === vdrkViUrl)).toBe(true);
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      subtitleService.probeWyzieSubtitles = origProbeWyzie;
+      subtitleService.probeSubdlSubtitles = origProbeSubdl;
+      globalThis.fetch = realFetch;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      cdn.stop(true);
+    }
+  });
+
+  it("does not evict prefix-sharing VOD or fallback alias entries when invalidateCache targets a shorter URL", async () => {
+    const shorterUrl = "https://example.com/watch/prefix-93";
+    const longerUrl = "https://example.com/watch/prefix-934287";
+    const backupUrl = "https://backup.example.com/watch/prefix-934287";
+
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        }
+        if (p === "/v.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:6.0,\n/seg0.ts\n");
+        }
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("ok");
+      },
+    });
+
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: longerUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      const first = await videoScraperService.extractVideo(
+        longerUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      expect(first.fromCache).toBe(false);
+      videoScraperService.setFallbackAlias(longerUrl, backupUrl);
+
+      // Invalidating prefix-sharing /watch/prefix-93 must NOT wipe /watch/prefix-934287
+      videoScraperService.invalidateCache(shorterUrl);
+      expect(videoScraperService.getFallbackAlias(longerUrl)).toBe(backupUrl);
+
+      const second = await videoScraperService.extractVideo(
+        longerUrl,
+        "http://localhost:5005",
+      );
+      expect(second.fromCache).toBe(true);
+
+      // Exact invalidation clears both cached VOD and fallback alias
+      videoScraperService.invalidateCache(longerUrl);
+      expect(videoScraperService.getFallbackAlias(longerUrl)).toBeUndefined();
+    } finally {
+      scraperEngine.collectVideo = origCollect;
+      videoScraperService.invalidateCache(shorterUrl);
+      videoScraperService.invalidateCache(longerUrl);
+      cdn.stop(true);
+    }
+  });
+
+  it("sets a short provisional fallback alias during scrape and only promotes to full TTL on success", async () => {
+    const primary = "https://primary.example.com/embed/movie/777999";
+    const fallback = "https://fallback.example.com/movie/777999";
+    const origExtract = videoScraperService.extractVideo.bind(videoScraperService);
+    const origSetAlias = videoScraperService.setFallbackAlias.bind(videoScraperService);
+
+    const calls: Array<{ url: string }> = [];
+    const setCalls: Array<{ ttlMs: number; provisional: boolean }> = [];
+    videoScraperService.setFallbackAlias = ((p, f, e, s, ttlMs, provisional = false) => {
+      setCalls.push({ ttlMs: ttlMs ?? CONFIG.VOD_CACHE_TTL_MS, provisional });
+      return origSetAlias(p, f, e, s, ttlMs, provisional);
+    }) as typeof videoScraperService.setFallbackAlias;
+
+    let abortFallback = true;
+    videoScraperService.extractVideo = (async (url: string) => {
+      calls.push({ url });
+      if (url === primary) {
+        throw new Error("No playable video source found on page");
+      }
+      if (abortFallback) {
+        throw new DOMException("The operation was aborted", "AbortError");
+      }
+      return {
+        video: { url: "https://cdn.example.com/fb.m3u8", format: "m3u8", headers: {} },
+        subtitles: [],
+        masterPlaylist: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhttps://cdn.example.com/f.m3u8",
+        extractedAt: Date.now(),
+      };
+    }) as typeof videoScraperService.extractVideo;
+
+    const reqUrl = `http://localhost/scrape-video?url=${encodeURIComponent(primary)}&fallback=${encodeURIComponent(fallback)}&json=1`;
+
+    try {
+      // 1. Caller 1 disconnects (AbortError) during fallback -> provisional alias set (not promoted)
+      const abortRes = await app.handle(new Request(reqUrl));
+      expect(abortRes.status).toBe(499);
+      expect(setCalls).toEqual([
+        { ttlMs: CONFIG.VOD_CACHE_TTL_MS, provisional: true },
+      ]);
+
+      // 2. Caller 2 retries immediately via active provisional alias -> skips primary & promotes alias
+      setCalls.length = 0;
+      calls.length = 0;
+      abortFallback = false;
+      const retryRes = await app.handle(new Request(reqUrl));
+      expect(retryRes.status).toBe(200);
+      expect(calls).toEqual([{ url: fallback }]);
+      expect(setCalls).toEqual([
+        { ttlMs: CONFIG.VOD_CACHE_TTL_MS, provisional: false },
+      ]);
+
+      // 3. Fresh failover where Caller 1 succeeds directly -> sets provisional first, then promotes
+      videoScraperService.clearFallbackAlias(primary);
+      setCalls.length = 0;
+      const okRes = await app.handle(new Request(reqUrl));
+      expect(okRes.status).toBe(200);
+      expect(setCalls).toEqual([
+        { ttlMs: CONFIG.VOD_CACHE_TTL_MS, provisional: true },
+        { ttlMs: CONFIG.VOD_CACHE_TTL_MS, provisional: false },
+      ]);
+    } finally {
+      videoScraperService.extractVideo = origExtract;
+      videoScraperService.setFallbackAlias = origSetAlias;
+      videoScraperService.invalidateCache(primary);
+      videoScraperService.invalidateCache(fallback);
+    }
+  });
+
+  it("does not poison wyzieMissCache on transient HTTP 429/500 responses", async () => {
+    const svc = new SubtitleService();
+    const prevKey = CONFIG.WYZIE_API_KEY;
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+
+    let searchCalls = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://sub.wyzie.io/search?")) {
+        searchCalls++;
+        if (searchCalls === 1) {
+          return new Response("rate limited", { status: 429 });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              url: "https://sub.wyzie.io/c/retry-ok/vi.srt?id=934287&lang=vi",
+              language: "vi",
+              format: "srt",
+              release: "WEB-DL",
+            },
+          ]),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const first = await svc.probeWyzieSubtitles({ tmdbId: "934287" }, ["vi"]);
+      expect(first).toEqual([]);
+
+      // Second probe retries instead of hitting a poisoned miss cache
+      const second = await svc.probeWyzieSubtitles({ tmdbId: "934287" }, ["vi"]);
+      expect(searchCalls).toBe(2);
+      expect(second.length).toBe(1);
+      expect(second[0]!.url).toContain("/retry-ok/");
+    } finally {
+      CONFIG.WYZIE_API_KEY = prevKey;
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("clears stale sync cache and short-circuits doomed Wyzie backup URLs when refreshing 401 links", async () => {
+    const svc = new SubtitleService();
+    const prevKey = CONFIG.WYZIE_API_KEY;
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+
+    const fmt = (sec: number) => {
+      const totalMs = Math.round(sec * 1000);
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s},${ms}`;
+    };
+    const cues = Array.from({ length: 30 }, (_, i) => [10 + i * 25 + (i % 3) * 2, 12 + i * 25 + (i % 3) * 2] as const);
+    const refVtt = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s).replace(",", ".")} --> ${fmt(e).replace(",", ".")}\nRef ${i}`).join("\n\n")}\n`;
+    const shiftedSrt = cues.map(([s, e], i) => `${i + 1}\n${fmt(s + 10)} --> ${fmt(e + 10)}\nOld ${i}`).join("\n\n");
+    const freshAlignedSrt = `1\n00:00:10,000 --> 00:00:12,000\nFresh already synced\n`;
+
+    const refUrl = "https://cdn.example.com/native-ref.vtt";
+    const expiredPrimary = "https://sub.wyzie.io/c/old-primary/vi.srt?id=934287&lang=vi";
+    const expiredBackup = "https://sub.wyzie.io/c/old-backup/vi.srt?id=934287&lang=vi";
+    const freshUrl = "https://sub.wyzie.io/c/new-fresh/vi.srt?id=934287&lang=vi";
+    const scope = "https://vidnest.pro/movie/934287";
+
+    let primaryExpired = false;
+    let backupCalls = 0;
+    let searchCalls = 0;
+    const realFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === refUrl) {
+        return new Response(refVtt);
+      }
+      if (u === expiredPrimary) {
+        if (!primaryExpired) return new Response(shiftedSrt);
+        return new Response(JSON.stringify({ code: 401, message: "Invalid download link" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u === expiredBackup) {
+        backupCalls++;
+        return new Response(JSON.stringify({ code: 401, message: "Invalid download link" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u.startsWith("https://sub.wyzie.io/search?")) {
+        searchCalls++;
+        return new Response(
+          JSON.stringify([
+            {
+              url: searchCalls === 1 ? expiredPrimary : freshUrl,
+              language: "vi",
+              format: "srt",
+              release: "WEB-DL",
+            },
+            ...(searchCalls === 1
+              ? [
+                  {
+                    url: expiredBackup,
+                    language: "vi",
+                    format: "srt",
+                    release: "BluRay",
+                  },
+                ]
+              : []),
+          ]),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u === freshUrl) {
+        return new Response(freshAlignedSrt);
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const candidates = await svc.probeWyzieSubtitles({ tmdbId: "934287" }, ["vi"]);
+      // 1. Seed sync transform (-10s) and syncedVttCache on expiredPrimary
+      await svc.calibrateWyzieSubtitles([...candidates, { url: refUrl, language: "en", format: "vtt" }], scope, {
+        audioSyncMode: "off",
+      });
+      const calibratedOld = await svc.getSubtitle(expiredPrimary, scope);
+      expect(calibratedOld).toContain("00:00:10.000 --> 00:00:12.000\nOld 0");
+      expect(svc.hasSubtitleSync(expiredPrimary, scope)).toBe(true);
+
+      // 2. Evict raw subCache entry (simulating cache miss after Wyzie token expiry)
+      primaryExpired = true;
+      (svc as unknown as { subCache: { delete: (k: string) => void } }).subCache.delete(expiredPrimary);
+
+      const refreshedOut = await svc.getSubtitle(expiredPrimary, scope);
+      // Backup URL from same expired Wyzie batch was short-circuited (0 RTTs wasted)
+      expect(backupCalls).toBe(0);
+      // Sync state for expiredPrimary was cleared, so fresh aligned cues stay at 00:00:10.000 (not shifted by -10s to 00:00:00.000)
+      expect(refreshedOut).toContain("00:00:10.000 --> 00:00:12.000\nFresh already synced");
+      expect(svc.hasSubtitleSync(expiredPrimary, scope)).toBe(false);
+    } finally {
+      CONFIG.WYZIE_API_KEY = prevKey;
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("backfills missing external subtitles during altServer recovery when the primary server had native coverage", async () => {
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/primary/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/primary/dead.m3u8\n");
+        }
+        if (p === "/primary/dead.m3u8") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (p === "/primary/native-en.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nPrimary EN\n");
+        }
+        if (p === "/alfa/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000\n/alfa/video.m3u8\n");
+        }
+        if (p === "/alfa/video.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:10.0,\n/alfa/seg0.ts\n");
+        }
+        if (p === "/alfa/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/movie/555456`;
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origProbeWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origProbeSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi", "en"];
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    videoScraperService.invalidateCache(pageUrl);
+
+    const vdrkViUrl = "https://cache.vdrk.site/v2/movie/555456/Vietnamese.vtt";
+    const wyzieEnUrl = "https://sub.wyzie.io/c/backfill-en/en.srt?id=555456&lang=en";
+    const wyzieMissingCalls: string[][] = [];
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === vdrkViUrl) {
+        return Promise.resolve(new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nVDRK VI\n"));
+      }
+      if (u === wyzieEnUrl) {
+        return Promise.resolve(new Response("1\n00:00:01,000 --> 00:00:03,000\nWyzie EN\n"));
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    subtitleService.probeVdrkSubtitleCache = async () => [
+      { url: vdrkViUrl, label: "Vietnamese", language: "vi", format: "vtt", isDefault: false },
+    ];
+    subtitleService.probeWyzieSubtitles = async (_id, missing) => {
+      wyzieMissingCalls.push([...missing]);
+      if (missing.includes("en")) {
+        return [{ url: wyzieEnUrl, language: "en", format: "srt", isDefault: false }];
+      }
+      return [];
+    };
+    subtitleService.probeSubdlSubtitles = async () => [];
+
+    scraperEngine.collectVideo = (async (
+      _url: string,
+      _timeout: number,
+      _isEmbed: boolean,
+      _signal?: AbortSignal,
+      srv?: string,
+    ) => {
+      if (!srv) {
+        return {
+          url: `http://localhost:${cdn.port}/primary/master.m3u8`,
+          method: "GET",
+          headers: { referer: pageUrl },
+          resource_type: "xhr",
+          post_data: null,
+          hasServerMenu: true,
+          body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/primary/dead.m3u8\n",
+          subtitles: [
+            {
+              url: `http://localhost:${cdn.port}/primary/native-en.vtt`,
+              label: "English",
+              language: "en",
+              format: "vtt",
+            },
+          ],
+        };
+      }
+      if (srv === "alfa") {
+        // alfa has NO subtitles natively, so "en" (previously covered by primary) must be backfilled
+        return {
+          url: `http://localhost:${cdn.port}/alfa/master.m3u8`,
+          method: "GET",
+          headers: { referer: pageUrl },
+          resource_type: "xhr",
+          post_data: null,
+          hasServerMenu: true,
+          body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000\n/alfa/video.m3u8\n",
+        };
+      }
+      return null;
+    }) as typeof scraperEngine.collectVideo;
+
+    try {
+      const res = await videoScraperService.extractVideo(
+        pageUrl,
+        "http://localhost:5005",
+        false,
+        undefined,
+        true,
+      );
+      expect(res.video.url).toContain("/alfa/master.m3u8");
+      // Initial discoverSubtitles skipped Wyzie (vdrk had vi + primary had native en),
+      // then altServer recovery detected missing "en" and backfilled it from Wyzie.
+      expect(wyzieMissingCalls).toEqual([["en"]]);
+      expect(res.subtitles.some((s) => s.language === "vi" && s.url === vdrkViUrl)).toBe(true);
+      expect(res.subtitles.some((s) => s.language === "en" && s.url === wyzieEnUrl)).toBe(true);
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      subtitleService.probeWyzieSubtitles = origProbeWyzie;
+      subtitleService.probeSubdlSubtitles = origProbeSubdl;
+      globalThis.fetch = realFetch;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
       cdn.stop(true);
     }
   });
