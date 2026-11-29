@@ -61,6 +61,16 @@ export const handleScrapeVideo = async (
   try {
     let effectiveUrl = url;
     let extracted;
+    const runExtract = (targetUrl: string, hintUrl?: string) =>
+      videoScraperService.extractVideo(
+        targetUrl,
+        requestOrigin,
+        wantEmbed,
+        request.signal,
+        wantFresh,
+        server,
+        hintUrl,
+      );
     const aliasedFallback =
       !wantFresh && effectiveFallback
         ? videoScraperService.getFallbackAlias(url, wantEmbed, server)
@@ -69,14 +79,7 @@ export const handleScrapeVideo = async (
     if (aliasedFallback && aliasedFallback === effectiveFallback) {
       effectiveUrl = effectiveFallback;
       try {
-        extracted = await videoScraperService.extractVideo(
-          effectiveFallback,
-          requestOrigin,
-          wantEmbed,
-          request.signal,
-          wantFresh,
-          server,
-        );
+        extracted = await runExtract(effectiveFallback, url);
         videoScraperService.promoteFallbackAlias(
           url,
           effectiveFallback,
@@ -93,25 +96,11 @@ export const handleScrapeVideo = async (
           "ScrapeVideo",
         );
         effectiveUrl = url;
-        extracted = await videoScraperService.extractVideo(
-          url,
-          requestOrigin,
-          wantEmbed,
-          request.signal,
-          wantFresh,
-          server,
-        );
+        extracted = await runExtract(url, effectiveFallback);
       }
     } else {
       try {
-        extracted = await videoScraperService.extractVideo(
-          url,
-          requestOrigin,
-          wantEmbed,
-          request.signal,
-          wantFresh,
-          server,
-        );
+        extracted = await runExtract(url, effectiveFallback);
       } catch (primaryErr: any) {
         if (
           !effectiveFallback ||
@@ -142,14 +131,7 @@ export const handleScrapeVideo = async (
         );
         effectiveUrl = effectiveFallback;
         try {
-          extracted = await videoScraperService.extractVideo(
-            effectiveFallback,
-            requestOrigin,
-            wantEmbed,
-            request.signal,
-            wantFresh,
-            server,
-          );
+          extracted = await runExtract(effectiveFallback, url);
           videoScraperService.promoteFallbackAlias(
             url,
             effectiveFallback,

@@ -3539,4 +3539,776 @@ describe("/scrape-video Endpoint", () => {
       cdn.stop(true);
     }
   });
+
+  it("drops dead/HTML native captured subtitles and backfills working external tracks identically for direct and fallback scrapes", async () => {
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        }
+        if (p === "/v.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:10.0,\n/seg0.ts\n");
+        }
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        if (p === "/dead-native-vi.vtt") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (p === "/html-native-en.vtt") {
+          return new Response("<!DOCTYPE html><html><body>Access Denied</body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const directUrl = "https://direct.example.com/movie/711001";
+    const deadPrimary = "https://dead-primary.example.com/movie/711002";
+    const fallbackUrl = "https://fallback.example.com/movie/711002";
+
+    const wyzieUrlFor = (id: string, lang: string) =>
+      `https://sub.wyzie.io/c/backfill-${id}/${lang}.srt?id=${id}&lang=${lang}`;
+
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevReadyWait = CONFIG.SUBTITLE_READY_WAIT_MS;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origProbeWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origProbeSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi", "en"];
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBTITLE_AUTO_SYNC = false;
+    CONFIG.SUBTITLE_READY_WAIT_MS = 5000;
+    videoScraperService.invalidateCache(directUrl);
+    videoScraperService.invalidateCache(deadPrimary);
+    videoScraperService.invalidateCache(fallbackUrl);
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://sub.wyzie.io/c/backfill-")) {
+        return Promise.resolve(
+          new Response("1\n00:00:01,000 --> 00:00:03,000\nWorking Backfill Sub\n"),
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    subtitleService.probeVdrkSubtitleCache = async () => [];
+    subtitleService.probeWyzieSubtitles = async (id, missing) =>
+      missing.map((lang) => ({
+        url: wyzieUrlFor(id.tmdbId, lang),
+        language: lang,
+        format: "srt" as const,
+        isDefault: false,
+      }));
+    subtitleService.probeSubdlSubtitles = async () => [];
+
+    scraperEngine.collectVideo = (async (targetUrl: string) => {
+      if (targetUrl === deadPrimary) return null;
+      return {
+        url: `http://localhost:${cdn.port}/master.m3u8`,
+        method: "GET",
+        headers: { referer: targetUrl },
+        resource_type: "xhr",
+        post_data: null,
+        body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+        subtitles: [
+          {
+            url: `http://localhost:${cdn.port}/dead-native-vi.vtt`,
+            label: "Vietnamese",
+            language: "vi",
+            format: "vtt",
+          },
+          {
+            url: `http://localhost:${cdn.port}/html-native-en.vtt`,
+            label: "English",
+            language: "en",
+            format: "vtt",
+          },
+        ],
+      };
+    }) as typeof scraperEngine.collectVideo;
+
+    try {
+      // 1. Direct URL drops both dead native subs and preloads working Wyzie vi+en before returning
+      const resDirect = await app.handle(
+        new Request(`http://localhost/scrape-video?url=${encodeURIComponent(directUrl)}`),
+      );
+      expect(resDirect.status).toBe(200);
+      const directMaster = await resDirect.text();
+      expect(directMaster).not.toContain("dead-native-vi");
+      expect(directMaster).not.toContain("html-native-en");
+      expect(directMaster).toContain("backfill-711001");
+      expect(subtitleService.isSubtitleCached(wyzieUrlFor("711001", "vi"))).toBe(true);
+      expect(subtitleService.isSubtitleCached(wyzieUrlFor("711001", "en"))).toBe(true);
+
+      // 2. Fallback URL follows the exact same behavior before /scrape-video returns
+      const resFallback = await app.handle(
+        new Request(
+          `http://localhost/scrape-video?url=${encodeURIComponent(deadPrimary)}&fallback=${encodeURIComponent(fallbackUrl)}`,
+        ),
+      );
+      expect(resFallback.status).toBe(200);
+      const fallbackMaster = await resFallback.text();
+      expect(fallbackMaster).not.toContain("dead-native-vi");
+      expect(fallbackMaster).not.toContain("html-native-en");
+      expect(fallbackMaster).toContain("backfill-711002");
+      expect(subtitleService.isSubtitleCached(wyzieUrlFor("711002", "vi"))).toBe(true);
+      expect(subtitleService.isSubtitleCached(wyzieUrlFor("711002", "en"))).toBe(true);
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.SUBTITLE_READY_WAIT_MS = prevReadyWait;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      subtitleService.probeWyzieSubtitles = origProbeWyzie;
+      subtitleService.probeSubdlSubtitles = origProbeSubdl;
+      globalThis.fetch = realFetch;
+      videoScraperService.invalidateCache(directUrl);
+      videoScraperService.invalidateCache(deadPrimary);
+      videoScraperService.invalidateCache(fallbackUrl);
+      scraperService.invalidateCache(directUrl);
+      scraperService.invalidateCache(fallbackUrl);
+      cdn.stop(true);
+    }
+  });
+
+  it("drops failing Wyzie downloads to trigger Subdl L3 backfill and excludes dead Subdl archives", async () => {
+    const validSrtBytes = Buffer.from("1\n00:00:02,000 --> 00:00:04,000\nSubdl L3 Working\n", "utf8");
+    const validComp = zlib.deflateRawSync(validSrtBytes);
+    const name = Buffer.from("sub.srt", "utf8");
+    const validHdr = Buffer.alloc(30);
+    validHdr.writeUInt32LE(0x04034b50, 0);
+    validHdr.writeUInt16LE(20, 4);
+    validHdr.writeUInt16LE(8, 8);
+    validHdr.writeUInt32LE(validComp.length, 18);
+    validHdr.writeUInt32LE(validSrtBytes.length, 22);
+    validHdr.writeUInt16LE(name.length, 26);
+    const validZipBytes = Buffer.concat([validHdr, name, validComp]);
+
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        }
+        if (p === "/v.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:10.0,\n/seg0.ts\n");
+        }
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const pageA = "https://fallback-a.example.com/movie/722001";
+    const pageB = "https://fallback-b.example.com/movie/722002";
+    const wyzieBad500 = "https://sub.wyzie.io/c/wyzie-500/vi.srt?id=722001&lang=vi";
+    const wyzieDead404 = "https://sub.wyzie.io/c/wyzie-404/vi.srt?id=722002&lang=vi";
+    const subdlOkUrl = "https://dl.subdl.com/subtitle/working-722001.zip";
+    const subdlDeadUrl = "https://dl.subdl.com/subtitle/dead-722002.zip";
+
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevSubdlKey = CONFIG.SUBDL_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevReadyWait = CONFIG.SUBTITLE_READY_WAIT_MS;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origProbeWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origProbeSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi"];
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBDL_API_KEY = "test-subdl-key";
+    CONFIG.SUBTITLE_AUTO_SYNC = false;
+    CONFIG.SUBTITLE_READY_WAIT_MS = 5000;
+    videoScraperService.invalidateCache(pageA);
+    videoScraperService.invalidateCache(pageB);
+
+    const subdlCalls: string[] = [];
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === wyzieBad500) {
+        return Promise.resolve(new Response("Upstream error", { status: 500 }));
+      }
+      if (u === wyzieDead404) {
+        return Promise.resolve(new Response("Not found", { status: 404 }));
+      }
+      if (u === subdlOkUrl) {
+        return Promise.resolve(new Response(validZipBytes, { headers: { "Content-Type": "application/zip" } }));
+      }
+      if (u === subdlDeadUrl) {
+        return Promise.resolve(new Response("Not found", { status: 404 }));
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    subtitleService.probeVdrkSubtitleCache = async () => [];
+    subtitleService.probeWyzieSubtitles = async (id, missing) => {
+      if (!missing.includes("vi")) return [];
+      const u = id.tmdbId === "722001" ? wyzieBad500 : wyzieDead404;
+      return [{ url: u, language: "vi", format: "srt", isDefault: false }];
+    };
+    subtitleService.probeSubdlSubtitles = async (id, missing) => {
+      subdlCalls.push(`${id.tmdbId}:${missing.join(",")}`);
+      if (!missing.includes("vi")) return [];
+      const u = id.tmdbId === "722001" ? subdlOkUrl : subdlDeadUrl;
+      return [{ url: u, language: "vi", format: "srt", isDefault: false }];
+    };
+
+    scraperEngine.collectVideo = (async (targetUrl: string) => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: targetUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      // A: Wyzie HTTP 500 dropped -> Subdl L3 queried, downloaded, and cached before returning
+      const resA = await videoScraperService.extractVideo(pageA, "http://localhost:5005", false, undefined, true);
+      expect(subdlCalls).toContain("722001:vi");
+      expect(resA.masterPlaylist).not.toContain("wyzie-500");
+      expect(resA.masterPlaylist).toContain("working-722001");
+      expect(subtitleService.isSubtitleCached(subdlOkUrl)).toBe(true);
+
+      // B: Both Wyzie 404 and Subdl 404 dropped -> broken tracks excluded from master playlist
+      const resB = await videoScraperService.extractVideo(pageB, "http://localhost:5005", false, undefined, true);
+      expect(subdlCalls).toContain("722002:vi");
+      expect(resB.masterPlaylist).not.toContain("wyzie-404");
+      expect(resB.masterPlaylist).not.toContain("dead-722002");
+      expect(resB.subtitles.length).toBe(0);
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBDL_API_KEY = prevSubdlKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.SUBTITLE_READY_WAIT_MS = prevReadyWait;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      subtitleService.probeWyzieSubtitles = origProbeWyzie;
+      subtitleService.probeSubdlSubtitles = origProbeSubdl;
+      globalThis.fetch = realFetch;
+      videoScraperService.invalidateCache(pageA);
+      videoScraperService.invalidateCache(pageB);
+      scraperService.invalidateCache(pageA);
+      scraperService.invalidateCache(pageB);
+      cdn.stop(true);
+    }
+  });
+
+  it("propagates TMDB identity from primary URL to a non-TMDB fallback mirror URL so external subtitles load and calibrate", async () => {
+    const cues = Array.from({ length: 30 }, (_, i) => [15 + i * 25 + (i % 3) * 2, 17 + i * 25 + (i % 3) * 2] as const);
+    const fmt = (sec: number, sep: "." | ",") => {
+      const totalMs = Math.round(sec * 1000);
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s}${sep}${ms}`;
+    };
+    const vdrkEnVtt = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s, ".")} --> ${fmt(e, ".")}\nRef ${i}`).join("\n\n")}\n`;
+    const wyzieViSrt = cues.map(([s, e], i) => `${i + 1}\n${fmt(s + 10, ",")} --> ${fmt(e + 10, ",")}\nPhu de ${i}`).join("\n\n");
+
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        if (p === "/v.m3u8") return new Response("#EXTM3U\n#EXTINF:60.0,\n/seg0.ts\n");
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const primaryWithTmdb = "https://cinezo.example/embed/movie/733001";
+    const nonTmdbMirror = `http://localhost:${cdn.port}/mirror/opaque-slug-abc`;
+    const vdrkEnUrl = "https://cache.vdrk.site/v2/movie/733001/English.vtt";
+    const wyzieViUrl = "https://sub.wyzie.io/c/mirror-sync/vi.srt?id=733001&lang=vi";
+
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevReadyWait = CONFIG.SUBTITLE_READY_WAIT_MS;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi", "en"];
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBTITLE_AUTO_SYNC = true;
+    CONFIG.SUBTITLE_READY_WAIT_MS = 5000;
+    videoScraperService.invalidateCache(primaryWithTmdb);
+    videoScraperService.invalidateCache(nonTmdbMirror);
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === vdrkEnUrl) return Promise.resolve(new Response(vdrkEnVtt));
+      if (u.startsWith("https://cache.vdrk.site/v2/movie/733001/")) {
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      if (u.startsWith("https://sub.wyzie.io/search?")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([{ url: wyzieViUrl, language: "vi", format: "srt", release: "WEB-DL" }]),
+            { headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (u === wyzieViUrl) return Promise.resolve(new Response(wyzieViSrt));
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    scraperEngine.collectVideo = (async (targetUrl: string) => {
+      if (targetUrl === primaryWithTmdb) return null;
+      return {
+        url: `http://localhost:${cdn.port}/master.m3u8`,
+        method: "GET",
+        headers: { referer: nonTmdbMirror },
+        resource_type: "xhr",
+        post_data: null,
+        body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+      };
+    }) as typeof scraperEngine.collectVideo;
+
+    try {
+      const res = await app.handle(
+        new Request(
+          `http://localhost/scrape-video?url=${encodeURIComponent(primaryWithTmdb)}&fallback=${encodeURIComponent(nonTmdbMirror)}`,
+        ),
+      );
+      expect(res.status).toBe(200);
+      const master = await res.text();
+      expect(master).toContain("English%2Evtt");
+      expect(master).toContain("mirror-sync");
+      expect(subtitleService.isSubtitleCached(vdrkEnUrl)).toBe(true);
+      expect(subtitleService.isSubtitleCached(wyzieViUrl)).toBe(true);
+      // Calibrated synchronously before returning even though mirror URL lacked TMDB id
+      expect(videoScraperService.hasSubtitleSync(wyzieViUrl, nonTmdbMirror)).toBe(true);
+      const synced = await subtitleService.getSubtitle(wyzieViUrl, nonTmdbMirror);
+      expect(synced).toContain("00:00:15.000 --> 00:00:17.000");
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.SUBTITLE_READY_WAIT_MS = prevReadyWait;
+      scraperEngine.collectVideo = origCollect;
+      globalThis.fetch = realFetch;
+      videoScraperService.invalidateCache(primaryWithTmdb);
+      videoScraperService.invalidateCache(nonTmdbMirror);
+      scraperService.invalidateCache(nonTmdbMirror);
+      cdn.stop(true);
+    }
+  });
+
+  it("re-warms evicted/expired subtitles on cached direct and fallback-alias /scrape-video hits", async () => {
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        if (p === "/v.m3u8") return new Response("#EXTM3U\n#EXTINF:10.0,\n/seg0.ts\n");
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const primaryFail = "https://primary-rewarm.example.com/movie/744001";
+    const fallbackOk = "https://fallback-rewarm.example.com/movie/744001";
+    const directOk = "https://direct-rewarm.example.com/movie/744002";
+    const fbExpiredUrl = "https://sub.wyzie.io/c/fb-old/vi.srt?id=744001&lang=vi";
+    const fbFreshUrl = "https://sub.wyzie.io/c/fb-new/vi.srt?id=744001&lang=vi";
+    const dirExpiredUrl = "https://sub.wyzie.io/c/dir-old/vi.srt?id=744002&lang=vi";
+    const dirFreshUrl = "https://sub.wyzie.io/c/dir-new/vi.srt?id=744002&lang=vi";
+
+    let expiredPhase = false;
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevReadyWait = CONFIG.SUBTITLE_READY_WAIT_MS;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi"];
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBTITLE_AUTO_SYNC = false;
+    CONFIG.SUBTITLE_READY_WAIT_MS = 5000;
+    videoScraperService.invalidateCache(primaryFail);
+    videoScraperService.invalidateCache(fallbackOk);
+    videoScraperService.invalidateCache(directOk);
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://cache.vdrk.site/")) {
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      if (u.startsWith("https://sub.wyzie.io/search?")) {
+        const id = new URL(u).searchParams.get("id");
+        const link =
+          id === "744001"
+            ? expiredPhase
+              ? fbFreshUrl
+              : fbExpiredUrl
+            : expiredPhase
+              ? dirFreshUrl
+              : dirExpiredUrl;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([{ url: link, language: "vi", format: "srt", release: "WEB-DL" }]),
+            { headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (u === fbExpiredUrl || u === dirExpiredUrl) {
+        if (expiredPhase) {
+          return Promise.resolve(new Response(JSON.stringify({ code: 401 }), { status: 401 }));
+        }
+        return Promise.resolve(new Response("1\n00:00:01,000 --> 00:00:02,000\nInitial\n"));
+      }
+      if (u === fbFreshUrl || u === dirFreshUrl) {
+        return Promise.resolve(new Response("1\n00:00:01,000 --> 00:00:02,000\nRefreshed\n"));
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    scraperEngine.collectVideo = (async (targetUrl: string) => {
+      if (targetUrl === primaryFail) return null;
+      return {
+        url: `http://localhost:${cdn.port}/master.m3u8`,
+        method: "GET",
+        headers: { referer: targetUrl },
+        resource_type: "xhr",
+        post_data: null,
+        body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+      };
+    }) as typeof scraperEngine.collectVideo;
+
+    try {
+      const fbReq = `http://localhost/scrape-video?url=${encodeURIComponent(primaryFail)}&fallback=${encodeURIComponent(fallbackOk)}`;
+      const dirReq = `http://localhost/scrape-video?url=${encodeURIComponent(directOk)}`;
+      expect((await app.handle(new Request(fbReq))).status).toBe(200);
+      expect((await app.handle(new Request(dirReq))).status).toBe(200);
+
+      // Evict subtitle RAM cache and expire both Wyzie tokens
+      expiredPhase = true;
+      const internalSubCache = (subtitleService as unknown as { subCache: { delete: (k: string) => void } }).subCache;
+      internalSubCache.delete(fbExpiredUrl);
+      internalSubCache.delete(dirExpiredUrl);
+      expect(subtitleService.isSubtitleCached(fbExpiredUrl)).toBe(false);
+      expect(subtitleService.isSubtitleCached(dirExpiredUrl)).toBe(false);
+
+      // Cached /scrape-video calls re-warm & refresh both subtitles before returning
+      expect((await app.handle(new Request(fbReq))).status).toBe(200);
+      expect((await app.handle(new Request(dirReq))).status).toBe(200);
+      expect(subtitleService.isSubtitleCached(fbExpiredUrl)).toBe(true);
+      expect(subtitleService.isSubtitleCached(dirExpiredUrl)).toBe(true);
+      expect(await subtitleService.getSubtitle(fbExpiredUrl, fallbackOk)).toContain("Refreshed");
+      expect(await subtitleService.getSubtitle(dirExpiredUrl, directOk)).toContain("Refreshed");
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.SUBTITLE_READY_WAIT_MS = prevReadyWait;
+      scraperEngine.collectVideo = origCollect;
+      globalThis.fetch = realFetch;
+      videoScraperService.invalidateCache(primaryFail);
+      videoScraperService.invalidateCache(fallbackOk);
+      videoScraperService.invalidateCache(directOk);
+      scraperService.invalidateCache(fallbackOk);
+      scraperService.invalidateCache(directOk);
+      cdn.stop(true);
+    }
+  });
+
+  it("coalesces concurrent probeVdrkSubtitleCache calls for the same TMDB id", async () => {
+    const svc = new SubtitleService();
+    let vdrkFetches = 0;
+    const realFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://cache.vdrk.site/v2/movie/654321/")) {
+        vdrkFetches++;
+        await Bun.sleep(20);
+        return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nLine 1\n");
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const [c1, c2] = await Promise.all([
+        svc.probeVdrkSubtitleCache("https://vidnest.fun/movie/654321", undefined, ["vi", "en"]),
+        svc.probeVdrkSubtitleCache("https://vidnest.fun/movie/654321", undefined, ["vi", "en"]),
+      ]);
+      expect(vdrkFetches).toBe(2); // 1 fetch per language (vi + en), NOT 4
+      expect(c1.map((c) => c.language)).toEqual(["vi", "en"]);
+      expect(c2).toEqual(c1);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("prunes dead tracks permanently from cached VOD subCandidates on cache-hit re-warm", async () => {
+    let subAlive = true;
+    let fetchesAfterDead = 0;
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        if (p === "/v.m3u8") return new Response("#EXTM3U\n#EXTINF:10.0,\n/seg0.ts\n");
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        if (p === "/sub-evict.vtt") {
+          if (!subAlive) {
+            fetchesAfterDead++;
+            return new Response("Not Found", { status: 404 });
+          }
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nInitially live\n");
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const pageUrl = `http://localhost:${cdn.port}/watch/prune-dead-on-hit`;
+    const subUrl = `http://localhost:${cdn.port}/sub-evict.vtt`;
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevReadyWait = CONFIG.SUBTITLE_READY_WAIT_MS;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi"];
+    CONFIG.SUBTITLE_READY_WAIT_MS = 5000;
+    videoScraperService.invalidateCache(pageUrl);
+
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: pageUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+      subtitles: [{ url: subUrl, label: "Vietnamese", language: "vi", format: "vtt" }],
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      const res1 = await app.handle(new Request(`http://localhost/scrape-video?url=${encodeURIComponent(pageUrl)}`));
+      expect(res1.status).toBe(200);
+      expect(await res1.text()).toContain("sub-evict");
+
+      // Evict subCache and make URL return 404
+      subAlive = false;
+      (subtitleService as unknown as { subCache: { delete: (k: string) => void } }).subCache.delete(subUrl);
+
+      // Call 2 detects 404, prunes sub from cached payload + master playlist
+      const res2 = await app.handle(new Request(`http://localhost/scrape-video?url=${encodeURIComponent(pageUrl)}`));
+      expect(res2.status).toBe(200);
+      expect(await res2.text()).not.toContain("sub-evict");
+      expect(fetchesAfterDead).toBe(1);
+
+      // Call 3 issues 0 extra HTTP requests to the pruned dead track
+      const res3 = await app.handle(new Request(`http://localhost/scrape-video?url=${encodeURIComponent(pageUrl)}`));
+      expect(res3.status).toBe(200);
+      expect(await res3.text()).not.toContain("sub-evict");
+      expect(fetchesAfterDead).toBe(1);
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      CONFIG.SUBTITLE_READY_WAIT_MS = prevReadyWait;
+      scraperEngine.collectVideo = origCollect;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      cdn.stop(true);
+    }
+  });
+
+  it("does not abort in-flight subtitle downloads when verifyAndLoadDirectSubtitles waitTimeoutMs expires", async () => {
+    const svc = new SubtitleService();
+    let fetchCount = 0;
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/slow.srt") {
+          fetchCount++;
+          await Bun.sleep(100);
+          return new Response("1\n00:00:01,000 --> 00:00:03,000\nCompleted after cap\n");
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const slowUrl = `http://localhost:${srv.port}/slow.srt`;
+    try {
+      const t0 = performance.now();
+      const { kept, dropped } = await svc.verifyAndLoadDirectSubtitles(
+        [{ url: slowUrl, language: "vi", format: "srt" }],
+        undefined,
+        undefined,
+        { waitTimeoutMs: 35 },
+      );
+      const elapsed = performance.now() - t0;
+      expect(elapsed).toBeLessThan(85);
+      expect(dropped.length).toBe(0);
+      expect(kept.length).toBe(1);
+
+      // Background download continued un-aborted and finished into subCache (total fetches stays 1)
+      const vtt = await svc.getSubtitle(slowUrl);
+      expect(vtt).toContain("Completed after cap");
+      expect(fetchCount).toBe(1);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  it("prevents slow playlist harvesting from starving subtitle calibration budget", async () => {
+    const cues = Array.from({ length: 30 }, (_, i) => [10 + i * 25 + (i % 3) * 2, 12 + i * 25 + (i % 3) * 2] as const);
+    const fmt = (sec: number, sep: "." | ",") => {
+      const totalMs = Math.round(sec * 1000);
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s}${sep}${ms}`;
+    };
+    const vdrkEnVtt = `WEBVTT\n\n${cues.map(([s, e], i) => `${fmt(s, ".")} --> ${fmt(e, ".")}\nRef ${i}`).join("\n\n")}\n`;
+    const wyzieViSrt = cues.map(([s, e], i) => `${i + 1}\n${fmt(s + 10, ",")} --> ${fmt(e + 10, ",")}\nSynced VI ${i}`).join("\n\n");
+
+    const cdn = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n");
+        if (p === "/v.m3u8") {
+          // Intentionally exceeds SUBTITLE_READY_WAIT_MS (80ms)
+          await Bun.sleep(130);
+          return new Response("#EXTM3U\n#EXTINF:60.0,\n/seg0.ts\n");
+        }
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const pageUrl = "https://vidnest.fun/movie/755001";
+    const vdrkEnUrl = "https://cache.vdrk.site/v2/movie/755001/English.vtt";
+    const wyzieViUrl = "https://sub.wyzie.io/c/budget-isolated/vi.srt?id=755001&lang=vi";
+
+    const prevLangs = CONFIG.SUBTITLE_LANGUAGES;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevReadyWait = CONFIG.SUBTITLE_READY_WAIT_MS;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origProbeWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origProbeSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_LANGUAGES = ["vi", "en"];
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBTITLE_AUTO_SYNC = true;
+    CONFIG.SUBTITLE_READY_WAIT_MS = 80;
+    videoScraperService.invalidateCache(pageUrl);
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === vdrkEnUrl) return Promise.resolve(new Response(vdrkEnVtt));
+      if (u === wyzieViUrl) return Promise.resolve(new Response(wyzieViSrt));
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    subtitleService.probeVdrkSubtitleCache = async () => [
+      { url: vdrkEnUrl, label: "English", language: "en", format: "vtt", isDefault: false },
+    ];
+    subtitleService.probeWyzieSubtitles = async () => [
+      { url: wyzieViUrl, language: "vi", format: "srt", isDefault: false },
+    ];
+    subtitleService.probeSubdlSubtitles = async () => [];
+
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${cdn.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: pageUrl },
+      resource_type: "xhr",
+      post_data: null,
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v.m3u8\n",
+    })) as typeof scraperEngine.collectVideo;
+
+    try {
+      await videoScraperService.extractVideo(pageUrl, "http://localhost:5005", false, undefined, true);
+      expect(videoScraperService.hasSubtitleSync(wyzieViUrl, pageUrl)).toBe(true);
+    } finally {
+      CONFIG.SUBTITLE_LANGUAGES = prevLangs;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.SUBTITLE_READY_WAIT_MS = prevReadyWait;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      subtitleService.probeWyzieSubtitles = origProbeWyzie;
+      subtitleService.probeSubdlSubtitles = origProbeSubdl;
+      globalThis.fetch = realFetch;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      cdn.stop(true);
+    }
+  });
+
+  it("remembers confirmed dead subtitle URLs in deadSubtitleUrlCache to avoid repeat failed fetches", async () => {
+    const svc = new SubtitleService();
+    let hits = 0;
+    const srv = Bun.serve({
+      port: 0,
+      fetch() {
+        hits++;
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const deadUrl = `http://localhost:${srv.port}/dead-cached-404.vtt`;
+    try {
+      const r1 = await svc.verifyAndLoadDirectSubtitles([
+        { url: deadUrl, language: "vi", format: "vtt" },
+      ]);
+      expect(r1.dropped.length).toBe(1);
+      expect(hits).toBe(1);
+
+      const r2 = await svc.verifyAndLoadDirectSubtitles([
+        { url: deadUrl, language: "vi", format: "vtt" },
+      ]);
+      expect(r2.dropped.length).toBe(1);
+      expect(hits).toBe(1);
+    } finally {
+      srv.stop(true);
+    }
+  });
 });

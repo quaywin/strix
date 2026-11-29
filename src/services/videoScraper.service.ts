@@ -18,6 +18,7 @@ import {
   canonicalizeLanguageCode,
   filterTracksByLanguages,
   inferLanguageFromUrl,
+  isVdrkSubtitleUrl,
   isWyzieSubtitleUrl,
   languageDisplayName,
   missingLanguages,
@@ -55,6 +56,7 @@ interface CachedVideoPayload extends HarvestableVideoPayload {
   extractedAt: number;
   lastVerifiedAt?: number;
   isNotFound?: boolean;
+  identityUrl?: string;
   subCandidates?: RawSubtitleCandidate[];
   unplayableSubtitleUrls?: Set<string>;
   directSubtitleUrls?: Set<string>;
@@ -173,6 +175,54 @@ function dedupeCapturedSubtitles(subs: CapturedSubItem[]): RawSubtitleCandidate[
     });
   }
   return out;
+}
+
+function pruneDroppedSubtitles(
+  payload: CachedVideoPayload,
+  dropped: RawSubtitleCandidate[],
+  formatWarning: (count: number) => string,
+): void {
+  if (dropped.length === 0 || !payload.subCandidates) return;
+  const droppedSet = new Set(dropped.map((d) => d.url));
+  payload.subCandidates = payload.subCandidates.filter(
+    (c) => !droppedSet.has(c.url),
+  );
+  logger.warn(formatWarning(dropped.length), "VideoScraperService");
+}
+
+function extractInitialSubCandidates(
+  req: { url: string; body?: string; subtitles?: CapturedSubItem[] },
+  isM3u8: boolean,
+  logUrl?: string,
+): RawSubtitleCandidate[] | undefined {
+  const candidates: RawSubtitleCandidate[] = [];
+  if (req.subtitles && req.subtitles.length > 0) {
+    const deduped = dedupeCapturedSubtitles(req.subtitles);
+    candidates.push(...deduped);
+    if (logUrl) {
+      logger.info(
+        `Captured ${req.subtitles.length} subtitle track(s) (${deduped.length} deduplicated) from page/player for: ${logUrl}`,
+        "VideoScraperService",
+      );
+    }
+  }
+
+  if (isM3u8 && req.body?.includes("#EXT-X-MEDIA")) {
+    try {
+      const renditions = parseHlsSubtitleRenditions(req.body, req.url);
+      if (renditions.length > 0) {
+        candidates.push(...renditions);
+        if (logUrl) {
+          logger.info(
+            `Parsed ${renditions.length} subtitle rendition(s) from HLS master for: ${logUrl}`,
+            "VideoScraperService",
+          );
+        }
+      }
+    } catch (_) {}
+  }
+
+  return candidates.length > 0 ? candidates : undefined;
 }
 
 async function waitWithCap(
@@ -570,6 +620,7 @@ export class VideoScraperService {
     signal?: AbortSignal,
     forceFresh: boolean = false,
     server?: string,
+    identityHintUrl?: string,
   ): Promise<ExtractedVideoResult> {
     if (signal?.aborted) {
       throw new DOMException("The operation was aborted", "AbortError");
@@ -604,6 +655,34 @@ export class VideoScraperService {
           if (needsRevalidate) {
             cached.lastVerifiedAt = Date.now();
           }
+          const resolvedIdentityUrl =
+            cached.identityUrl ||
+            (identityHintUrl && parseEmbedVideoIdentity(identityHintUrl)
+              ? identityHintUrl
+              : undefined);
+          if (!cached.identityUrl && resolvedIdentityUrl) {
+            cached.identityUrl = resolvedIdentityUrl;
+          }
+          if (
+            CONFIG.SUBTITLE_READY_WAIT_MS > 0 &&
+            cached.subCandidates &&
+            cached.subCandidates.length > 0 &&
+            subtitleService.hasUncachedDirectSubtitles(cached.subCandidates) &&
+            !signal?.aborted
+          ) {
+            const { dropped } =
+              await subtitleService.verifyAndLoadDirectSubtitles(
+                cached.subCandidates,
+                url,
+                signal,
+                { waitTimeoutMs: CONFIG.SUBTITLE_READY_WAIT_MS },
+              );
+            pruneDroppedSubtitles(
+              cached,
+              dropped,
+              (count) => `Cached subtitle became unplayable (${count} dropped) for: ${url}`,
+            );
+          }
           subtitleService.maybeRetryCalibration(
             cacheKey,
             url,
@@ -615,6 +694,7 @@ export class VideoScraperService {
               firstPts: cached.firstPts,
               duration: cached.duration,
               unplayableVariantUrls: cached.unplayableVariantUrls,
+              identityUrl: resolvedIdentityUrl,
             },
           );
           if (cached.video.headers?.cookie) {
@@ -635,7 +715,14 @@ export class VideoScraperService {
       this.inFlightScrapes,
       cacheKey,
       (scrapeSignal) =>
-        this.doExtractVideo(url, cacheKey, isEmbed, scrapeSignal, server),
+        this.doExtractVideo(
+          url,
+          cacheKey,
+          isEmbed,
+          scrapeSignal,
+          server,
+          identityHintUrl,
+        ),
       signal,
       () =>
         logger.info(
@@ -653,13 +740,19 @@ export class VideoScraperService {
     isEmbed: boolean,
     signal?: AbortSignal,
     server?: string,
+    identityHintUrl?: string,
   ): Promise<CachedVideoPayload> {
     logger.info(
       `Scraping VOD for: ${url}${server ? " (server: " + server + ")" : ""}`,
       "VideoScraperService",
     );
 
-    const identity = parseEmbedVideoIdentity(url);
+    const identityUrl = parseEmbedVideoIdentity(url)
+      ? url
+      : identityHintUrl && parseEmbedVideoIdentity(identityHintUrl)
+        ? identityHintUrl
+        : url;
+    const identity = parseEmbedVideoIdentity(identityUrl);
     const earlyQueriedWyzieLangs = new Set<string>();
     const earlyQueriedSubdlLangs = new Set<string>();
     type EarlyExternalResult = {
@@ -671,7 +764,7 @@ export class VideoScraperService {
 
     if (identity) {
       vdrkProbe = subtitleService
-        .probeVdrkSubtitleCache(url, signal, CONFIG.SUBTITLE_LANGUAGES)
+        .probeVdrkSubtitleCache(identityUrl, signal, CONFIG.SUBTITLE_LANGUAGES)
         .catch(() => [] as RawSubtitleCandidate[]);
 
       // Speculatively query Wyzie/Subdl and prefetch subtitles while Chromium runs
@@ -779,30 +872,16 @@ export class VideoScraperService {
         body: videoReq.body,
       },
       extractedAt: Date.now(),
+      ...(identity ? { identityUrl } : {}),
     };
 
-    if (videoReq.subtitles && videoReq.subtitles.length > 0) {
-      payload.subCandidates = dedupeCapturedSubtitles(videoReq.subtitles);
-      logger.info(
-        `Captured ${videoReq.subtitles.length} subtitle track(s) (${payload.subCandidates.length} deduplicated) from page/player for: ${url}`,
-        "VideoScraperService",
-      );
-    }
-
-    if (format === "m3u8" && videoReq.body?.includes("#EXT-X-MEDIA")) {
-      try {
-        const renditions = parseHlsSubtitleRenditions(videoReq.body, videoReq.url);
-        if (renditions.length > 0) {
-          payload.subCandidates = [
-            ...(payload.subCandidates || []),
-            ...renditions,
-          ];
-          logger.info(
-            `Parsed ${renditions.length} subtitle rendition(s) from HLS master for: ${url}`,
-            "VideoScraperService",
-          );
-        }
-      } catch (_) {}
+    const initialSubCandidates = extractInitialSubCandidates(
+      videoReq,
+      format === "m3u8",
+      url,
+    );
+    if (initialSubCandidates) {
+      payload.subCandidates = initialSubCandidates;
     }
 
     const mergeVdrkAfterNative = (
@@ -1038,6 +1117,63 @@ export class VideoScraperService {
     let prefetchPromise: Promise<void> | null = null;
     let resolvedVdrkCandidates: RawSubtitleCandidate[] | null = null;
     let vdrkCapped = false;
+    let subtitleWaitSpentMs = 0;
+
+    const resetSubtitleBudget = () => {
+      subtitleWaitSpentMs = 0;
+    };
+    const remainingReadyMs = (): number =>
+      CONFIG.SUBTITLE_READY_WAIT_MS > 0
+        ? Math.max(0, CONFIG.SUBTITLE_READY_WAIT_MS - subtitleWaitSpentMs)
+        : 0;
+    const trackSubtitleWait = async <T>(work: Promise<T>): Promise<T> => {
+      const startedAt = Date.now();
+      try {
+        return await work;
+      } finally {
+        subtitleWaitSpentMs += Date.now() - startedAt;
+      }
+    };
+
+    const verifyNativeDirectSubtitles = async (
+      targetPayload: CachedVideoPayload,
+      activeSignal?: AbortSignal,
+    ): Promise<void> => {
+      if (
+        CONFIG.SUBTITLE_READY_WAIT_MS <= 0 ||
+        activeSignal?.aborted ||
+        !targetPayload.subCandidates ||
+        targetPayload.subCandidates.length === 0
+      ) {
+        return;
+      }
+      const nativeDirect = targetPayload.subCandidates.filter(
+        (c) =>
+          !c.isRendition &&
+          !isWyzieSubtitleUrl(c.url) &&
+          !isSubdlSubtitleUrl(c.url) &&
+          !isVdrkSubtitleUrl(c.url),
+      );
+      if (nativeDirect.length === 0) return;
+
+      const waitMs = remainingReadyMs();
+      if (waitMs <= 0) return;
+
+      const { dropped } = await trackSubtitleWait(
+        subtitleService.verifyAndLoadDirectSubtitles(
+          nativeDirect,
+          url,
+          activeSignal,
+          { dropOnTransient: false, waitTimeoutMs: waitMs },
+        ),
+      );
+      pruneDroppedSubtitles(
+        targetPayload,
+        dropped,
+        (count) =>
+          `Captured subtitle unplayable (${count} dropped); allowing fallback providers to backfill for: ${url}`,
+      );
+    };
 
     const discoverSubtitles = async (
       targetPayload: CachedVideoPayload = payload,
@@ -1045,7 +1181,11 @@ export class VideoScraperService {
       skipUpstreamProbe: boolean = false,
     ): Promise<void> => {
       if (!skipUpstreamProbe) {
-        await probeUpstreamSubtitles(targetPayload, activeSignal);
+        resetSubtitleBudget();
+        await Promise.all([
+          probeUpstreamSubtitles(targetPayload, activeSignal),
+          verifyNativeDirectSubtitles(targetPayload, activeSignal),
+        ]);
         if (vdrkProbe) {
           try {
             const vdrkCandidates = await Promise.race([
@@ -1078,8 +1218,11 @@ export class VideoScraperService {
             }
           } catch (_) {}
         }
-      } else if (resolvedVdrkCandidates && resolvedVdrkCandidates.length > 0) {
-        mergeVdrkAfterNative(resolvedVdrkCandidates, targetPayload);
+      } else {
+        await verifyNativeDirectSubtitles(targetPayload, activeSignal);
+        if (resolvedVdrkCandidates && resolvedVdrkCandidates.length > 0) {
+          mergeVdrkAfterNative(resolvedVdrkCandidates, targetPayload);
+        }
       }
 
       let earlyExternal: EarlyExternalResult | null = null;
@@ -1107,6 +1250,7 @@ export class VideoScraperService {
         );
         if (missing.length === 0) return;
 
+        const addedCandidates: RawSubtitleCandidate[] = [];
         const early = await resolveEarlyExternal();
         if (early) {
           const earlyList = getEarlyList(early);
@@ -1121,6 +1265,7 @@ export class VideoScraperService {
                 ...(targetPayload.subCandidates || []),
                 ...relevant,
               ];
+              addedCandidates.push(...relevant);
             }
           }
         }
@@ -1129,21 +1274,49 @@ export class VideoScraperService {
           CONFIG.SUBTITLE_LANGUAGES,
           targetPayload.subCandidates || [],
         ).filter((l) => vdrkCapped || !earlyQueried.has(l));
-        if (unqueriedMissing.length === 0) return;
-
-        try {
-          const candidates = await probe(unqueriedMissing);
-          if (candidates.length > 0) {
-            targetPayload.subCandidates = [
-              ...(targetPayload.subCandidates || []),
-              ...candidates,
-            ];
+        if (unqueriedMissing.length > 0) {
+          try {
+            const candidates = await probe(unqueriedMissing);
+            if (candidates.length > 0) {
+              targetPayload.subCandidates = [
+                ...(targetPayload.subCandidates || []),
+                ...candidates,
+              ];
+              addedCandidates.push(...candidates);
+            }
+          } catch (e) {
+            logger.warn(
+              `${providerName} probe error for ${url}: ${(e as Error).message}`,
+              "VideoScraperService",
+            );
           }
-        } catch (e) {
-          logger.warn(
-            `${providerName} probe error for ${url}: ${(e as Error).message}`,
-            "VideoScraperService",
-          );
+        }
+
+        if (
+          addedCandidates.length > 0 &&
+          CONFIG.SUBTITLE_READY_WAIT_MS > 0 &&
+          !activeSignal?.aborted
+        ) {
+          const waitMs = remainingReadyMs();
+          if (waitMs > 0) {
+            const { dropped } = await trackSubtitleWait(
+              subtitleService.verifyAndLoadDirectSubtitles(
+                addedCandidates,
+                url,
+                activeSignal,
+                {
+                  dropOnTransient:
+                    providerName === "Wyzie" && Boolean(CONFIG.SUBDL_API_KEY),
+                  waitTimeoutMs: waitMs,
+                },
+              ),
+            );
+            pruneDroppedSubtitles(
+              targetPayload,
+              dropped,
+              (count) => `${providerName} subtitle unplayable (${count} dropped) for: ${url}`,
+            );
+          }
         }
       };
 
@@ -1231,25 +1404,11 @@ export class VideoScraperService {
                   body: altVideoReq.body,
                 },
                 extractedAt: Date.now(),
+                ...(identity ? { identityUrl } : {}),
                 ...(altMeta.frameRate ? { frameRate: altMeta.frameRate } : {}),
               };
-              const altSubCandidates: RawSubtitleCandidate[] = [];
-              if (altVideoReq.subtitles && altVideoReq.subtitles.length > 0) {
-                altSubCandidates.push(
-                  ...dedupeCapturedSubtitles(altVideoReq.subtitles),
-                );
-              }
-              if (altVideoReq.body?.includes("#EXT-X-MEDIA")) {
-                try {
-                  altSubCandidates.push(
-                    ...parseHlsSubtitleRenditions(
-                      altVideoReq.body,
-                      altVideoReq.url,
-                    ),
-                  );
-                } catch (_) {}
-              }
-              if (altSubCandidates.length > 0) {
+              const altSubCandidates = extractInitialSubCandidates(altVideoReq, true);
+              if (altSubCandidates) {
                 altPayload.subCandidates = altSubCandidates;
               }
               const [, altHarvested] = await Promise.all([
@@ -1263,6 +1422,7 @@ export class VideoScraperService {
               if (altHarvested > 0) {
                 payload = altPayload;
                 harvested = altHarvested;
+                resetSubtitleBudget();
                 await discoverSubtitles(altPayload, recoverySignal, true);
                 logger.info(
                   `Successfully recovered with fallback server "${altServer}" (${altHarvested} playlist(s) harvested) for: ${url}`,
@@ -1305,22 +1465,32 @@ export class VideoScraperService {
       CONFIG.SUBTITLE_READY_WAIT_MS > 0 &&
       !signal?.aborted
     ) {
-      await waitWithCap(
-        prefetchPromise,
-        CONFIG.SUBTITLE_READY_WAIT_MS,
-        signal,
-      );
+      const waitMs = remainingReadyMs();
+      if (waitMs > 0) {
+        await trackSubtitleWait(waitWithCap(prefetchPromise, waitMs, signal));
+      }
     }
 
     if (format === "m3u8" && payload.subCandidates && payload.subCandidates.length > 0) {
-      void subtitleService.calibrateWyzieSubtitles(payload.subCandidates, url, {
-        videoHeaders: payload.video.headers,
-        videoUrl: payload.video.url,
-        videoBody: payload.video.body,
-        firstPts: payload.firstPts,
-        duration: payload.duration,
-        unplayableVariantUrls: payload.unplayableVariantUrls,
-      });
+      const calibrationPromise = subtitleService.calibrateWyzieSubtitles(
+        payload.subCandidates,
+        url,
+        {
+          videoHeaders: payload.video.headers,
+          videoUrl: payload.video.url,
+          videoBody: payload.video.body,
+          firstPts: payload.firstPts,
+          duration: payload.duration,
+          unplayableVariantUrls: payload.unplayableVariantUrls,
+          identityUrl: payload.identityUrl,
+        },
+      );
+      if (CONFIG.SUBTITLE_READY_WAIT_MS > 0 && !signal?.aborted) {
+        const calWaitMs = remainingReadyMs();
+        if (calWaitMs > 0) {
+          await waitWithCap(calibrationPromise, calWaitMs, signal);
+        }
+      }
     }
 
     this.videoCache.set(cacheKey, payload, CONFIG.VOD_CACHE_TTL_MS);

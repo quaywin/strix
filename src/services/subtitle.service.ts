@@ -78,6 +78,7 @@ export interface SubtitleCalibrationContext {
   duration?: number;
   unplayableVariantUrls?: Set<string>;
   audioSyncMode?: "verify" | "fallback" | "off";
+  identityUrl?: string;
 }
 
 function isNativeSubtitleCandidate(c: RawSubtitleCandidate): boolean {
@@ -87,6 +88,67 @@ function isNativeSubtitleCandidate(c: RawSubtitleCandidate): boolean {
     !isSubdlSubtitleUrl(c.url) &&
     !isVdrkSubtitleUrl(c.url)
   );
+}
+
+function isDirectSubtitleCandidate(c: RawSubtitleCandidate): boolean {
+  return (
+    !c.isRendition &&
+    c.format !== "m3u8" &&
+    !/\.m3u8($|[?&])/i.test(c.url)
+  );
+}
+
+function pickByLanguagePriority(
+  candidates: RawSubtitleCandidate[],
+  priorityLangs: string[],
+  maxCount: number,
+  fillFallback: "always" | "ifEmpty",
+): RawSubtitleCandidate[] {
+  const deduped: RawSubtitleCandidate[] = [];
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    if (!c.url || seen.has(c.url)) continue;
+    seen.add(c.url);
+    deduped.push(c);
+  }
+  if (deduped.length === 0) return [];
+
+  const picked: RawSubtitleCandidate[] = [];
+  const pickedUrls = new Set<string>();
+  for (const targetLang of priorityLangs) {
+    if (picked.length >= maxCount) break;
+    const displayName = languageDisplayName(targetLang)?.toLowerCase();
+    const codeRe = new RegExp(
+      `\\b${targetLang.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
+      "i",
+    );
+    const match = deduped.find((c) => {
+      if (pickedUrls.has(c.url)) return false;
+      const code = canonicalizeLanguageCode(c.language || c.label);
+      if (code === targetLang) return true;
+      const tag = candidateLangTag(c);
+      return (
+        codeRe.test(tag) ||
+        (displayName ? tag.includes(displayName) : false)
+      );
+    });
+    if (match) {
+      pickedUrls.add(match.url);
+      picked.push(match);
+    }
+  }
+
+  if (fillFallback === "always" || (fillFallback === "ifEmpty" && picked.length === 0)) {
+    for (const c of deduped) {
+      if (picked.length >= maxCount) break;
+      if (!pickedUrls.has(c.url)) {
+        pickedUrls.add(c.url);
+        picked.push(c);
+      }
+    }
+  }
+
+  return picked;
 }
 
 function countVttCues(vtt: string): number {
@@ -230,6 +292,11 @@ export class SubtitleService {
     string,
     InFlightEntry<RawSubtitleCandidate[]>
   >();
+  private inFlightVdrkProbes = new Map<
+    string,
+    InFlightEntry<RawSubtitleCandidate[]>
+  >();
+  private deadSubtitleUrlCache = new TtlCache<boolean>(10 * 60 * 1000);
   private wyzieSourceMeta = new TtlCache<{
     identity: { tmdbId: string; season?: number; episode?: number };
     language: string;
@@ -620,6 +687,8 @@ export class SubtitleService {
           this.wyzieSourceMeta.set(candidateUrl, meta);
           this.clearSyncStateForUrl(url);
           this.clearSyncStateForUrl(candidateUrl);
+          this.deadSubtitleUrlCache.delete(url);
+          this.deadSubtitleUrlCache.delete(candidateUrl);
           this.subCache.set(url, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
           this.subCache.set(candidateUrl, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
           logger.info(
@@ -653,6 +722,9 @@ export class SubtitleService {
           signal,
           langHint,
         );
+        if (countVttCues(vttText) === 0) {
+          throw new Error("Subtitle response yielded invalid or empty WebVTT");
+        }
         this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
         return vttText;
       } catch (err) {
@@ -875,55 +947,197 @@ export class SubtitleService {
     return entry;
   }
 
+  isSubtitleCached(url: string): boolean {
+    return this.subCache.get(url) !== undefined;
+  }
+
+  private selectDirectCandidatesToLoad(
+    candidates: RawSubtitleCandidate[],
+  ): RawSubtitleCandidate[] {
+    const directOnly = candidates.filter(isDirectSubtitleCandidate);
+    if (directOnly.length === 0) return [];
+
+    if (Array.isArray(CONFIG.SUBTITLE_LANGUAGES) && CONFIG.SUBTITLE_LANGUAGES.length > 0) {
+      const deduped: RawSubtitleCandidate[] = [];
+      const seen = new Set<string>();
+      for (const c of directOnly) {
+        if (!c.url || seen.has(c.url)) continue;
+        seen.add(c.url);
+        deduped.push(c);
+      }
+      const allowed = new Set(
+        CONFIG.SUBTITLE_LANGUAGES.map((l) => canonicalizeLanguageCode(l)).filter(Boolean),
+      );
+      const selected: RawSubtitleCandidate[] = [];
+      for (const c of deduped) {
+        if (selected.length >= 6) break;
+        const code = canonicalizeLanguageCode(c.language || c.label);
+        if (!code || allowed.has(code)) {
+          selected.push(c);
+        }
+      }
+      return selected;
+    }
+
+    return pickByLanguagePriority(
+      directOnly,
+      getSubtitleLanguagePriority(),
+      4,
+      "always",
+    );
+  }
+
+  hasUncachedDirectSubtitles(candidates: RawSubtitleCandidate[] = []): boolean {
+    return this.selectDirectCandidatesToLoad(candidates).some(
+      (c) => !this.isSubtitleCached(c.url),
+    );
+  }
+
+  async verifyAndLoadDirectSubtitle(
+    candidate: RawSubtitleCandidate,
+    referer?: string,
+    signal?: AbortSignal,
+    waitTimeoutMs?: number,
+  ): Promise<"ok" | "dead" | "transient"> {
+    if (!isDirectSubtitleCandidate(candidate)) {
+      return "ok";
+    }
+    if (this.deadSubtitleUrlCache.get(candidate.url)) {
+      return "dead";
+    }
+
+    this.registerCandidateMetadata([candidate]);
+    const cached = this.subCache.get(candidate.url);
+    if (cached !== undefined) {
+      if (countVttCues(cached) >= 1) return "ok";
+      this.subCache.delete(candidate.url);
+      this.deadSubtitleUrlCache.set(candidate.url, true);
+      return "dead";
+    }
+    if (signal?.aborted) {
+      return "transient";
+    }
+
+    // Decouple background download from the readiness wait timeout so an almost-finished
+    // fetch completes into subCache rather than being killed mid-flight.
+    const loadPromise = this.getRawSubtitle(candidate.url, referer);
+    loadPromise.catch(() => {});
+
+    const statusPromise = loadPromise.then(
+      (vtt): "ok" | "dead" => {
+        if (countVttCues(vtt) >= 1) {
+          return "ok";
+        }
+        this.subCache.delete(candidate.url);
+        this.deadSubtitleUrlCache.set(candidate.url, true);
+        return "dead";
+      },
+      (err): "dead" | "transient" => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const http4xxMatch = msg.match(/\bHTTP (4\d\d)\b/);
+        const isDefinitive4xx = Boolean(
+          http4xxMatch && http4xxMatch[1] !== "429",
+        );
+        const isInvalidPayload =
+          /invalid or empty WebVTT|No subtitle found in Subdl zip/i.test(msg);
+        if (isDefinitive4xx || isInvalidPayload) {
+          this.deadSubtitleUrlCache.set(candidate.url, true);
+          return "dead";
+        }
+        return "transient";
+      },
+    );
+
+    const hasTimeout = waitTimeoutMs !== undefined && waitTimeoutMs > 0;
+    if (!hasTimeout && !signal) {
+      return statusPromise;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        statusPromise,
+        new Promise<"transient">((resolve) => {
+          if (hasTimeout) {
+            timer = setTimeout(() => resolve("transient"), waitTimeoutMs);
+            (timer as { unref?: () => void }).unref?.();
+          }
+          if (signal) {
+            onAbort = () => resolve("transient");
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async verifyAndLoadDirectSubtitles(
+    candidates: RawSubtitleCandidate[],
+    referer?: string,
+    signal?: AbortSignal,
+    options?: { dropOnTransient?: boolean; waitTimeoutMs?: number },
+  ): Promise<{
+    kept: RawSubtitleCandidate[];
+    dropped: RawSubtitleCandidate[];
+  }> {
+    const selected = this.selectDirectCandidatesToLoad(candidates);
+    if (selected.length === 0) {
+      return { kept: [...candidates], dropped: [] };
+    }
+
+    const droppedUrls = new Set<string>();
+    await Promise.all(
+      selected.map(async (c) => {
+        const status = await this.verifyAndLoadDirectSubtitle(
+          c,
+          referer,
+          signal,
+          options?.waitTimeoutMs,
+        );
+        if (
+          status === "dead" ||
+          (options?.dropOnTransient === true &&
+            status === "transient" &&
+            !signal?.aborted)
+        ) {
+          droppedUrls.add(c.url);
+        }
+      }),
+    );
+
+    const kept: RawSubtitleCandidate[] = [];
+    const dropped: RawSubtitleCandidate[] = [];
+    for (const c of candidates) {
+      if (droppedUrls.has(c.url)) {
+        dropped.push(c);
+      } else {
+        kept.push(c);
+      }
+    }
+    return { kept, dropped };
+  }
+
   prefetchDefaultSubtitles(
     candidates: RawSubtitleCandidate[],
     referer?: string,
     signal?: AbortSignal,
   ): Promise<void> {
     if (signal?.aborted) return Promise.resolve();
-    const directOnly = candidates.filter(
-      (c) =>
-        !c.isRendition &&
-        c.format !== "m3u8" &&
-        !/\.m3u8($|[?&])/i.test(c.url),
-    );
+    const directOnly = candidates.filter(isDirectSubtitleCandidate);
     if (directOnly.length === 0) return Promise.resolve();
 
     // Pick at most one track per language following configured priority order (top 2)
     // so multiple variants of one language cannot crowd out the remaining slot.
-    const targets: RawSubtitleCandidate[] = [];
-    const seenUrls = new Set<string>();
-    const priorityLangs = getSubtitleLanguagePriority().slice(0, 2);
-    for (const targetLang of priorityLangs) {
-      const displayName = languageDisplayName(targetLang)?.toLowerCase();
-      const codeRe = new RegExp(
-        `\\b${targetLang.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
-        "i",
-      );
-      const match = directOnly.find((c) => {
-        const code = canonicalizeLanguageCode(c.language || c.label);
-        if (code === targetLang) return true;
-        const tag = candidateLangTag(c);
-        return (
-          codeRe.test(tag) ||
-          (displayName ? tag.includes(displayName) : false)
-        );
-      });
-      if (match && !seenUrls.has(match.url)) {
-        seenUrls.add(match.url);
-        targets.push(match);
-      }
-    }
-
-    if (targets.length === 0) {
-      for (const c of directOnly) {
-        if (targets.length >= 2) break;
-        if (!seenUrls.has(c.url)) {
-          seenUrls.add(c.url);
-          targets.push(c);
-        }
-      }
-    }
+    const targets = pickByLanguagePriority(
+      directOnly,
+      getSubtitleLanguagePriority().slice(0, 2),
+      2,
+      "ifEmpty",
+    );
 
     // Decouple background prefetch from caller abort signals so fast client retries
     // still find warmed subtitles in memory (bounded by fetchSingleSubtitle's 15s timeout).
@@ -1290,7 +1504,10 @@ export class SubtitleService {
       if (unsettledExternal.length > 0 || (allowAudioVerify && unsettledVdrk.length > 0)) {
         const vdrkRef =
           candidateVdrkEn ??
-          (await this.findVdrkSyncReference(embedUrl, unsettledExternal));
+          (await this.findVdrkSyncReference(
+            ctx?.identityUrl || embedUrl,
+            unsettledExternal,
+          ));
 
         if (vdrkRef) {
           let vdrkAccepted = true;
@@ -1803,24 +2020,40 @@ export class SubtitleService {
     const candidates = buildVdrkSubtitleCandidates(embedUrl, allowedCodes);
     if (candidates.length === 0) return [];
 
-    let transportFailed = false;
-    const results = await Promise.all(
-      candidates.map(async (candidate) => {
-        try {
-          return (await this.fetchVdrkVtt(candidate, signal)) ? candidate : null;
-        } catch {
-          transportFailed = true;
-          return null;
-        }
-      }),
-    );
+    return runCoalesced(
+      this.inFlightVdrkProbes,
+      probeKey,
+      async (probeSignal) => {
+        const cachedInner = this.vdrkProbeCache.get(probeKey);
+        if (cachedInner) return cachedInner;
 
-    const found = results.filter((c): c is RawSubtitleCandidate => c !== null);
-    this.registerCandidateMetadata(found);
-    if (!signal?.aborted && !transportFailed) {
-      this.vdrkProbeCache.set(probeKey, found);
-    }
-    return found;
+        let transportFailed = false;
+        const results = await Promise.all(
+          candidates.map(async (candidate) => {
+            try {
+              return (await this.fetchVdrkVtt(candidate, probeSignal))
+                ? candidate
+                : null;
+            } catch {
+              transportFailed = true;
+              return null;
+            }
+          }),
+        );
+
+        const found = results.filter(
+          (c): c is RawSubtitleCandidate => c !== null,
+        );
+        this.registerCandidateMetadata(found);
+        if (!probeSignal.aborted && !transportFailed) {
+          this.vdrkProbeCache.set(probeKey, found);
+        }
+        return found;
+      },
+      signal,
+      undefined,
+      { abortGraceMs: CONFIG.VOD_SCRAPE_ABORT_GRACE_MS },
+    );
   }
 }
 
