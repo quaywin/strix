@@ -5,7 +5,7 @@ import {
   isMpdStreamUrl,
   scraperEngine,
 } from "../scraper/ScraperEngine";
-import { getHeader, smartFetch } from "../utils/http";
+import { smartFetch } from "../utils/http";
 import { isOverMaxResolution } from "../utils/m3u8";
 import { TtlCache } from "../utils/ttlCache";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";

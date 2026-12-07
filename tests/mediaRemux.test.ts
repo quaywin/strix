@@ -17,7 +17,6 @@ import {
   buildRemuxVariantUrl,
   decodeRemuxProxyMeta,
   encodeRemuxProxyMeta,
-  isRemuxSegmentUrl,
   isRemuxVariantUrl,
   parseMp4MoovBuffer,
   parseRemuxSegmentUrl,
@@ -264,7 +263,6 @@ describe("MP4/MKV on-demand HLS remuxing", () => {
     expect(isRemuxVariantUrl("https://cdn.example.com/movie.mp4?id=9")).toBe(false);
 
     const segUrl = buildRemuxSegmentUrl("https://cdn.example.com/movie.mp4?id=9", 3, 20.5, 28.25);
-    expect(isRemuxSegmentUrl(segUrl)).toBe(true);
     expect(parseRemuxSegmentUrl(segUrl)).toEqual({
       sourceUrl: "https://cdn.example.com/movie.mp4?id=9",
       index: 3,

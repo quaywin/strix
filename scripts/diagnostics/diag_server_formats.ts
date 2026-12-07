@@ -98,7 +98,6 @@ const onResp = (res: any) => {
     if (!fmt && ct.includes("mpegurl")) fmt = "m3u8";
     if (!fmt && ct.includes("dash+xml")) fmt = "mpd";
     if (!fmt) return;
-    const key = `${activeServer}|${url}`;
     if (seenUrls.has(url)) return;
     seenUrls.add(url);
     // Variant playlists of an already-seen master: ignore (same server, same source)

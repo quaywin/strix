@@ -10,7 +10,7 @@ import {
   selectAudioPlaylistCandidate,
   type HlsSegmentEntry,
 } from "./hlsMedia";
-import { smartFetch, withTimeoutSignal } from "./http";
+import { formatFfmpegHeaderBlock, smartFetch, withTimeoutSignal } from "./http";
 import { parseRemuxSegmentUrl } from "./mediaRemux";
 import { Semaphore } from "./semaphore";
 import type { SpeechCluster, SpeechInterval } from "./subtitleSync";
@@ -468,13 +468,9 @@ async function decodeRemoteAudioRangeToPcm16k(
 ): Promise<Float32Array | null> {
   const args: string[] = [];
   if (/^https?:\/\//i.test(sourceUrl)) {
-    const headerLines: string[] = [];
-    for (const [k, v] of Object.entries(headers)) {
-      if (!v) continue;
-      headerLines.push(`${k.replace(/[\r\n]+/g, " ")}: ${v.replace(/[\r\n]+/g, " ")}`);
-    }
-    if (headerLines.length > 0) {
-      args.push("-headers", `${headerLines.join("\r\n")}\r\n`);
+    const headerBlock = formatFfmpegHeaderBlock(headers);
+    if (headerBlock) {
+      args.push("-headers", headerBlock);
     }
   }
   if (startSec > 0.001) {

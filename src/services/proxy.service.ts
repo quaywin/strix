@@ -1,4 +1,3 @@
-import { CONFIG } from "../config";
 import { logger } from "../logger";
 import {
   DISGUISED_SEGMENT_REGEX,

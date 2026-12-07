@@ -88,7 +88,6 @@ export interface AlignOptions {
 
 // --- Tuning constants (documented WHY, not WHAT) ---------------------------
 
-const COARSE_BIN_S = 1;
 const COARSE_WINDOW_S = 120;
 // Generous enough to absorb cross-language cue-segmentation jitter
 // (translations merge/split dialogue lines), tight enough — vs the 1s coarse
@@ -204,25 +203,6 @@ function targetMatchCount(
     if (Math.abs(refOnsets[idx]! - transformed) <= tolerance) matched++;
   }
   return matched;
-}
-
-/**
- * Counts how many transformed target onsets land within tolerance of a ref
- * onset (greedy nearest-neighbor, one ref onset can serve multiple targets —
- * translations legitimately collapse several cues into one).
- */
-function matchFraction(
-  refOnsets: number[],
-  targetOnsets: number[],
-  scale: number,
-  offset: number,
-  tolerance: number,
-): number {
-  if (targetOnsets.length === 0) return 0;
-  return (
-    targetMatchCount(refOnsets, targetOnsets, scale, offset, tolerance) /
-    targetOnsets.length
-  );
 }
 
 /**

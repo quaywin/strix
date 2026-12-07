@@ -461,7 +461,7 @@ describe("Upstream offline error handling", () => {
     const playlistText = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg1.ts\n";
     const server = Bun.serve({
       port: 0,
-      fetch(req) {
+      fetch() {
         return new Response(playlistText, {
           headers: { "Content-Type": "application/vnd.apple.mpegurl" },
         });
@@ -746,11 +746,9 @@ describe("Upstream offline error handling", () => {
       scraperService.invalidateCache(surfUrl);
 
       let abortedOnEngine = false;
-      let engineStarted = false;
       const origCollect = scraperEngine.collectRequests.bind(scraperEngine);
 
       scraperEngine.collectRequests = async (_u, _t, _s, _e, signal) => {
-        engineStarted = true;
         if (signal) {
           signal.addEventListener("abort", () => {
             abortedOnEngine = true;

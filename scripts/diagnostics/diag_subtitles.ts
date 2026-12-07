@@ -4,7 +4,7 @@
  * language entries, logging every network request that looks subtitle-ish.
  * Run: bun scripts/diag_subtitles.ts <embedUrl> [budgetSec]
  */
-import { chromium, type Page } from "patchright";
+import { chromium } from "patchright";
 
 const TARGET = process.argv[2] || "https://vidnest.fun/movie/299534";
 const BUDGET_MS = (parseInt(process.argv[3] || "70", 10) || 70) * 1000;

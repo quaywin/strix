@@ -87,7 +87,7 @@ describe("cvUnwrap", () => {
     const testChunk = fs.readFileSync("/tmp/test_chunk.png");
     const mockServer = Bun.serve({
       port: 0,
-      fetch(req) {
+      fetch() {
         return new Response(testChunk, {
           headers: {
             "Content-Type": "image/png",

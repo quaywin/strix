@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import zlib from "node:zlib";
 import { app, handleScrapeStream } from "../index";
 import { CONFIG } from "../src/config";

@@ -185,10 +185,6 @@ export function parseRemuxSegmentUrl(rawUrl: string): ParsedRemuxSegmentUrl | nu
   }
 }
 
-export function isRemuxSegmentUrl(rawUrl: string): boolean {
-  return rawUrl.includes(`${REMUX_SEG_QUERY_PARAM}=`);
-}
-
 /**
  * Merges keyframe timestamps into ~`targetSegSec` segments whose boundaries
  * always sit on exact keyframe timestamps.

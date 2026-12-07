@@ -1,5 +1,5 @@
 import { describe, expect, it, mock } from "bun:test";
-import { missingLanguages, srtToVtt, isSubtitleAd } from "../src/utils/subtitles";
+import { missingLanguages, srtToVtt } from "../src/utils/subtitles";
 import { fetchWyzieSubtitles, wyzieToCandidates } from "../src/utils/wyzie";
 
 describe("missingLanguages", () => {

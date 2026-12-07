@@ -864,3 +864,19 @@ export async function raceWithTimeout<T, F = undefined>(
     }
   }
 }
+
+/**
+ * Formats an HTTP header map into a CRLF-delimited `-headers` block for ffmpeg
+ * while stripping embedded newlines to prevent header injection.
+ */
+export function formatFfmpegHeaderBlock(headers: Record<string, string>): string {
+  const lines: string[] = [];
+  for (const [k, v] of Object.entries(headers)) {
+    const key = k.replace(/[\r\n:]+/g, "").trim();
+    const val = v.replace(/[\r\n]+/g, " ").trim();
+    if (key && val) {
+      lines.push(`${key}: ${val}`);
+    }
+  }
+  return lines.length > 0 ? `${lines.join("\r\n")}\r\n` : "";
+}

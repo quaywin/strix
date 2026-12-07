@@ -1,6 +1,6 @@
 import { CONFIG, TIMEOUTS } from "../config";
 import { logger } from "../logger";
-import { DEFAULT_USER_AGENT } from "../utils/http";
+import { DEFAULT_USER_AGENT, formatFfmpegHeaderBlock } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
 import type { RemuxProxyMeta } from "../utils/mediaRemux";
 import { Semaphore } from "../utils/semaphore";
@@ -15,33 +15,26 @@ const MAX_REMUX_SEGMENT_BYTES = 32 * 1024 * 1024;
 const REMUX_CACHE_MAX_BYTES = 48 * 1024 * 1024;
 const REMUX_CACHE_MAX_ENTRY_BYTES = 24 * 1024 * 1024;
 
-function sanitizeHeaderValue(val: string): string {
-  return val.replace(/[\r\n]+/g, " ").trim();
-}
-
 function buildFfmpegHeaderBlock(meta: RemuxProxyMeta): string {
   let host = "";
   try {
     host = new URL(meta.u).hostname.toLowerCase();
   } catch {}
 
-  const lines: string[] = [];
-  const ua = sanitizeHeaderValue(meta.ua || DEFAULT_USER_AGENT);
-  lines.push(`User-Agent: ${ua}`);
-
+  const headers: Record<string, string> = {
+    "User-Agent": meta.ua || DEFAULT_USER_AGENT,
+  };
   if (meta.r && (!host || !stripRefererHosts.has(host))) {
-    lines.push(`Referer: ${sanitizeHeaderValue(meta.r)}`);
+    headers.Referer = meta.r;
   }
   if (meta.o && (!host || !stripOriginHosts.has(host))) {
-    lines.push(`Origin: ${sanitizeHeaderValue(meta.o)}`);
+    headers.Origin = meta.o;
   }
   if (meta.s) {
     const cookie = cookieStore.get(meta.s, meta.u);
-    if (cookie) {
-      lines.push(`Cookie: ${sanitizeHeaderValue(cookie)}`);
-    }
+    if (cookie) headers.Cookie = cookie;
   }
-  return `${lines.join("\r\n")}\r\n`;
+  return formatFfmpegHeaderBlock(headers);
 }
 
 /**
