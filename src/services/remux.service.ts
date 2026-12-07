@@ -72,6 +72,25 @@ export class RemuxService {
     this.segmentCache.clear();
   }
 
+  private buildCacheKey(
+    meta: RemuxProxyMeta,
+    index: number,
+    startSec: number,
+    endSec: number,
+  ): string {
+    return `${meta.u}|i=${index}|s=${startSec.toFixed(4)}|e=${endSec.toFixed(4)}|ca=${meta.ca ? 1 : 0}`;
+  }
+
+  getCachedSegment(opts: {
+    meta: RemuxProxyMeta;
+    index: number;
+    startSec: number;
+    endSec: number;
+  }): Uint8Array | undefined {
+    const cacheKey = this.buildCacheKey(opts.meta, opts.index, opts.startSec, opts.endSec);
+    return this.segmentCache.get(cacheKey)?.bytes;
+  }
+
   async getRemuxedSegment(opts: {
     meta: RemuxProxyMeta;
     index: number;
@@ -84,7 +103,7 @@ export class RemuxService {
       throw new DOMException("The operation was aborted", "AbortError");
     }
 
-    const cacheKey = `${meta.u}|i=${index}|s=${startSec.toFixed(4)}|e=${endSec.toFixed(4)}|ca=${meta.ca ? 1 : 0}`;
+    const cacheKey = this.buildCacheKey(meta, index, startSec, endSec);
     const cached = this.segmentCache.get(cacheKey);
     if (cached) {
       return cached.bytes;

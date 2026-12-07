@@ -34,9 +34,11 @@ import {
   parseDashVariantUrl,
 } from "../utils/dashToHls";
 import {
+  buildRemuxHlsFromMediaUrl,
   encodeRemuxProxyMeta,
   isRemuxVariantUrl,
   parseRemuxSegmentUrl,
+  parseRemuxVariantUrl,
   REMUX_VARIANT_QUERY_PARAM,
   type RemuxProxyMeta,
 } from "../utils/mediaRemux";
@@ -151,8 +153,14 @@ export class PlaylistHarvesterService {
         return false;
       }
       if (isRemuxSource) {
+        const ct = (res.headers.get("content-type") || "").toLowerCase();
         res.body?.cancel().catch(() => {});
-        return true;
+        // Remuxing requires byte-range (206) binary responses; 200 HTML/JSON error pages mean expired tokens.
+        return (
+          res.status === 206 &&
+          !ct.includes("text/html") &&
+          !ct.includes("application/json")
+        );
       }
       let headText = "";
       if (res.body) {
@@ -179,22 +187,62 @@ export class PlaylistHarvesterService {
     ua?: string,
     media?: string,
   ): Promise<string> {
+    const dashRep = parseDashVariantUrl(playlistUrl);
+    const remuxRep = parseRemuxVariantUrl(playlistUrl);
     const headers: Record<string, string> = {};
     if (referer) headers["referer"] = referer;
     if (origin) headers["origin"] = origin;
     if (ua) headers["user-agent"] = ua;
     if (source) {
-      const cookie = cookieStore.get(source, playlistUrl);
+      const cookie = cookieStore.get(
+        source,
+        dashRep?.baseMpdUrl ?? remuxRep?.sourceUrl ?? playlistUrl,
+      );
       if (cookie) headers["cookie"] = cookie;
     }
 
-    const dashRep = parseDashVariantUrl(playlistUrl);
-    const isRemuxRep = isRemuxVariantUrl(playlistUrl);
-    const remuxMeta = isRemuxRep
+    const isRemuxRep = Boolean(remuxRep) || isRemuxVariantUrl(playlistUrl);
+    let remuxMeta = isRemuxRep
       ? this.remuxVariantMeta.get(playlistUrl)
       : undefined;
     let harvested = this.variantBodies.get(playlistUrl);
-    if (!harvested && isRemuxRep) {
+    if ((!harvested || !remuxMeta) && isRemuxRep && remuxRep) {
+      const formatsToTry: Array<"mp4" | "mkv"> = remuxRep.format
+        ? [remuxRep.format]
+        : ["mp4", "mkv"];
+      for (const fmt of formatsToTry) {
+        const converted = await buildRemuxHlsFromMediaUrl({
+          url: remuxRep.sourceUrl,
+          format: fmt,
+          headers,
+          pageUrl: source || referer,
+          signal,
+        }).catch(() => null);
+        if (converted) {
+          const rebuiltMeta: RemuxProxyMeta = {
+            u: remuxRep.sourceUrl,
+            vc: converted.videoCodec,
+            ca: converted.copyAudio,
+            ...(referer ? { r: referer } : {}),
+            ...(origin ? { o: origin } : {}),
+            ...(source ? { s: source } : {}),
+            ...(ua ? { ua } : {}),
+          };
+          const matchedBody =
+            converted.mediaPlaylists.get(playlistUrl) ||
+            converted.mediaPlaylists.values().next().value;
+          if (matchedBody) {
+            this.cacheRemuxVariant(playlistUrl, matchedBody, rebuiltMeta);
+            remuxMeta = rebuiltMeta;
+            harvested = matchedBody;
+            break;
+          }
+        }
+      }
+      if (!harvested) {
+        throw new Error("Requested remux media playlist expired or not found");
+      }
+    } else if (!harvested && isRemuxRep) {
       throw new Error("Requested remux media playlist expired or not found");
     }
     if (!harvested && dashRep) {

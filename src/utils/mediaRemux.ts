@@ -114,6 +114,32 @@ export function isRemuxVariantUrl(rawUrl: string): boolean {
   }
 }
 
+export function parseRemuxVariantUrl(rawUrl: string): {
+  sourceUrl: string;
+  repKey: string;
+  format?: "mp4" | "mkv";
+} | null {
+  try {
+    const u = new URL(rawUrl);
+    const repKey = u.searchParams.get(REMUX_VARIANT_QUERY_PARAM);
+    if (!repKey) return null;
+    u.searchParams.delete(REMUX_VARIANT_QUERY_PARAM);
+    const sourceUrl = u.toString();
+    const lowerRep = repKey.toLowerCase();
+    let format: "mp4" | "mkv" | undefined;
+    if (lowerRep === "mp4" || lowerRep === "mkv") {
+      format = lowerRep;
+    } else if (/\.mkv($|[?#])/i.test(sourceUrl)) {
+      format = "mkv";
+    } else if (/\.mp4($|[?#])/i.test(sourceUrl)) {
+      format = "mp4";
+    }
+    return { sourceUrl, repKey, format };
+  } catch {
+    return null;
+  }
+}
+
 export function buildRemuxSegmentUrl(
   sourceUrl: string,
   index: number,
@@ -453,7 +479,8 @@ export function parseMp4MoovBuffer(
       videoCodecsAttr = parseAvcProfileCodecsAttr(moovBuf, entryStart, entryEnd);
     } else if (fourCc === "hvc1" || fourCc === "hev1") {
       videoCodec = "hevc";
-      videoCodecsAttr = `${fourCc}.1.6.L120.90`;
+      // Normalize hev1 -> hvc1 in HLS CODECS for broader AVPlayer / iSTB compatibility
+      videoCodecsAttr = "hvc1.1.6.L120.90";
     } else {
       // Unsupported video codec (e.g. vp09, av01, mp4v) — keep direct MP4
       return null;
@@ -1201,7 +1228,7 @@ export async function buildRemuxHlsFromMediaUrl(opts: {
   }
   mediaLines.push("#EXT-X-ENDLIST");
 
-  const variantUrl = buildRemuxVariantUrl(url, "main");
+  const variantUrl = buildRemuxVariantUrl(url, format);
   const mediaPlaylists = new Map<string, string>([[variantUrl, mediaLines.join("\n")]]);
 
   const bandwidth =

@@ -628,4 +628,39 @@ describe("SRT sanitization, language canonicalization & encoding detection", () 
       ),
     ).toBe(false);
   });
+
+  it("overrides upstream English isDefault in favor of Vietnamese/configured priority across normalize and master build", () => {
+    const tracks = normalizeSubtitleTracks(
+      [
+        { url: "https://cdn.example.com/en.vtt", language: "en", isDefault: true },
+        { url: "https://cdn.example.com/vi.vtt", language: "vi", isDefault: false },
+      ],
+      "http://localhost:5005",
+      undefined,
+      ["vi", "en"],
+    );
+    expect(tracks.find((t) => t.language === "vi")?.default).toBe(true);
+    expect(tracks.find((t) => t.language === "en")?.default).toBe(false);
+
+    // Master playlist with both upstream English (DEFAULT=YES) and Vietnamese (DEFAULT=NO)
+    const upstreamMaster = [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",DEFAULT=YES,LANGUAGE="en",URI="subs-en.m3u8"',
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Vietnamese",DEFAULT=NO,LANGUAGE="vi",URI="subs-vi.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=5000000,SUBTITLES="subs"',
+      "v1.m3u8",
+    ].join("\n");
+
+    const promotedOut = buildMasterPlaylistWithSubtitles(
+      "https://cdn.example.com/hls/master.m3u8",
+      [],
+      {
+        videoBody: upstreamMaster,
+        preferredLanguages: ["vi", "en"],
+        proxySegmentUrl: (u) => `https://strix.test/playlist?url=${encodeURIComponent(u)}`,
+      },
+    );
+    expect(promotedOut).toContain('NAME="English",DEFAULT=NO,LANGUAGE="en"');
+    expect(promotedOut).toContain('NAME="Vietnamese",DEFAULT=YES,LANGUAGE="vi"');
+  });
 });

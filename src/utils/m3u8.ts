@@ -1,4 +1,4 @@
-import { CONFIG } from "../config";
+import { CONFIG, getSubtitleLanguagePriority } from "../config";
 import {
   canonicalizeLanguageCode,
   isRawLanguageCode,
@@ -465,6 +465,7 @@ export function buildMasterPlaylistWithSubtitles(
     excludedVariantUrls?: Set<string>;
     excludedSubtitleUrls?: Set<string>;
     directSubtitleUrls?: Set<string>;
+    preferredLanguages?: readonly string[];
     maxResolutionWidth?: number;
     maxResolutionHeight?: number;
   } = {},
@@ -472,6 +473,22 @@ export function buildMasterPlaylistWithSubtitles(
   const isExistingMaster = Boolean(
     options.videoBody && options.videoBody.includes("#EXT-X-STREAM-INF:"),
   );
+
+  const preferredOrder = options.preferredLanguages ?? getSubtitleLanguagePriority();
+  const langRank = (code?: string): number => {
+    const canon = canonicalizeLanguageCode(code || "");
+    if (!canon) return preferredOrder.length;
+    const idx = preferredOrder.indexOf(canon);
+    return idx >= 0 ? idx : preferredOrder.length;
+  };
+
+  const setExtMediaDefault = (tag: string, isDefault: boolean): string => {
+    const val = isDefault ? "DEFAULT=YES" : "DEFAULT=NO";
+    if (/\bDEFAULT=(?:YES|NO)\b/i.test(tag)) {
+      return tag.replace(/\bDEFAULT=(?:YES|NO)\b/i, val);
+    }
+    return tag.replace(/^(#EXT-X-MEDIA:)/i, `$1${val},`);
+  };
 
   const isExcludedSubtitle = (tagLine: string): boolean => {
     if (!options.excludedSubtitleUrls || options.excludedSubtitleUrls.size === 0) {
@@ -493,6 +510,9 @@ export function buildMasterPlaylistWithSubtitles(
   let firstUpstreamSubGroupId = "";
   let hasUpstreamSubtitles = false;
   let droppedAnyUpstreamSubtitle = false;
+  let upstreamDefaultLang = "";
+  let bestUpstreamLang = "";
+  let bestUpstreamRank = preferredOrder.length;
   if (isExistingMaster && options.videoBody) {
     for (const line of options.videoBody.split(/\r?\n/)) {
       const trimmed = line.trim();
@@ -504,7 +524,17 @@ export function buildMasterPlaylistWithSubtitles(
         hasUpstreamSubtitles = true;
         const rawLang = extMediaAttr(trimmed, "LANGUAGE");
         const lang = canonicalizeLanguageCode(rawLang);
-        if (lang) upstreamSubLangs.add(lang);
+        if (lang) {
+          upstreamSubLangs.add(lang);
+          const rank = langRank(lang);
+          if (rank < bestUpstreamRank) {
+            bestUpstreamRank = rank;
+            bestUpstreamLang = lang;
+          }
+          if (!upstreamDefaultLang && /\bDEFAULT=YES\b/i.test(trimmed)) {
+            upstreamDefaultLang = lang;
+          }
+        }
         if (!firstUpstreamSubGroupId) {
           const gid = extMediaAttr(trimmed, "GROUP-ID").trim();
           if (gid) firstUpstreamSubGroupId = gid;
@@ -528,11 +558,33 @@ export function buildMasterPlaylistWithSubtitles(
         })
       : subtitles;
 
+  // If the default track isn't in effectiveSubs (e.g. upstream already carries it, or
+  // upstream marked English DEFAULT=YES despite also having a higher-priority track),
+  // promote that preferred upstream subtitle language to DEFAULT=YES.
+  const callerDefaultTrack = subtitles.find((t) => t.default);
+  const effectiveHasDefault = effectiveSubs.some((t) => t.default);
+  let targetUpstreamDefaultLang = "";
+  if (!effectiveHasDefault && hasUpstreamSubtitles) {
+    const callerDefaultCanon = canonicalizeLanguageCode(callerDefaultTrack?.language || "");
+    if (callerDefaultCanon && upstreamSubLangs.has(callerDefaultCanon)) {
+      targetUpstreamDefaultLang = callerDefaultCanon;
+    } else if (
+      bestUpstreamLang &&
+      (!upstreamDefaultLang || bestUpstreamRank < langRank(upstreamDefaultLang))
+    ) {
+      targetUpstreamDefaultLang = bestUpstreamLang;
+    }
+  }
+  let assignedUpstreamDefault = false;
+
   const usedSubNames = new Set<string>(upstreamSubNames);
   const hasSubtitles = effectiveSubs && effectiveSubs.length > 0;
   const hasAnySubtitles = hasSubtitles || hasUpstreamSubtitles;
+  const orderedEffectiveSubs = hasSubtitles
+    ? [...effectiveSubs].sort((a, b) => (a.default === b.default ? 0 : a.default ? -1 : 1))
+    : [];
   const subMediaLines = hasSubtitles
-    ? effectiveSubs
+    ? orderedEffectiveSubs
         .map((t) => {
           const uniqueName = claimUniqueSubName(t.label || t.language, usedSubNames);
           const subUri =
@@ -696,13 +748,22 @@ export function buildMasterPlaylistWithSubtitles(
           continue;
         }
         let tag = trimmed;
+        const rawLang = extMediaAttr(tag, "LANGUAGE");
+        const canonLang = canonicalizeLanguageCode(rawLang);
         if (hasSubtitles) {
           tag = tag.replace(/GROUP-ID=["'][^"']*["']/i, 'GROUP-ID="subs"');
-          if (effectiveSubs.some((t) => t.default)) {
+          if (effectiveHasDefault) {
             tag = tag.replace(/DEFAULT=YES/i, "DEFAULT=NO");
           }
         }
-        const rawLang = extMediaAttr(tag, "LANGUAGE");
+        if (targetUpstreamDefaultLang) {
+          if (!assignedUpstreamDefault && canonLang === targetUpstreamDefaultLang) {
+            tag = setExtMediaDefault(tag, true);
+            assignedUpstreamDefault = true;
+          } else if (/\bDEFAULT=YES\b/i.test(tag)) {
+            tag = setExtMediaDefault(tag, false);
+          }
+        }
         const origName = extMediaAttr(tag, "NAME").trim();
         let displayName = origName;
         if (!displayName || isRawLanguageCode(displayName)) {

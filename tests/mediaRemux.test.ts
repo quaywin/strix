@@ -9,7 +9,7 @@ import { playlistHarvesterService } from "../src/services/playlistHarvester.serv
 import { UnwrappedChunkCache } from "../src/services/proxy.service";
 import { remuxService } from "../src/services/remux.service";
 import { scraperService } from "../src/services/scraper.service";
-import { subtitleService } from "../src/services/subtitle.service";
+import { SubtitleService, subtitleService } from "../src/services/subtitle.service";
 import { videoScraperService } from "../src/services/videoScraper.service";
 import {
   buildKeyframeSegments,
@@ -21,6 +21,7 @@ import {
   isRemuxVariantUrl,
   parseMp4MoovBuffer,
   parseRemuxSegmentUrl,
+  parseRemuxVariantUrl,
   probeMkvContainerMeta,
   probeMp4ContainerMeta,
 } from "../src/utils/mediaRemux";
@@ -284,10 +285,10 @@ describe("MP4/MKV on-demand HLS remuxing", () => {
 
     // Unsupported VP9 video codec without mvex should also return null.
     const hdlrPayload = new Uint8Array(24);
-    hdlrPayload[8] = "v".charCodeAt(0);
-    hdlrPayload[9] = "i".charCodeAt(0);
-    hdlrPayload[10] = "d".charCodeAt(0);
-    hdlrPayload[11] = "e".charCodeAt(0);
+    hdlrPayload[4] = "v".charCodeAt(0);
+    hdlrPayload[5] = "i".charCodeAt(0);
+    hdlrPayload[6] = "d".charCodeAt(0);
+    hdlrPayload[7] = "e".charCodeAt(0);
     const hdlr = makeFullBox("hdlr", 0, 0, hdlrPayload);
     const mdhdBody = new Uint8Array(16);
     new DataView(mdhdBody.buffer).setUint32(8, 24000, false);
@@ -632,6 +633,135 @@ describe("MP4/MKV on-demand HLS remuxing", () => {
       expect(cache.currentBytes).toBe(0);
     } finally {
       cache.destroy();
+    }
+  });
+
+  it("rebuilds expired remux playlists, skips ffmpeg on HEAD, rejects 200 HTML liveness, normalizes hev1->hvc1, and prioritizes vi over 6+ English subs", async () => {
+    expect(parseRemuxVariantUrl("https://cdn.example.com/movie?__strix_remux_rep=mkv")).toEqual({
+      sourceUrl: "https://cdn.example.com/movie",
+      repKey: "mkv",
+      format: "mkv",
+    });
+
+    // hev1 in MP4 moov normalizes to hvc1.1.6.L120.90 for HLS compatibility
+    const mvhdBody = new Uint8Array(96);
+    new DataView(mvhdBody.buffer).setUint32(8, 1000, false);
+    new DataView(mvhdBody.buffer).setUint32(12, 10000, false);
+    const mvhd = makeFullBox("mvhd", 0, 0, mvhdBody);
+    const hdlrPayload = new Uint8Array(24);
+    hdlrPayload[4] = "v".charCodeAt(0);
+    hdlrPayload[5] = "i".charCodeAt(0);
+    hdlrPayload[6] = "d".charCodeAt(0);
+    hdlrPayload[7] = "e".charCodeAt(0);
+    const hdlr = makeFullBox("hdlr", 0, 0, hdlrPayload);
+    const mdhdBody = new Uint8Array(16);
+    new DataView(mdhdBody.buffer).setUint32(8, 24000, false);
+    new DataView(mdhdBody.buffer).setUint32(12, 240000, false);
+    const mdhd = makeFullBox("mdhd", 0, 0, mdhdBody);
+    const hev1Entry = makeBox("hev1", new Uint8Array(78));
+    const stsdPayload = new Uint8Array(4 + hev1Entry.length);
+    new DataView(stsdPayload.buffer).setUint32(0, 1, false);
+    stsdPayload.set(hev1Entry, 4);
+    const stsd = makeFullBox("stsd", 0, 0, stsdPayload);
+    const sttsBody = new Uint8Array(12);
+    new DataView(sttsBody.buffer).setUint32(0, 1, false);
+    new DataView(sttsBody.buffer).setUint32(4, 240, false);
+    new DataView(sttsBody.buffer).setUint32(8, 1000, false);
+    const stts = makeFullBox("stts", 0, 0, sttsBody);
+    const stbl = makeBox("stbl", concatBytes(stsd, stts));
+    const minf = makeBox("minf", stbl);
+    const mdia = makeBox("mdia", concatBytes(mdhd, hdlr, minf));
+    const trak = makeBox("trak", mdia);
+    const hev1Meta = parseMp4MoovBuffer(makeBox("moov", concatBytes(mvhd, trak)));
+    expect(hev1Meta).not.toBeNull();
+    expect(hev1Meta!.videoCodec).toBe("hevc");
+    expect(hev1Meta!.videoCodecsAttr).toBe("hvc1.1.6.L120.90");
+
+    // HEAD /proxy-remux-seg must succeed cleanly without invoking ffmpeg on unreachable URLs
+    const headToken = encodeRemuxProxyMeta({
+      u: "https://unreachable.invalid/video.mp4",
+      vc: "h264",
+      ca: true,
+    });
+    const headRes = await app.handle(
+      new Request(`http://localhost/proxy-remux-seg/${headToken}/seg-0.ts?i=0&s=0&e=7`, {
+        method: "HEAD",
+      }),
+    );
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("Content-Type")).toBe("video/mp2t");
+
+    // Serve real MKV with Range + an expired-link 200 HTML endpoint + 7 English & 1 Vietnamese VTT
+    const { server } = serveMediaWithRange({
+      "/rebuild.mkv": { bytes: mkvAac, contentType: "video/x-matroska" },
+    });
+    const htmlSrv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/expired.mp4") {
+          return new Response("<html>Expired</html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSub\n", {
+          status: 200,
+          headers: { "Content-Type": "text/vtt" },
+        });
+      },
+    });
+
+    try {
+      const rebuildMkvUrl = `http://127.0.0.1:${server.port}/rebuild.mkv`;
+      const variantUrl = buildRemuxVariantUrl(rebuildMkvUrl, "mkv");
+
+      // Purge cache (simulating LRU eviction / server restart) -> getProxiedPlaylist rebuilds automatically
+      playlistHarvesterService.deleteVariantBodies([variantUrl]);
+      const rebuiltPlaylist = await playlistHarvesterService.getProxiedPlaylist(
+        variantUrl,
+        "https://example.com/",
+        "http://localhost:5005",
+      );
+      expect(rebuiltPlaylist).toContain("/proxy-remux-seg/");
+      expect(rebuiltPlaylist).toContain("#EXT-X-ENDLIST");
+
+      // Liveness check must reject a 200 text/html error page on a remux source
+      const htmlAlive = await playlistHarvesterService.isPayloadAlive(
+        {
+          url: `http://127.0.0.1:${htmlSrv.port}/expired.mp4`,
+          format: "m3u8",
+          headers: {},
+          body: `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nhttp://127.0.0.1:${htmlSrv.port}/expired.mp4?__strix_remux_rep=mp4`,
+        },
+        0,
+      );
+      expect(htmlAlive).toBe(false);
+
+      // 7 English subs followed by 1 Vietnamese sub must still verify & keep the Vietnamese sub
+      const subSvc = new SubtitleService();
+      const manyCandidates = [
+        ...Array.from({ length: 7 }, (_, i) => ({
+          url: `http://127.0.0.1:${htmlSrv.port}/en-${i}.vtt`,
+          language: "en",
+          label: `English ${i}`,
+          format: "vtt" as const,
+        })),
+        {
+          url: `http://127.0.0.1:${htmlSrv.port}/vi.vtt`,
+          language: "vi",
+          label: "Vietnamese",
+          format: "vtt" as const,
+        },
+      ];
+      const verified = await subSvc.verifyAndLoadDirectSubtitles(
+        manyCandidates,
+        "https://example.com/",
+      );
+      expect(verified.kept.some((c) => c.language === "vi")).toBe(true);
+    } finally {
+      server.stop(true);
+      htmlSrv.stop(true);
     }
   });
 });

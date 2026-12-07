@@ -349,6 +349,24 @@ export const proxyRemuxSegHandler = async (
     });
   }
 
+  const remuxHeaders = {
+    "Content-Type": "video/mp2t",
+    "Cache-Control": "public, max-age=120",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+  };
+
+  if (request.method === "HEAD") {
+    const cached = remuxService.getCachedSegment({ meta, index, startSec, endSec });
+    return new Response(null, {
+      status: 200,
+      headers: {
+        ...remuxHeaders,
+        ...(cached ? { "Content-Length": cached.byteLength.toString() } : {}),
+      },
+    });
+  }
+
   try {
     const bytes = await remuxService.getRemuxedSegment({
       meta,
@@ -360,11 +378,8 @@ export const proxyRemuxSegHandler = async (
     return new Response(bytes as BodyInit, {
       status: 200,
       headers: {
-        "Content-Type": "video/mp2t",
+        ...remuxHeaders,
         "Content-Length": bytes.byteLength.toString(),
-        "Cache-Control": "public, max-age=120",
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
       },
     });
   } catch (err: any) {

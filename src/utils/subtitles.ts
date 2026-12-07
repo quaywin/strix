@@ -1140,37 +1140,26 @@ export function normalizeSubtitleTracks(
 
   if (tracks.length === 0) return [];
 
-  // Check if any track is marked default
-  const hasDefault = tracks.some((t) => t.default);
-  if (!hasDefault) {
-    let pickedDefault = false;
-    for (const lang of preferredLanguages) {
-      const targetCode = canonicalizeLanguageCode(lang);
-      if (!targetCode) continue;
-      const match = tracks.find(
-        (t) => canonicalizeLanguageCode(t.language) === targetCode,
-      );
-      if (match) {
-        match.default = true;
-        pickedDefault = true;
-        break;
-      }
+  // Always prefer the configured priority order (e.g. "vi,en" / SUBTITLE_DEFAULT_LANGUAGE)
+  // over upstream `default` flags, which commonly mark English as default even when a
+  // higher-priority track (like Vietnamese) is present.
+  let chosenDefault: SubtitleTrack | undefined;
+  for (const lang of preferredLanguages) {
+    const targetCode = canonicalizeLanguageCode(lang);
+    if (!targetCode) continue;
+    const matches = tracks.filter(
+      (t) => canonicalizeLanguageCode(t.language) === targetCode,
+    );
+    if (matches.length > 0) {
+      chosenDefault = matches.find((t) => t.default) || matches[0];
+      break;
     }
-    if (!pickedDefault && tracks[0]) {
-      tracks[0].default = true;
-    }
-  } else {
-    // Ensure only one track is marked default
-    let firstDefault = false;
-    for (const t of tracks) {
-      if (t.default) {
-        if (!firstDefault) {
-          firstDefault = true;
-        } else {
-          t.default = false;
-        }
-      }
-    }
+  }
+  if (!chosenDefault) {
+    chosenDefault = tracks.find((t) => t.default) || tracks[0];
+  }
+  for (const t of tracks) {
+    t.default = t === chosenDefault;
   }
 
   return tracks;

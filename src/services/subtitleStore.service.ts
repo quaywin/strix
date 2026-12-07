@@ -662,25 +662,19 @@ export class SubtitleStore {
     if (directOnly.length === 0) return [];
 
     if (Array.isArray(CONFIG.SUBTITLE_LANGUAGES) && CONFIG.SUBTITLE_LANGUAGES.length > 0) {
-      const deduped: RawSubtitleCandidate[] = [];
-      const seen = new Set<string>();
-      for (const c of directOnly) {
-        if (!c.url || seen.has(c.url)) continue;
-        seen.add(c.url);
-        deduped.push(c);
-      }
       const allowed = new Set(
         CONFIG.SUBTITLE_LANGUAGES.map((l) => canonicalizeLanguageCode(l)).filter(Boolean),
       );
-      const selected: RawSubtitleCandidate[] = [];
-      for (const c of deduped) {
-        if (selected.length >= 6) break;
+      const allowedCandidates = directOnly.filter((c) => {
         const code = canonicalizeLanguageCode(c.language || c.label);
-        if (!code || allowed.has(code)) {
-          selected.push(c);
-        }
-      }
-      return selected;
+        return !code || allowed.has(code);
+      });
+      return pickByLanguagePriority(
+        allowedCandidates,
+        getSubtitleLanguagePriority(),
+        6,
+        "always",
+      );
     }
 
     return pickByLanguagePriority(
