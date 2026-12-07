@@ -1,4 +1,3 @@
-import { CONFIG } from "../config";
 import { logger } from "../logger";
 import { videoScraperService } from "../services/videoScraper.service";
 import { getHeader, getRequestOrigin } from "../utils/http";
@@ -53,99 +52,17 @@ export const handleScrapeVideo = async (
     fresh === "1" || fresh === "true" || refresh === "1" || refresh === "true";
   const requestOrigin = getRequestOrigin(request);
 
-  const effectiveFallback = fallback && fallback !== url ? fallback : undefined;
-  if (wantFresh && effectiveFallback) {
-    videoScraperService.clearFallbackAlias(url, wantEmbed, server);
-  }
-
   try {
-    let effectiveUrl = url;
-    let extracted;
-    const runExtract = (targetUrl: string, hintUrl?: string) =>
-      videoScraperService.extractVideo(
-        targetUrl,
+    const { effectiveUrl, extracted } =
+      await videoScraperService.resolveVideoWithFallback({
+        url,
+        fallback,
         requestOrigin,
-        wantEmbed,
-        request.signal,
-        wantFresh,
+        isEmbed: wantEmbed,
+        forceFresh: wantFresh,
         server,
-        hintUrl,
-      );
-    const aliasedFallback =
-      !wantFresh && effectiveFallback
-        ? videoScraperService.getFallbackAlias(url, wantEmbed, server)
-        : undefined;
-
-    if (aliasedFallback && aliasedFallback === effectiveFallback) {
-      effectiveUrl = effectiveFallback;
-      try {
-        extracted = await runExtract(effectiveFallback, url);
-        videoScraperService.promoteFallbackAlias(
-          url,
-          effectiveFallback,
-          wantEmbed,
-          server,
-        );
-      } catch (fallbackErr: any) {
-        if (request.signal?.aborted || fallbackErr?.name === "AbortError") {
-          throw fallbackErr;
-        }
-        videoScraperService.clearFallbackAlias(url, wantEmbed, server);
-        logger.warn(
-          `Cached fallback VOD failed for ${effectiveFallback} (${fallbackErr?.message}); retrying primary ${url}`,
-          "ScrapeVideo",
-        );
-        effectiveUrl = url;
-        extracted = await runExtract(url, effectiveFallback);
-      }
-    } else {
-      try {
-        extracted = await runExtract(url, effectiveFallback);
-      } catch (primaryErr: any) {
-        if (
-          !effectiveFallback ||
-          request.signal?.aborted ||
-          primaryErr?.name === "AbortError"
-        ) {
-          throw primaryErr;
-        }
-        logger.warn(
-          `Primary VOD scrape failed for ${url} (${primaryErr?.message}); trying fallback ${effectiveFallback}`,
-          "ScrapeVideo",
-        );
-        const isPrimaryNotFound = Boolean(
-          primaryErr?.message?.includes("No playable video source"),
-        );
-        const aliasTtlMs = isPrimaryNotFound
-          ? CONFIG.VOD_CACHE_TTL_MS
-          : Math.min(CONFIG.VOD_CACHE_TTL_MS, 15 * 60 * 1000);
-        // Set a short provisional alias first so concurrent requests coalesce onto fallback
-        // without pinning a failed fallback for hours if the caller disconnects mid-scrape.
-        videoScraperService.setFallbackAlias(
-          url,
-          effectiveFallback,
-          wantEmbed,
-          server,
-          aliasTtlMs,
-          true,
-        );
-        effectiveUrl = effectiveFallback;
-        try {
-          extracted = await runExtract(effectiveFallback, url);
-          videoScraperService.promoteFallbackAlias(
-            url,
-            effectiveFallback,
-            wantEmbed,
-            server,
-          );
-        } catch (fallbackErr: any) {
-          if (!request.signal?.aborted && fallbackErr?.name !== "AbortError") {
-            videoScraperService.clearFallbackAlias(url, wantEmbed, server);
-          }
-          throw fallbackErr;
-        }
-      }
-    }
+        signal: request.signal,
+      });
 
     const isM3u8 =
       extracted.video.format === "m3u8" ||

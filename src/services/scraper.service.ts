@@ -9,6 +9,7 @@ import { getHeader, smartFetch } from "../utils/http";
 import { isOverMaxResolution } from "../utils/m3u8";
 import { TtlCache } from "../utils/ttlCache";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
+import { cookieStore } from "./cookieStore.service";
 
 export interface ExtractedStreamResult {
   url: string;
@@ -46,21 +47,13 @@ const FORBIDDEN_HEADERS = new Set([
 export class ScraperService {
   // Deduplicates concurrent in-flight scrapes for the exact same stream (Thundering Herd protection)
   private inFlightScrapes = new Map<string, InFlightEntry<ExtractedStreamResult>>();
-  // O(1) per-source cookie lookup indexed by source URL (avoids O(N) scan of streamCache per chunk)
-  private cookieBySource = new TtlCache<{ streamUrl: string; cookie: string } | null>(
-    CONFIG.CACHE_TTL_MS,
-  );
 
   private recordCookieIndex(sourceUrl: string, streamUrl: string, headers?: Record<string, string>): void {
-    const cookie = getHeader(headers, "cookie");
-    this.cookieBySource.set(
-      sourceUrl,
-      cookie && streamUrl ? { streamUrl, cookie } : null,
-    );
+    cookieStore.record(sourceUrl, streamUrl, headers);
   }
 
   cacheCookie(sourceUrl: string, streamUrl: string, headers?: Record<string, string>): void {
-    this.recordCookieIndex(sourceUrl, streamUrl, headers);
+    cookieStore.record(sourceUrl, streamUrl, headers);
   }
 
   /**
@@ -76,7 +69,7 @@ export class ScraperService {
       return (val.extractedAt ?? 0) <= ifExtractedAtOrBefore;
     });
     if (deleted) {
-      this.cookieBySource.delete(url);
+      cookieStore.delete(url);
     }
     return deleted;
   }
@@ -86,40 +79,9 @@ export class ScraperService {
    * shares the same host/site as the extracted stream (avoids leaking cookies).
    */
   getCachedCookie(sourceUrl: string, targetUrl: string): string | undefined {
-    const indexed = this.cookieBySource.get(sourceUrl);
-    if (indexed === null) return undefined;
-
-    let streamUrl: string | undefined;
-    let cookie: string | undefined;
-    if (indexed) {
-      streamUrl = indexed.streamUrl;
-      cookie = indexed.cookie;
-    } else {
-      const cached = streamCache.findByPrefix(`extract:${sourceUrl}`);
-      streamUrl = cached?.url;
-      cookie = cached?.headers?.cookie;
-    }
-    if (!cookie || !streamUrl) return undefined;
-    try {
-      const streamHost = new URL(streamUrl).hostname.toLowerCase();
-      const targetHost = new URL(targetUrl).hostname.toLowerCase();
-      if (targetHost === streamHost) return cookie;
-      const streamParts = streamHost.split(".");
-      const secondToLast = streamParts[streamParts.length - 2];
-      const isMultiPartTld =
-        streamParts.length >= 3 &&
-        Boolean(
-          secondToLast &&
-            ["co", "com", "net", "org", "gov", "edu"].includes(secondToLast),
-        );
-      const baseDomain = isMultiPartTld
-        ? streamParts.slice(-3).join(".")
-        : streamParts.slice(-2).join(".");
-      if (targetHost === baseDomain || targetHost.endsWith(`.${baseDomain}`)) {
-        return cookie;
-      }
-    } catch (_) {}
-    return undefined;
+    return cookieStore.get(sourceUrl, targetUrl, () =>
+      streamCache.findByPrefix(`extract:${sourceUrl}`),
+    );
   }
 
   /**

@@ -98,16 +98,48 @@ const LANGUAGE_LOOKUP: Record<string, { code: string; label: string }> = {
   nn: { code: "no", label: "Norwegian" },
 };
 
+const UNIQUE_LANGUAGE_LABELS: ReadonlyArray<{
+  code: string;
+  label: string;
+  lowerLabel: string;
+}> = Array.from(
+  new Map(
+    Object.values(LANGUAGE_LOOKUP).map((v) => [
+      v.label.toLowerCase(),
+      { code: v.code, label: v.label, lowerLabel: v.label.toLowerCase() },
+    ]),
+  ).values(),
+);
+
+const URL_LABEL_MATCHERS: ReadonlyArray<{
+  code: string;
+  label: string;
+  regex: RegExp;
+}> = UNIQUE_LANGUAGE_LABELS.map((v) => ({
+  code: v.code,
+  label: v.label,
+  regex: new RegExp(`(?:^|[._/-])${v.lowerLabel}(?:[._/-]|$)`, "i"),
+}));
+
+const URL_KEY_MATCHERS: ReadonlyArray<{
+  code: string;
+  label: string;
+  regex: RegExp;
+}> = Object.entries(LANGUAGE_LOOKUP).map(([key, val]) => ({
+  code: val.code,
+  label: val.label,
+  regex: new RegExp(`(?:^|[._/-])${key}(?:[._/-]|$)`, "i"),
+}));
+
 const LABEL_TO_CODE = new Map<string, string>(
-  Object.values(LANGUAGE_LOOKUP).map((v) => [v.label.toLowerCase(), v.code]),
+  UNIQUE_LANGUAGE_LABELS.map((v) => [v.lowerLabel, v.code]),
 );
 
 /**
- * Normalizes ISO-639-1, ISO-639-2/B, BCP-47 region tags ("en-US" -> "en"),
- * and full language names ("Portuguese" -> "pt", "Swedish" -> "sv") into
- * canonical short codes for reliable matching and deduplication.
+ * Matches known ISO-639 codes or full language names without falling back
+ * to arbitrary 2-letter prefixes (so labels like "Track 1" won't match "tr").
  */
-export function canonicalizeLanguageCode(raw?: string): string {
+function matchKnownLanguage(raw?: string): string {
   if (!raw) return "";
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return "";
@@ -125,6 +157,23 @@ export function canonicalizeLanguageCode(raw?: string): string {
   for (const [label, code] of LABEL_TO_CODE) {
     if (trimmed.startsWith(label)) return code;
   }
+  return "";
+}
+
+/**
+ * Normalizes ISO-639-1, ISO-639-2/B, BCP-47 region tags ("en-US" -> "en"),
+ * and full language names ("Portuguese" -> "pt", "Swedish" -> "sv") into
+ * canonical short codes for reliable matching and deduplication.
+ */
+export function canonicalizeLanguageCode(raw?: string): string {
+  if (!raw) return "";
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+
+  const known = matchKnownLanguage(trimmed);
+  if (known) return known;
+
+  const base = trimmed.split(/[-_]/)[0] || trimmed;
   return base.length <= 3 ? base : base.slice(0, 2);
 }
 
@@ -417,6 +466,22 @@ export function isWyzieSubtitleUrl(url: string): boolean {
 export function srtToVtt(content: string): string {
   if (!content) return "WEBVTT\n\n";
 
+  // Fast-path clean WebVTT documents (no BOM, CRLF, <font>, SSA tags,
+  // comma/short timestamps, inner headers, X-TIMESTAMP-MAP, or ad cues).
+  if (
+    content.startsWith("WEBVTT\n\n") &&
+    !content.includes("\r") &&
+    !/<\/?font/i.test(content) &&
+    !content.includes("{\\") &&
+    !content.includes("X-TIMESTAMP-MAP") &&
+    content.indexOf("WEBVTT", 6) === -1 &&
+    !/,\d{1,3}\s*(?:-->|\r?\n|$)/m.test(content) &&
+    !/^\d{1,2}:\d{2}\.\d{1,3}\s*-->/m.test(content) &&
+    !isSubtitleAd(content)
+  ) {
+    return content.endsWith("\n") ? content : `${content}\n`;
+  }
+
   // Remove UTF-8 BOM if present and normalize line endings
   let normalized = content.replace(/^﻿/, "").replace(/\r\n|\r/g, "\n").trim();
 
@@ -523,20 +588,14 @@ export function inferLanguageFromUrl(
     const lastSeg = pathname.split("/").filter(Boolean).pop() || "";
     const matchTarget = (target: string): { code: string; label: string } | null => {
       if (!target) return null;
-      const entries = Object.entries(LANGUAGE_LOOKUP);
-      for (const [, val] of entries) {
-        const labelRegex = new RegExp(
-          `(?:^|[._/-])${val.label.toLowerCase()}(?:[._/-]|$)`,
-          "i",
-        );
-        if (labelRegex.test(target)) {
-          return { code: val.code, label: val.label };
+      for (const m of URL_LABEL_MATCHERS) {
+        if (m.regex.test(target)) {
+          return { code: m.code, label: m.label };
         }
       }
-      for (const [key, val] of entries) {
-        const keyRegex = new RegExp(`(?:^|[._/-])${key}(?:[._/-]|$)`, "i");
-        if (keyRegex.test(target)) {
-          return { code: val.code, label: val.label };
+      for (const m of URL_KEY_MATCHERS) {
+        if (m.regex.test(target)) {
+          return { code: m.code, label: m.label };
         }
       }
       return null;
@@ -591,14 +650,17 @@ export function inferSubtitleMetadata(
   // 2. Try provided label
   if (candidate.label) {
     const cleanLabel = candidate.label.toLowerCase().trim();
-    for (const [key, val] of Object.entries(LANGUAGE_LOOKUP)) {
-      if (
-        cleanLabel.includes(val.label.toLowerCase()) ||
-        cleanLabel === key
-      ) {
-        if (!detectedCode) detectedCode = val.code;
-        if (!detectedLabel) detectedLabel = val.label;
-        break;
+    const direct = LANGUAGE_LOOKUP[cleanLabel];
+    if (direct) {
+      if (!detectedCode) detectedCode = direct.code;
+      if (!detectedLabel) detectedLabel = direct.label;
+    } else {
+      for (const item of UNIQUE_LANGUAGE_LABELS) {
+        if (cleanLabel.includes(item.lowerLabel)) {
+          if (!detectedCode) detectedCode = item.code;
+          if (!detectedLabel) detectedLabel = item.label;
+          break;
+        }
       }
     }
     if (!detectedLabel) {
@@ -623,6 +685,9 @@ export function inferSubtitleMetadata(
   });
   if (pageUrl) {
     proxyParams.set("referer", pageUrl);
+  }
+  if (finalCode && finalCode !== "und") {
+    proxyParams.set("lang", finalCode);
   }
   const proxyUrl = `${requestOrigin}/proxy-sub?${proxyParams.toString()}`;
 
@@ -1003,13 +1068,26 @@ export function sliceVttSegment(
  */
 export function missingLanguages(
   allowed: string[] | "*",
-  existing: ReadonlyArray<{ language?: string }>,
+  existing: ReadonlyArray<{ language?: string; label?: string }>,
 ): string[] {
   if (allowed === "*") return [];
-  const found = new Set(
-    existing.map((c) => (c.language || "").toLowerCase()),
-  );
-  return allowed.filter((l) => !found.has(l));
+  const found = new Set<string>();
+  for (const c of existing) {
+    const rawLang = (c.language || "").trim().toLowerCase();
+    if (rawLang) {
+      found.add(rawLang);
+      const canon = canonicalizeLanguageCode(rawLang);
+      if (canon) found.add(canon);
+    } else if (c.label) {
+      const fromLabel = matchKnownLanguage(c.label);
+      if (fromLabel) found.add(fromLabel);
+    }
+  }
+  return allowed.filter((l) => {
+    const lower = l.toLowerCase();
+    const canon = canonicalizeLanguageCode(lower) || lower;
+    return !found.has(canon) && !found.has(lower);
+  });
 }
 
 /**

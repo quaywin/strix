@@ -14,6 +14,18 @@ describe("missingLanguages", () => {
     expect(missingLanguages(["vi", "en"], [{ language: "EN" }])).toEqual(["vi"]);
     expect(missingLanguages("*", [{ language: "en" }])).toEqual([]);
   });
+
+  it("canonicalizes ISO-639-2/BCP-47 tags and known labels without misclassifying Track labels", () => {
+    expect(
+      missingLanguages(["vi", "en"], [{ language: "eng" }, { language: "vie" }]),
+    ).toEqual([]);
+    expect(
+      missingLanguages(["vi", "en"], [{ language: "en-US" }, { label: "Vietnamese" }]),
+    ).toEqual([]);
+    expect(
+      missingLanguages(["tr", "en"], [{ label: "Track 1" }, { language: "en-GB" }]),
+    ).toEqual(["tr"]);
+  });
 });
 
 const sampleJson = [

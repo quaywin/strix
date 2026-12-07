@@ -141,9 +141,15 @@ export const CONFIG = {
   // Audio-VAD subtitle verification & sync mode: "verify" | "fallback" | "off"
   SUBTITLE_AUDIO_SYNC: parseAudioSyncMode(),
   // Max time (ms) /scrape-video waits for full subtitle verification, loading,
-  // and calibration before returning (0 disables waiting).
+  // and calibration before returning (0 = offload subtitle download/sync to /proxy-sub).
   SUBTITLE_READY_WAIT_MS: parseNonNegativeInt(
     process.env.SUBTITLE_READY_WAIT_MS,
+    0,
+  ),
+  // Max time (ms) /proxy-sub waits for in-flight subtitle calibration / Audio-VAD
+  // before serving an uncalibrated track.
+  SUBTITLE_PROXY_CALIBRATION_WAIT_MS: parseNonNegativeInt(
+    process.env.SUBTITLE_PROXY_CALIBRATION_WAIT_MS,
     8000,
   ),
   // Grace period (ms) to keep an in-flight VOD scrape alive after the last

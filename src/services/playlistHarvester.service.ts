@@ -28,7 +28,7 @@ import {
 } from "../utils/hlsMedia";
 import { Semaphore } from "../utils/semaphore";
 import { TtlCache } from "../utils/ttlCache";
-import { scraperService } from "./scraper.service";
+import { cookieStore } from "./cookieStore.service";
 
 /**
  * Megacloud-family /proxy endpoints never answer with a real HTTP error:
@@ -138,7 +138,7 @@ export class PlaylistHarvesterService {
     if (origin) headers["origin"] = origin;
     if (ua) headers["user-agent"] = ua;
     if (source) {
-      const cookie = scraperService.getCachedCookie(source, playlistUrl);
+      const cookie = cookieStore.get(source, playlistUrl);
       if (cookie) headers["cookie"] = cookie;
     }
 

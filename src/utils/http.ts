@@ -739,3 +739,87 @@ export async function curlFetch(
     return new Response("Upstream fetch failed", { status: 502 });
   }
 }
+
+export interface Fetch403FallbackOptions {
+  headers?: HeadersInit;
+  range?: string | null;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  tryOriginStrip?: boolean;
+  onStripReferer?: (host: string) => void;
+  onStripOrigin?: (host: string) => void;
+}
+
+/**
+ * Fetches `targetUrl` via `smartFetch` and retries HTTP 403 responses after
+ * stripping `referer` (and optionally `origin`) to bypass hotlink checks.
+ */
+export async function fetchWith403Fallback(
+  targetUrl: string,
+  options: Fetch403FallbackOptions = {},
+): Promise<Response> {
+  const {
+    headers,
+    range,
+    timeoutMs,
+    signal,
+    tryOriginStrip = true,
+    onStripReferer,
+    onStripOrigin,
+  } = options;
+
+  const makeSignal = () =>
+    timeoutMs !== undefined && timeoutMs > 0
+      ? withTimeoutSignal(timeoutMs, signal)
+      : signal;
+
+  const baseHeaders = new Headers(headers);
+  let res = await smartFetch(targetUrl, {
+    headers: baseHeaders,
+    range,
+    signal: makeSignal(),
+  });
+
+  if (res.status === 403 && baseHeaders.has("referer")) {
+    const noRef = new Headers(baseHeaders);
+    noRef.delete("referer");
+    const retryRes = await smartFetch(targetUrl, {
+      headers: noRef,
+      range,
+      signal: makeSignal(),
+    });
+    if (retryRes.ok) {
+      res.body?.cancel().catch(() => {});
+      try {
+        onStripReferer?.(new URL(targetUrl).hostname.toLowerCase());
+      } catch {}
+      return retryRes;
+    }
+    retryRes.body?.cancel().catch(() => {});
+  }
+
+  if (res.status === 403 && tryOriginStrip && baseHeaders.has("origin")) {
+    const noOrigin = new Headers(baseHeaders);
+    noOrigin.delete("origin");
+    noOrigin.delete("referer");
+    const retryRes = await smartFetch(targetUrl, {
+      headers: noOrigin,
+      range,
+      signal: makeSignal(),
+    });
+    if (retryRes.ok) {
+      res.body?.cancel().catch(() => {});
+      try {
+        const host = new URL(targetUrl).hostname.toLowerCase();
+        onStripOrigin?.(host);
+        if (baseHeaders.has("referer")) {
+          onStripReferer?.(host);
+        }
+      } catch {}
+      return retryRes;
+    }
+    retryRes.body?.cancel().catch(() => {});
+  }
+
+  return res;
+}

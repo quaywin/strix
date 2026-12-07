@@ -82,6 +82,8 @@ export interface AlignOptions {
   windowSec?: number;
   /** True when refVtt is a sparse subset sampled from a long HLS rendition. */
   sparseRef?: boolean;
+  /** Optional pre-extracted reference cue onset times (avoids re-parsing refVtt across siblings). */
+  refOnsets?: number[];
 }
 
 // --- Tuning constants (documented WHY, not WHAT) ---------------------------
@@ -138,12 +140,27 @@ const SCALE_CANDIDATES = [
  */
 export function extractCueTimings(vtt: string): Array<{ start: number; end: number }> {
   const cues: Array<{ start: number; end: number }> = [];
-  for (const line of vtt.split("\n")) {
+  let isSorted = true;
+  let prevStart = -Infinity;
+  let startIdx = 0;
+
+  while (startIdx <= vtt.length) {
+    const nlIdx = vtt.indexOf("\n", startIdx);
+    const line = nlIdx === -1 ? vtt.slice(startIdx) : vtt.slice(startIdx, nlIdx);
+    startIdx = nlIdx === -1 ? vtt.length + 1 : nlIdx + 1;
+
     const timing = parseCueTimingLine(line);
     if (!timing || timing.end <= timing.start) continue;
+    if (timing.start < prevStart) {
+      isSorted = false;
+    }
+    prevStart = timing.start;
     cues.push({ start: timing.start, end: timing.end });
   }
-  cues.sort((a, b) => a.start - b.start);
+
+  if (!isSorted) {
+    cues.sort((a, b) => a.start - b.start);
+  }
   return cues;
 }
 
@@ -305,7 +322,8 @@ export function alignSubtitleCues(
 ): AlignmentResult {
   const windowSec = opts.windowSec ?? COARSE_WINDOW_S;
 
-  const refOnsets = extractCueTimings(refVtt).map((c) => c.start);
+  const refOnsets =
+    opts.refOnsets ?? extractCueTimings(refVtt).map((c) => c.start);
   const targetOnsets = extractCueTimings(targetVtt).map((c) => c.start);
   if (refOnsets.length < MIN_CUES || targetOnsets.length < MIN_CUES) {
     return { ok: false, reason: "not_enough_cues" };

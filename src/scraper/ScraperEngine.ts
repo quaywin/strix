@@ -922,6 +922,37 @@ export class ScraperEngine {
       let lastTrustedClickAt = 0;
       let trustedClickCount = 0;
 
+      let subtitleGraceScheduled = false;
+      let subtitleSettleScheduled = false;
+
+      const finishVideoCapture = (s: ScrapeSession): void => {
+        if (s.isDone()) return;
+        if (capturedSubtitles.size > 0) {
+          s.markDone();
+          return;
+        }
+        if (subtitleGraceScheduled) return;
+        subtitleGraceScheduled = true;
+        // Wait briefly when no subtitles have been captured yet so late subtitle
+        // XHRs or DOM <track> mounts right after manifest load aren't aborted.
+        s.trackedTimeout(() => {
+          if (!s.isDone()) {
+            s.markDone();
+          }
+        }, 700);
+      };
+
+      const notifySubtitleCaptured = (s: ScrapeSession): void => {
+        if (subtitleGraceScheduled && !subtitleSettleScheduled && !s.isDone()) {
+          subtitleSettleScheduled = true;
+          s.trackedTimeout(() => {
+            if (!s.isDone()) {
+              s.markDone();
+            }
+          }, 150);
+        }
+      };
+
       const serverKeywords = preferredServer
         ? [preferredServer.toLowerCase(), ...PREFERRED_SERVER_KEYWORDS]
         : PREFERRED_SERVER_KEYWORDS;
@@ -1056,6 +1087,7 @@ export class ScraperEngine {
                         ? "srt"
                         : "vtt",
                   });
+                  notifySubtitleCaptured(s);
                 }
                 return;
               }
@@ -1086,7 +1118,7 @@ export class ScraperEngine {
                   console.log(
                     `[SCRAPER-VOD] Verified working direct media stream (HTTP ${status}): ${resUrl}`,
                   );
-                  s.markDone();
+                  finishVideoCapture(s);
                 } else if (!stagedFallbackVideo) {
                   stagedFallbackVideo = directData;
                   console.log(
@@ -1098,7 +1130,7 @@ export class ScraperEngine {
                       console.log(
                         `[SCRAPER-VOD] Timeout waiting for preferred 1080p server; accepting direct media fallback (HTTP ${status}): ${resUrl}`,
                       );
-                      s.markDone();
+                      finishVideoCapture(s);
                     }
                   }, 3000);
                 }
@@ -1174,7 +1206,7 @@ export class ScraperEngine {
                           console.log(
                             `[SCRAPER-VOD] Verified working ${isHighQuality ? "1080p+ " : ""}${isHls ? "HLS (#EXTM3U body)" : "DASH (<MPD> body)"} stream (HTTP ${status}, maxRes: ${maxWidth > 0 ? maxWidth + "w" : "stream"}${preferredServerName ? ", server: " + preferredServerName : ""}): ${resUrl}`,
                           );
-                          s.markDone();
+                          finishVideoCapture(s);
                         } else {
                           // Lower resolution or waiting for requested server: stage as fallback
                           stagedFallbackVideo = candidateData;
@@ -1190,7 +1222,7 @@ export class ScraperEngine {
                               console.log(
                                 `[SCRAPER-VOD] Timeout waiting for 1080p; accepting fallback stream (${maxWidth > 0 ? maxWidth + "w" : "stream"})`,
                               );
-                              s.markDone();
+                              finishVideoCapture(s);
                             }
                           }, 5000);
                         }
@@ -1358,6 +1390,9 @@ export class ScraperEngine {
                   : existing?.format ?? "vtt",
                 isDefault: tr.isDefault || existing?.isDefault,
               });
+              if (!existing) {
+                notifySubtitleCaptured(s);
+              }
             }
 
             // 1. Fail-fast on DOM error messages indicating no media / deleted file / 404
@@ -1496,7 +1531,7 @@ export class ScraperEngine {
                         console.log(
                           `[SCRAPER-VOD] Timeout waiting for 1080p from switched server; accepting staged stream`,
                         );
-                        s.markDone();
+                        finishVideoCapture(s);
                       }
                     }, 6000);
                   }
@@ -1509,7 +1544,7 @@ export class ScraperEngine {
                     console.log(
                       `[SCRAPER-VOD] Default server is already preferred; accepting staged stream immediately`,
                     );
-                    s.markDone();
+                    finishVideoCapture(s);
                   }
                 }
               } finally {
@@ -1634,7 +1669,7 @@ export class ScraperEngine {
                   console.log(
                     `[SCRAPER-VOD] Video playback initialized on single-server embed; accepting staged stream immediately`,
                   );
-                  s.markDone();
+                  finishVideoCapture(s);
                 }
               }
 
@@ -1666,7 +1701,7 @@ export class ScraperEngine {
               console.log(
                 `[SCRAPER-VOD] No preferred server pending; accepting staged fallback immediately`,
               );
-              s.markDone();
+              finishVideoCapture(s);
               return;
             }
 
