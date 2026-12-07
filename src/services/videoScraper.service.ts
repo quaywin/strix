@@ -1,9 +1,9 @@
-import { CONFIG } from "../config";
+import { CONFIG, TIMEOUTS } from "../config";
 import { logger } from "../logger";
 import { scraperEngine, type RequestData } from "../scraper/ScraperEngine";
 import { parseEmbedVideoIdentity } from "../utils/embedSubtitles";
 import { extractMasterVideoMeta } from "../utils/hlsMedia";
-import { withTimeoutSignal } from "../utils/http";
+import { raceWithTimeout, withTimeoutSignal } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
 import {
   buildMasterPlaylistWithSubtitles,
@@ -13,6 +13,11 @@ import {
   parseHlsSubtitleRenditions,
 } from "../utils/m3u8";
 import { convertDashMpdToHls, isDashMpdBody } from "../utils/dashToHls";
+import { getHeader } from "../utils/http";
+import {
+  buildRemuxHlsFromMediaUrl,
+  type RemuxProxyMeta,
+} from "../utils/mediaRemux";
 import { isSubdlSubtitleUrl } from "../utils/subdl";
 import {
   canonicalizeLanguageCode,
@@ -302,31 +307,21 @@ function detectVideoFormat(reqUrl: string): VideoStreamInfo["format"] {
   return "m3u8";
 }
 
-async function waitWithCap(
+function waitWithCap(
   work: Promise<unknown>,
   capMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (capMs <= 0 || signal?.aborted) return;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-  try {
-    await Promise.race([
-      work.catch(() => {}),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, capMs);
-        if (signal) {
-          onAbort = () => resolve();
-          signal.addEventListener("abort", onAbort, { once: true });
-        }
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (signal && onAbort) {
-      signal.removeEventListener("abort", onAbort);
-    }
-  }
+  if (capMs <= 0 || signal?.aborted) return Promise.resolve();
+  return raceWithTimeout(
+    work.then(
+      () => undefined,
+      () => undefined,
+    ),
+    capMs,
+    undefined,
+    signal,
+  );
 }
 
 /**
@@ -991,14 +986,14 @@ export class VideoScraperService {
 
     // Speculatively query Wyzie/Subdl and prefetch subtitles while Chromium runs
     // so ready VTT tracks are in memory before /scrape-video returns.
-    // Cap the wait on vdrkProbe at 2s so a slow vdrk upstream never stalls Wyzie/Subdl.
+    // Cap the head-start on vdrkProbe at 1.2s so a slow vdrk upstream never stalls Wyzie/Subdl.
     state.earlyExternalProbe = (async (): Promise<EarlyExternalResult> => {
       let vdrkList: RawSubtitleCandidate[] = [];
       await waitWithCap(
         vdrkProbe.then((list) => {
           vdrkList = list;
         }),
-        2000,
+        TIMEOUTS.SUBTITLE.VDRK_EARLY_HEADSTART_MS,
         signal,
       );
       if (signal?.aborted) {
@@ -1186,7 +1181,7 @@ export class VideoScraperService {
               vdrkCandidates = list;
               vdrkSettled = true;
             }),
-            4500,
+            TIMEOUTS.SUBTITLE.VDRK_DISCOVERY_CAP_MS,
             signal,
           );
           probes.vdrkCapped = !vdrkSettled;
@@ -1361,7 +1356,11 @@ export class VideoScraperService {
         (targetPayload.subCandidates?.length ?? 0) === 0 &&
         !signal?.aborted
       ) {
-        await waitWithCap(probes.vdrkProbe, 3000, signal);
+        await waitWithCap(
+          probes.vdrkProbe,
+          TIMEOUTS.SUBTITLE.VDRK_EMPTY_EXTRA_WAIT_MS,
+          signal,
+        );
       }
       if (probes.resolvedVdrkCandidates && probes.resolvedVdrkCandidates.length > 0) {
         mergeVdrkAfterNative(probes.resolvedVdrkCandidates, targetPayload);
@@ -1404,7 +1403,8 @@ export class VideoScraperService {
       onRecoveredPayload,
     } = opts;
     const fallbackServers = ["alfa", "prime", "lamda"];
-    const recoveryDeadline = Date.now() + 45_000;
+    const recoveryDeadline =
+      Date.now() + TIMEOUTS.HARVESTER.SERVER_RECOVERY_BUDGET_MS;
 
     for (const altServer of fallbackServers) {
       const remainingMs = recoveryDeadline - Date.now();
@@ -1434,14 +1434,15 @@ export class VideoScraperService {
               pageUrl,
               identityUrl,
             );
-          const altDash = await this.prepareDashPayloadIfNeeded(
+          const altPrepared = await this.preparePlayableMediaPayload(
             altPayload,
             altRawFormat,
             altInitFps,
+            pageUrl,
             recoverySignal,
           );
           const altProbePromise =
-            altDash.effectiveFormat === "m3u8"
+            altPrepared.effectiveFormat === "m3u8"
               ? this.probeUpstreamSubtitlesForPayload(
                   altPayload,
                   pageUrl,
@@ -1450,17 +1451,19 @@ export class VideoScraperService {
               : Promise.resolve();
           const [, altHarvested] = await Promise.all([
             altProbePromise,
-            altDash.effectiveFormat === "m3u8"
-              ? altDash.dashConverted
+            altPrepared.effectiveFormat === "m3u8"
+              ? altPrepared.dashConverted
                 ? playlistHarvesterService.verifyConvertedDashPlayable(
                     altPayload,
                     recoverySignal,
                   )
-                : playlistHarvesterService.harvestVariantPlaylists(
-                    altPayload,
-                    recoverySignal,
-                    { probePts: true },
-                  )
+                : altPrepared.remuxConverted
+                  ? Promise.resolve(1)
+                  : playlistHarvesterService.harvestVariantPlaylists(
+                      altPayload,
+                      recoverySignal,
+                      { probePts: true },
+                    )
               : Promise.resolve(1),
           ]);
           if (altHarvested > 0) {
@@ -1472,7 +1475,7 @@ export class VideoScraperService {
               pageUrl,
               probes,
               budget,
-              frameRate: altDash.frameRate,
+              frameRate: altPrepared.frameRate,
               signal: recoverySignal,
               skipUpstreamProbe: true,
             });
@@ -1556,13 +1559,16 @@ export class VideoScraperService {
     }
 
     const calCtx = this.buildCalibrationContext(payload);
+    if (format !== "m3u8") {
+      calCtx.audioSyncMode = "off";
+    }
     subtitleService.registerCalibrationContext(
       pageUrl,
       calCtx,
       payload.subCandidates,
     );
 
-    if (format === "m3u8" && payload.subCandidates && payload.subCandidates.length > 0) {
+    if (payload.subCandidates && payload.subCandidates.length > 0) {
       const calibrationPromise = subtitleService.calibrateWyzieSubtitles(
         payload.subCandidates,
         pageUrl,
@@ -1571,7 +1577,10 @@ export class VideoScraperService {
       if (CONFIG.SUBTITLE_READY_WAIT_MS > 0 && !signal?.aborted) {
         const calWaitMs = Math.max(
           budget.remainingMs(),
-          Math.min(CONFIG.SUBTITLE_READY_WAIT_MS, 2500),
+          Math.min(
+            CONFIG.SUBTITLE_READY_WAIT_MS,
+            TIMEOUTS.SUBTITLE.CALIBRATION_WAIT_CAP_MS,
+          ),
         );
         if (calWaitMs > 0) {
           await waitWithCap(calibrationPromise, calWaitMs, signal);
@@ -1686,6 +1695,125 @@ export class VideoScraperService {
     };
   }
 
+  private async prepareRemuxPayloadIfNeeded(
+    payload: CachedVideoPayload,
+    format: VideoStreamInfo["format"],
+    frameRate: number | undefined,
+    pageUrl: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    effectiveFormat: VideoStreamInfo["format"];
+    frameRate?: number;
+    remuxConverted: boolean;
+  }> {
+    if (
+      !CONFIG.ENABLE_MEDIA_REMUX ||
+      (format !== "mp4" && format !== "mkv")
+    ) {
+      return { effectiveFormat: format, frameRate, remuxConverted: false };
+    }
+
+    const converted = await buildRemuxHlsFromMediaUrl({
+      url: payload.video.url,
+      format,
+      headers: playlistHarvesterService.pickForwardableHeaders(
+        payload.video.headers,
+      ),
+      pageUrl,
+      signal,
+    }).catch(() => null);
+
+    if (!converted) {
+      return { effectiveFormat: format, frameRate, remuxConverted: false };
+    }
+
+    const forwardable = playlistHarvesterService.pickForwardableHeaders(
+      payload.video.headers,
+    );
+    const remuxMeta: RemuxProxyMeta = {
+      u: payload.video.url,
+      vc: converted.videoCodec,
+      ca: converted.copyAudio,
+      ...(getHeader(forwardable, "referer")
+        ? { r: getHeader(forwardable, "referer") }
+        : { r: pageUrl }),
+      ...(getHeader(forwardable, "origin")
+        ? { o: getHeader(forwardable, "origin") }
+        : {}),
+      s: pageUrl,
+      ...(getHeader(forwardable, "user-agent")
+        ? { ua: getHeader(forwardable, "user-agent") }
+        : {}),
+    };
+
+    const variantUrls: string[] = [];
+    for (const [variantUrl, mediaBody] of converted.mediaPlaylists) {
+      playlistHarvesterService.cacheRemuxVariant(variantUrl, mediaBody, remuxMeta);
+      variantUrls.push(variantUrl);
+    }
+    payload.variantUrls = variantUrls;
+    payload.video.format = "m3u8";
+    payload.video.body = converted.masterPlaylist;
+    if (converted.durationSec > 0) {
+      payload.duration = converted.durationSec;
+    }
+    payload.firstPts = 0;
+    const resolvedFps = converted.frameRate ?? frameRate;
+    if (resolvedFps) {
+      payload.frameRate = resolvedFps;
+    }
+    logger.info(
+      `Converted ${format.toUpperCase()} to on-demand HLS (${converted.segmentCount} keyframe seg(s), dur=${converted.durationSec}s, vc=${converted.videoCodec}, audio=${converted.copyAudio ? "copy" : "aac"}) for: ${payload.video.url.slice(0, 120)}`,
+      "VideoScraperService",
+    );
+    return {
+      effectiveFormat: "m3u8",
+      frameRate: resolvedFps,
+      remuxConverted: true,
+    };
+  }
+
+  private async preparePlayableMediaPayload(
+    payload: CachedVideoPayload,
+    format: VideoStreamInfo["format"],
+    frameRate: number | undefined,
+    pageUrl: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    effectiveFormat: VideoStreamInfo["format"];
+    frameRate?: number;
+    dashConverted: boolean;
+    remuxConverted: boolean;
+  }> {
+    const dashRes = await this.prepareDashPayloadIfNeeded(
+      payload,
+      format,
+      frameRate,
+      signal,
+    );
+    if (dashRes.dashConverted || dashRes.effectiveFormat === "mpd") {
+      return {
+        effectiveFormat: dashRes.effectiveFormat,
+        frameRate: dashRes.frameRate,
+        dashConverted: dashRes.dashConverted,
+        remuxConverted: false,
+      };
+    }
+    const remuxRes = await this.prepareRemuxPayloadIfNeeded(
+      payload,
+      dashRes.effectiveFormat,
+      dashRes.frameRate,
+      pageUrl,
+      signal,
+    );
+    return {
+      effectiveFormat: remuxRes.effectiveFormat,
+      frameRate: remuxRes.frameRate,
+      dashConverted: false,
+      remuxConverted: remuxRes.remuxConverted,
+    };
+  }
+
   private cacheNotFound(cacheKey: string): never {
     this.videoCache.set(
       cacheKey,
@@ -1745,13 +1873,14 @@ export class VideoScraperService {
       probes.identity ? identityUrl : undefined,
     );
     let payload = built.payload;
-    const dashPrepared = await this.prepareDashPayloadIfNeeded(
+    const prepared = await this.preparePlayableMediaPayload(
       payload,
       rawFormat,
       built.frameRate,
+      url,
       signal,
     );
-    const format = dashPrepared.effectiveFormat;
+    const format = prepared.effectiveFormat;
     const budget = new SubtitleWaitBudget(CONFIG.SUBTITLE_READY_WAIT_MS);
     let prefetchPromise: Promise<void> | null = null;
 
@@ -1763,14 +1892,16 @@ export class VideoScraperService {
           pageUrl: url,
           probes,
           budget,
-          frameRate: dashPrepared.frameRate,
+          frameRate: prepared.frameRate,
           signal,
         }),
-        dashPrepared.dashConverted
+        prepared.dashConverted
           ? playlistHarvesterService.verifyConvertedDashPlayable(payload, signal)
-          : playlistHarvesterService.harvestVariantPlaylists(payload, signal, {
-              probePts: true,
-            }),
+          : prepared.remuxConverted
+            ? Promise.resolve(1)
+            : playlistHarvesterService.harvestVariantPlaylists(payload, signal, {
+                probePts: true,
+              }),
       ]);
       prefetchPromise = discoveredPrefetch?.promise ?? null;
       let harvested = initialHarvested;

@@ -823,3 +823,44 @@ export async function fetchWith403Fallback(
 
   return res;
 }
+
+/**
+ * Races `work` against `timeoutMs` (when > 0) and `signal` without aborting
+ * `work`, returning `fallback` on timeout or abort. Uses an unref'd timer so
+ * short waits do not pin the event loop.
+ */
+export async function raceWithTimeout<T, F = undefined>(
+  work: Promise<T>,
+  timeoutMs: number | undefined,
+  fallback: F,
+  signal?: AbortSignal,
+): Promise<T | F> {
+  if (signal?.aborted) return fallback;
+  const hasTimeout = timeoutMs !== undefined && timeoutMs > 0;
+  if (!hasTimeout && !signal) {
+    return work;
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<F>((resolve) => {
+        if (hasTimeout) {
+          timer = setTimeout(() => resolve(fallback), timeoutMs);
+          (timer as { unref?: () => void }).unref?.();
+        }
+        if (signal) {
+          onAbort = () => resolve(fallback);
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}

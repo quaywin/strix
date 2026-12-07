@@ -5,6 +5,7 @@ import { logger } from "./src/logger";
 import {
   proxyChunkHandler,
   proxyMpdSegHandler,
+  proxyRemuxSegHandler,
   proxySubHandler,
   stripRefererHosts,
 } from "./src/routes/proxy.route";
@@ -52,6 +53,9 @@ export const app = new Elysia()
   .get("/proxy-mpd", ({ query, request }) => handleProxyMpd(query, request))
   .get("/proxy-mpd-seg/:meta/*", ({ params, request }) =>
     proxyMpdSegHandler(params.meta, params["*"], request),
+  )
+  .get("/proxy-remux-seg/:meta/*", ({ params, query, request }) =>
+    proxyRemuxSegHandler(params.meta, query, request),
   )
   .get("/proxy-sub/subs.m3u8", ({ query, request }) =>
     proxySubHandler(query, request),

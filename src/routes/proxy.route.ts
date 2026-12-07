@@ -10,9 +10,11 @@ import {
   stripRefererHosts,
   UnwrappedChunkCache,
 } from "../services/proxy.service";
+import { remuxService } from "../services/remux.service";
 import { decodeDashProxyMeta } from "../utils/dashToHls";
 import { getRequestOrigin } from "../utils/http";
 import { resolveUrlWithBaseParams } from "../utils/m3u8";
+import { decodeRemuxProxyMeta } from "../utils/mediaRemux";
 import { rejectInvalidUrl } from "./helpers";
 
 export {
@@ -313,4 +315,68 @@ export const proxyMpdSegHandler = async (
     },
     request,
   );
+};
+
+export const proxyRemuxSegHandler = async (
+  metaToken: string,
+  query: { s?: string; e?: string; i?: string },
+  request: Request,
+): Promise<Response> => {
+  const meta = decodeRemuxProxyMeta(metaToken);
+  if (!meta) {
+    return new Response(JSON.stringify({ error: "Invalid remux proxy token" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  const invalidTarget = rejectInvalidUrl(meta.u);
+  if (invalidTarget) return invalidTarget;
+
+  const startSec = Number(query.s);
+  const endSec = Number(query.e);
+  const index = query.i !== undefined ? Number(query.i) : 0;
+  if (
+    !Number.isFinite(startSec) ||
+    startSec < 0 ||
+    !Number.isFinite(endSec) ||
+    endSec <= startSec ||
+    !Number.isInteger(index) ||
+    index < 0
+  ) {
+    return new Response(JSON.stringify({ error: "Invalid remux segment range" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  try {
+    const bytes = await remuxService.getRemuxedSegment({
+      meta,
+      index,
+      startSec,
+      endSec,
+      signal: request.signal,
+    });
+    return new Response(bytes as BodyInit, {
+      status: 200,
+      headers: {
+        "Content-Type": "video/mp2t",
+        "Content-Length": bytes.byteLength.toString(),
+        "Cache-Control": "public, max-age=120",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      },
+    });
+  } catch (err: any) {
+    if (request.signal?.aborted || err?.name === "AbortError") {
+      return new Response(null, { status: 499 });
+    }
+    return new Response(
+      JSON.stringify({ error: err?.message || "Failed to remux segment" }),
+      {
+        status: 502,
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+  }
 };

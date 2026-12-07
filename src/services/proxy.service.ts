@@ -52,6 +52,7 @@ interface UnwrappedCacheEntry {
 export class UnwrappedChunkCache {
   private entries = new Map<string, UnwrappedCacheEntry>();
   private totalBytes = 0;
+  private cleanupTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly maxBytes: number = UNWRAPPED_CACHE_MAX_BYTES,
@@ -67,12 +68,69 @@ export class UnwrappedChunkCache {
     return this.totalBytes;
   }
 
+  private cancelCleanupTimer(): void {
+    if (this.cleanupTimer) {
+      clearTimeout(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+  }
+
+  private scheduleCleanup(now: number = Date.now()): void {
+    if (this.entries.size === 0) {
+      this.cancelCleanupTimer();
+      return;
+    }
+    if (this.cleanupTimer) return;
+
+    let earliestExpiresAt = Infinity;
+    for (const v of this.entries.values()) {
+      if (v.expiresAt < earliestExpiresAt) {
+        earliestExpiresAt = v.expiresAt;
+      }
+    }
+    // Wait until the earliest entry actually expires (clamped to ttlMs so custom fake
+    // timestamps in unit tests don't collapse into immediate background runs).
+    const rawWait = Number.isFinite(earliestExpiresAt) ? earliestExpiresAt - now : this.ttlMs;
+    const delayMs = Math.max(25, Math.min(this.ttlMs + 50, Math.max(0, rawWait) + 50));
+
+    this.cleanupTimer = setTimeout(() => {
+      this.cleanupTimer = null;
+      this.pruneExpired();
+      this.scheduleCleanup();
+    }, delayMs);
+    if (typeof (this.cleanupTimer as NodeJS.Timeout).unref === "function") {
+      (this.cleanupTimer as NodeJS.Timeout).unref();
+    }
+  }
+
+  pruneExpired(now: number = Date.now()): number {
+    let evicted = 0;
+    for (const [k, v] of this.entries) {
+      if (now > v.expiresAt) {
+        this.entries.delete(k);
+        this.totalBytes -= v.bytes.byteLength;
+        evicted++;
+      }
+    }
+    if (this.totalBytes < 0 || this.entries.size === 0) {
+      this.totalBytes = 0;
+    }
+    if (this.entries.size === 0) {
+      this.cancelCleanupTimer();
+    }
+    return evicted;
+  }
+
   get(key: string, now: number = Date.now()): UnwrappedCacheEntry | undefined {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (now > entry.expiresAt) {
       this.entries.delete(key);
       this.totalBytes -= entry.bytes.byteLength;
+      if (this.entries.size === 0) {
+        this.totalBytes = 0;
+        this.cancelCleanupTimer();
+      }
       return undefined;
     }
     // Refresh LRU recency
@@ -103,12 +161,7 @@ export class UnwrappedChunkCache {
     }
 
     // Pass 1: evict all expired entries first before sacrificing fresh LRU entries
-    for (const [k, v] of this.entries) {
-      if (now > v.expiresAt) {
-        this.entries.delete(k);
-        this.totalBytes -= v.bytes.byteLength;
-      }
-    }
+    this.pruneExpired(now);
 
     // Pass 2: evict oldest LRU entries until the new entry fits within byte budget
     while (this.totalBytes + bytes.byteLength > this.maxBytes && this.entries.size > 0) {
@@ -132,11 +185,17 @@ export class UnwrappedChunkCache {
       expiresAt: now + this.ttlMs,
     });
     this.totalBytes += bytes.byteLength;
+    this.scheduleCleanup(now);
   }
 
   clear(): void {
     this.entries.clear();
     this.totalBytes = 0;
+    this.cancelCleanupTimer();
+  }
+
+  destroy(): void {
+    this.clear();
   }
 }
 

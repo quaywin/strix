@@ -1,7 +1,7 @@
-import { CONFIG, getSubtitleLanguagePriority } from "../config";
+import { CONFIG, getSubtitleLanguagePriority, TIMEOUTS } from "../config";
 import { logger } from "../logger";
 import { extractAudioSpeechClusters } from "../utils/audioVad";
-import { smartFetch, withTimeoutSignal } from "../utils/http";
+import { raceWithTimeout, smartFetch, withTimeoutSignal } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
 import {
   canonicalizeLanguageCode,
@@ -162,24 +162,7 @@ export class SubtitleSyncService {
 
     const maxWaitMs = CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS;
     if (maxWaitMs <= 0) return;
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    try {
-      await Promise.race([
-        pending,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, maxWaitMs);
-          if (signal) {
-            onAbort = () => resolve();
-            signal.addEventListener("abort", onAbort, { once: true });
-          }
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-    }
+    await raceWithTimeout(pending, maxWaitMs, undefined, signal);
   }
 
   applySyncTransform(url: string, vtt: string, scope?: string): string {
@@ -230,7 +213,7 @@ export class SubtitleSyncService {
 
         const res = await smartFetch(ref.url, {
           headers,
-          signal: withTimeoutSignal(12000, fetchSignal),
+          signal: withTimeoutSignal(TIMEOUTS.SUBTITLE.REF_FETCH_MS, fetchSignal),
         });
         if (!res.ok) return null;
 
@@ -596,9 +579,10 @@ export class SubtitleSyncService {
       pendingTargets: RawSubtitleCandidate[],
       ref: RawSubtitleCandidate,
       finishWhenUnsettled: boolean,
+      prewarmed?: Map<string, Promise<string | null>>,
     ) => {
       if (pendingTargets.length === 0) return;
-      if (pendingTargets.length === 1) {
+      if (pendingTargets.length === 1 && !prewarmed?.has(pendingTargets[0]!.url)) {
         const target = pendingTargets[0]!;
         await this.calibrateSubtitleTrack(target, ref, ctx, embedUrl).catch(
           () => false,
@@ -613,9 +597,10 @@ export class SubtitleSyncService {
       const rawTargetPromises = new Map<string, Promise<string | null>>(
         pendingTargets.map((t) => [
           t.url,
-          this.store
-            .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language)
-            .catch(() => null),
+          prewarmed?.get(t.url) ??
+            this.store
+              .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language)
+              .catch(() => null),
         ]),
       );
       const refResult = await this.getReferenceSubtitleForSync(
@@ -688,6 +673,15 @@ export class SubtitleSyncService {
         ) ??
         candidates.find((c) => !c.isRendition && isVdrkSubtitleUrl(c.url));
 
+      const prewarmedExternal = new Map<string, Promise<string | null>>(
+        unsettledExternal.map((t) => [
+          t.url,
+          this.store
+            .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language)
+            .catch(() => null),
+        ]),
+      );
+
       if (unsettledExternal.length > 0 || (allowAudioVerify && unsettledVdrk.length > 0)) {
         const vdrkRef =
           candidateVdrkEn ??
@@ -726,7 +720,12 @@ export class SubtitleSyncService {
             const pendingExternal = unsettledExternal.filter(
               (t) => !this.isExactSyncSettled(t.url, embedUrl),
             );
-            await calibrateBatch(pendingExternal, vdrkRef, !allowAudioFallback);
+            await calibrateBatch(
+              pendingExternal,
+              vdrkRef,
+              !allowAudioFallback,
+              prewarmedExternal,
+            );
             for (const target of unsettledExternal) {
               if (!allowAudioFallback || this.isExactSyncSettled(target.url, embedUrl)) {
                 finishTarget(target.url);
@@ -748,9 +747,10 @@ export class SubtitleSyncService {
         const rawPrefetches = new Map<string, Promise<string | null>>(
           remaining.map((t) => [
             t.url,
-            this.store
-              .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language)
-              .catch(() => null),
+            prewarmedExternal.get(t.url) ??
+              this.store
+                .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language)
+                .catch(() => null),
           ]),
         );
         const guideOrder = [...remaining].sort((a, b) => {

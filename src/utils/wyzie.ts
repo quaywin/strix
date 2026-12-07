@@ -1,3 +1,4 @@
+import { TIMEOUTS } from "../config";
 import {
   canonicalizeLanguageCode,
   scoreSubtitleRelease,
@@ -59,7 +60,7 @@ export async function fetchWyzieSubtitlesDetailed(
 
   const res = await fetch(`${WYZIE_API_BASE}/search?${params}`, {
     headers: { accept: "application/json" },
-    signal: withTimeoutSignal(8000, opts.signal),
+    signal: withTimeoutSignal(TIMEOUTS.SUBTITLE.WYZIE_API_MS, opts.signal),
   });
   if (!res.ok) return { ok: false, status: res.status, subtitles: [] };
 

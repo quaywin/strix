@@ -1,5 +1,5 @@
 import type { Frame, Page, Request, Response, Route } from "patchright";
-import { CONFIG } from "../config";
+import { CONFIG, TIMEOUTS } from "../config";
 import { Semaphore } from "../utils/semaphore";
 import { PlaywrightBrowserProvider } from "./BrowserProvider";
 
@@ -939,7 +939,7 @@ export class ScraperEngine {
           if (!s.isDone()) {
             s.markDone();
           }
-        }, 1200);
+        }, TIMEOUTS.SCRAPER.SUBTITLE_GRACE_MS);
       };
 
       const notifySubtitleCaptured = (s: ScrapeSession): void => {
@@ -949,7 +949,7 @@ export class ScraperEngine {
             if (!s.isDone()) {
               s.markDone();
             }
-          }, 350);
+          }, TIMEOUTS.SCRAPER.SUBTITLE_SETTLE_MS);
         }
       };
 
@@ -1132,7 +1132,7 @@ export class ScraperEngine {
                       );
                       finishVideoCapture(s);
                     }
-                  }, 3000);
+                  }, TIMEOUTS.SCRAPER.DIRECT_FALLBACK_STAGE_MS);
                 }
                 return;
               }
@@ -1169,7 +1169,7 @@ export class ScraperEngine {
                       new Promise<string>((_, reject) =>
                         s.trackedTimeout(
                           () => reject(new Error("Response body timeout")),
-                          3000,
+                          TIMEOUTS.SCRAPER.RESPONSE_BODY_MS,
                         ),
                       ),
                     ]);
@@ -1224,7 +1224,7 @@ export class ScraperEngine {
                               );
                               finishVideoCapture(s);
                             }
-                          }, 5000);
+                          }, TIMEOUTS.SCRAPER.VARIANT_FALLBACK_STAGE_MS);
                         }
                       } else if (capturedVideo.url === resUrl && !capturedVideo.body) {
                         capturedVideo.body = text;
@@ -1533,7 +1533,7 @@ export class ScraperEngine {
                         );
                         finishVideoCapture(s);
                       }
-                    }, 6000);
+                    }, TIMEOUTS.SCRAPER.SWITCHED_SERVER_STAGE_MS);
                   }
                 } else if (targetIdx === 0) {
                   console.log(
@@ -1680,7 +1680,7 @@ export class ScraperEngine {
                 if (!s.isDone()) {
                   s.markDone();
                 }
-              }, 5000);
+              }, TIMEOUTS.SCRAPER.DOM_VIDEO_VERIFY_MS);
             }
           },
           onTick: async (s, processedFrameCount) => {

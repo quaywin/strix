@@ -165,6 +165,13 @@ export const CONFIG = {
   SILERO_VAD_MODEL_PATH:
     process.env.SILERO_VAD_MODEL_PATH || "./models/silero_vad.onnx",
   FFMPEG_PATH: process.env.FFMPEG_PATH || "ffmpeg",
+  // Convert seekable H.264/HEVC MP4 and MKV VOD streams to on-demand HLS via ffmpeg
+  // so single-URL HLS players get synced subtitles cleanly.
+  ENABLE_MEDIA_REMUX: process.env.ENABLE_MEDIA_REMUX !== "false",
+  REMUX_MAX_CONCURRENT: Math.max(
+    1,
+    parseInt(process.env.REMUX_MAX_CONCURRENT || "4", 10) || 4,
+  ),
   // Maximum video resolution to include/prioritize in HLS playlists (default: 1920x1080 to exclude 4K/1440p)
   MAX_RESOLUTION_WIDTH: maxResolution.width,
   MAX_RESOLUTION_HEIGHT: maxResolution.height,
@@ -172,6 +179,56 @@ export const CONFIG = {
   ALLOW_PRIVATE_PROXY:
     process.env.ALLOW_PRIVATE_PROXY === "true" || IS_TEST_ENV,
 };
+
+/**
+ * Centralized operational timeout and budget constants (in milliseconds)
+ * used across scraping, HLS harvesting, subtitle discovery, and Audio-VAD.
+ */
+export const TIMEOUTS = {
+  SCRAPER: {
+    RESPONSE_BODY_MS: 3_000,
+    SUBTITLE_GRACE_MS: 1_200,
+    SUBTITLE_SETTLE_MS: 350,
+    DIRECT_FALLBACK_STAGE_MS: 3_000,
+    VARIANT_FALLBACK_STAGE_MS: 5_000,
+    SWITCHED_SERVER_STAGE_MS: 6_000,
+    DOM_VIDEO_VERIFY_MS: 5_000,
+  },
+  HARVESTER: {
+    LIVENESS_PING_MS: 6_000,
+    PLAYLIST_FETCH_MS: 15_000,
+    SEGMENT_PROBE_MS: 3_000,
+    HARVEST_BUDGET_MS: 45_000,
+    DASH_PLAYABLE_BUDGET_MS: 10_000,
+    SERVER_RECOVERY_BUDGET_MS: 45_000,
+  },
+  SUBTITLE: {
+    WYZIE_API_MS: 8_000,
+    SUBDL_API_MS: 8_000,
+    SUBDL_ZIP_FETCH_MS: 12_000,
+    FILE_FETCH_MS: 10_000,
+    RENDITION_SEGMENT_MS: 10_000,
+    REF_FETCH_MS: 12_000,
+    VDRK_FETCH_MS: 3_500,
+    VDRK_SYNC_REF_BUDGET_MS: 4_500,
+    VDRK_EARLY_HEADSTART_MS: 1_200,
+    VDRK_DISCOVERY_CAP_MS: 4_500,
+    VDRK_EMPTY_EXTRA_WAIT_MS: 3_000,
+    UPSTREAM_RENDITION_MS: 3_000,
+    UPSTREAM_FIRST_SEG_MS: 2_500,
+    CALIBRATION_WAIT_CAP_MS: 2_500,
+  },
+  AUDIO_VAD: {
+    MODEL_DOWNLOAD_MS: 15_000,
+    SEGMENT_FETCH_MS: 8_000,
+    FFMPEG_DECODE_MS: 10_000,
+  },
+  REMUX: {
+    PROBE_MS: 8_000,
+    SEGMENT_MS: 20_000,
+    CACHE_TTL_MS: 30_000,
+  },
+} as const;
 
 /**
  * Returns the canonical subtitle language priority list derived from

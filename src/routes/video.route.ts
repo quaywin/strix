@@ -157,7 +157,12 @@ export const handleScrapeVideo = async (
           : extracted.video.url;
       }
       if (!wantProxy) return extracted.video.url;
-      if (isM3u8 && /\.mpd($|\?)/i.test(extracted.video.url) && masterUrl) {
+      if (
+        isM3u8 &&
+        (/\.(mpd|mp4|mkv)($|\?)/i.test(extracted.video.url) ||
+          Boolean(extracted.video.body?.includes("__strix_"))) &&
+        masterUrl
+      ) {
         return masterUrl;
       }
       const params = buildStreamHeaderParams(

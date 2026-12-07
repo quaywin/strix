@@ -1,4 +1,4 @@
-import { CONFIG, getSubtitleLanguagePriority } from "../config";
+import { CONFIG, getSubtitleLanguagePriority, TIMEOUTS } from "../config";
 import { logger } from "../logger";
 import {
   buildVdrkSubtitleCandidates,
@@ -228,8 +228,8 @@ export class SubtitleDiscoveryService {
       }
       const attemptSignal = AbortSignal.any(
         signal
-          ? [signal, AbortSignal.timeout(3500)]
-          : [AbortSignal.timeout(3500)],
+          ? [signal, AbortSignal.timeout(TIMEOUTS.SUBTITLE.VDRK_FETCH_MS)]
+          : [AbortSignal.timeout(TIMEOUTS.SUBTITLE.VDRK_FETCH_MS)],
       );
       try {
         res = await fetch(candidate.url, {
@@ -357,7 +357,10 @@ export class SubtitleDiscoveryService {
 
     // Bound total vdrk reference probing so a stalled vdrk host cannot starve
     // Audio-VAD calibration inside /proxy-sub's wait budget.
-    const budgetSignal = withTimeoutSignal(4500, signal);
+    const budgetSignal = withTimeoutSignal(
+      TIMEOUTS.SUBTITLE.VDRK_SYNC_REF_BUDGET_MS,
+      signal,
+    );
 
     // Probe uncached reference languages in parallel batches of 3, aborting siblings once one hits
     for (let i = 0; i < candidates.length; i += 3) {
@@ -448,11 +451,25 @@ export class SubtitleDiscoveryService {
       reqHeaders: Record<string, string>,
     ): Promise<boolean> => {
       try {
-        const segRes = await fetchWith403Fallback(segUrl, {
+        let segRes = await fetchWith403Fallback(segUrl, {
           headers: reqHeaders,
-          timeoutMs: 2500,
+          range: "bytes=0-4095",
+          timeoutMs: TIMEOUTS.SUBTITLE.UPSTREAM_FIRST_SEG_MS,
           signal,
         });
+        if (
+          segRes.status === 400 ||
+          segRes.status === 405 ||
+          segRes.status === 416 ||
+          segRes.status === 501
+        ) {
+          segRes.body?.cancel().catch(() => {});
+          segRes = await fetchWith403Fallback(segUrl, {
+            headers: reqHeaders,
+            timeoutMs: TIMEOUTS.SUBTITLE.UPSTREAM_FIRST_SEG_MS,
+            signal,
+          });
+        }
         if (!segRes.ok) {
           segRes.body?.cancel().catch(() => {});
           return segRes.status >= 400 && segRes.status < 500 && segRes.status !== 429;
@@ -490,7 +507,7 @@ export class SubtitleDiscoveryService {
         try {
           const res = await fetchWith403Fallback(c.url, {
             headers: reqHeaders,
-            timeoutMs: 3000,
+            timeoutMs: TIMEOUTS.SUBTITLE.UPSTREAM_RENDITION_MS,
             signal,
           });
           if (!res.ok) {

@@ -258,7 +258,8 @@ export class SubtitleService {
       getSubtitleLanguagePriority().slice(0, 2),
       2,
       "ifEmpty",
-    );
+    ).filter((c) => !this.store.isSubtitleCached(c.url));
+    if (targets.length === 0) return Promise.resolve();
 
     // Decouple background prefetch from caller abort signals so fast client retries
     // still find warmed subtitles in memory (bounded by fetchSingleSubtitle's timeout).

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { CONFIG } from "../config";
+import { CONFIG, TIMEOUTS } from "../config";
 import { logger } from "../logger";
 import { extractFirstMpegTsPts, unwrapChunkAsync } from "./cvUnwrap";
 import {
@@ -11,6 +11,7 @@ import {
   type HlsSegmentEntry,
 } from "./hlsMedia";
 import { smartFetch, withTimeoutSignal } from "./http";
+import { parseRemuxSegmentUrl } from "./mediaRemux";
 import { Semaphore } from "./semaphore";
 import type { SpeechCluster, SpeechInterval } from "./subtitleSync";
 
@@ -321,15 +322,12 @@ export function selectAudioSampleClusters(
   return clusters;
 }
 
-/**
- * Decodes MPEG-TS/fMP4 bytes into 16 kHz mono Float32 PCM using ffmpeg `-vn`.
- * Returns null gracefully if ffmpeg is missing or decoding fails.
- */
-export async function decodeAudioToPcm16k(
-  mediaBytes: Uint8Array,
+async function runFfmpegPcmDecode(
+  inputArgs: string[],
+  stdinBytes: Uint8Array | null,
   signal?: AbortSignal,
 ): Promise<Float32Array | null> {
-  if (ffmpegUnavailable || mediaBytes.byteLength === 0) return null;
+  if (ffmpegUnavailable) return null;
   if (signal?.aborted) return null;
 
   let proc: ReturnType<typeof Bun.spawn> | null = null;
@@ -349,8 +347,7 @@ export async function decodeAudioToPcm16k(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-i",
-        "pipe:0",
+        ...inputArgs,
         "-vn",
         "-sn",
         "-dn",
@@ -363,7 +360,7 @@ export async function decodeAudioToPcm16k(
         "pipe:1",
       ],
       {
-        stdin: "pipe",
+        stdin: stdinBytes ? "pipe" : "ignore",
         stdout: "pipe",
         stderr: "ignore",
       },
@@ -387,16 +384,16 @@ export async function decodeAudioToPcm16k(
     try {
       proc?.kill();
     } catch {}
-  }, 10_000);
+  }, TIMEOUTS.AUDIO_VAD.FFMPEG_DECODE_MS);
 
   try {
     const chunks: Uint8Array[] = [];
     let total = 0;
 
     const writeStdin = async () => {
-      if (!proc?.stdin || typeof proc.stdin === "number") return;
+      if (!stdinBytes || !proc?.stdin || typeof proc.stdin === "number") return;
       try {
-        proc.stdin.write(mediaBytes);
+        proc.stdin.write(stdinBytes);
         proc.stdin.end();
       } catch {}
     };
@@ -448,6 +445,43 @@ export async function decodeAudioToPcm16k(
       proc?.kill();
     } catch {}
   }
+}
+
+/**
+ * Decodes MPEG-TS/fMP4 bytes into 16 kHz mono Float32 PCM using ffmpeg `-vn`.
+ * Returns null gracefully if ffmpeg is missing or decoding fails.
+ */
+export async function decodeAudioToPcm16k(
+  mediaBytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<Float32Array | null> {
+  if (mediaBytes.byteLength === 0) return null;
+  return runFfmpegPcmDecode(["-i", "pipe:0"], mediaBytes, signal);
+}
+
+async function decodeRemoteAudioRangeToPcm16k(
+  sourceUrl: string,
+  headers: Record<string, string>,
+  startSec: number,
+  durationSec: number,
+  signal?: AbortSignal,
+): Promise<Float32Array | null> {
+  const args: string[] = [];
+  if (/^https?:\/\//i.test(sourceUrl)) {
+    const headerLines: string[] = [];
+    for (const [k, v] of Object.entries(headers)) {
+      if (!v) continue;
+      headerLines.push(`${k.replace(/[\r\n]+/g, " ")}: ${v.replace(/[\r\n]+/g, " ")}`);
+    }
+    if (headerLines.length > 0) {
+      args.push("-headers", `${headerLines.join("\r\n")}\r\n`);
+    }
+  }
+  if (startSec > 0.001) {
+    args.push("-ss", startSec.toFixed(6));
+  }
+  args.push("-i", sourceUrl, "-t", Math.max(1, durationSec).toFixed(6));
+  return runFfmpegPcmDecode(args, null, signal);
 }
 
 function biquadVoiceBandpass(samples: Float32Array): Float32Array {
@@ -570,7 +604,7 @@ async function ensureSileroVadModel(): Promise<string | null> {
     try {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const res = await fetch(SILERO_MODEL_URL, {
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(TIMEOUTS.AUDIO_VAD.MODEL_DOWNLOAD_MS),
       });
       if (!res.ok) {
         modelDownloadFailedUntil = Date.now() + MODEL_RETRY_COOLDOWN_MS;
@@ -720,7 +754,7 @@ async function fetchBoundedBytes(
 ): Promise<Uint8Array | null> {
   const res = await smartFetch(url, {
     headers,
-    signal: withTimeoutSignal(8000, signal),
+    signal: withTimeoutSignal(TIMEOUTS.AUDIO_VAD.SEGMENT_FETCH_MS, signal),
   });
   if (!res.ok) {
     res.body?.cancel().catch(() => {});
@@ -878,6 +912,35 @@ export async function extractAudioSpeechClusters(params: {
 
     await Promise.all(
       chosenClusters.map(async (cluster) => {
+        const remuxSeg = cluster[0] ? parseRemuxSegmentUrl(cluster[0].url) : null;
+        if (remuxSeg) {
+          const anchorStart = cluster[0]!.startTime;
+          const lastSeg = cluster[cluster.length - 1]!;
+          const clusterDur = lastSeg.startTime + lastSeg.duration - anchorStart;
+          const pcm = await segSem.run(
+            () =>
+              decodeRemoteAudioRangeToPcm16k(
+                remuxSeg.sourceUrl,
+                headers,
+                anchorStart,
+                clusterDur,
+                params.signal,
+              ),
+            params.signal,
+          );
+          if (!pcm || pcm.length < SAMPLE_RATE) return;
+          fetchedBytes += pcm.byteLength;
+          const durSec = pcm.length / SAMPLE_RATE;
+          const vadRes = await detectSpeechSegments(pcm, anchorStart);
+          engineUsed = vadRes.engine;
+          resultClusters.push({
+            windowStart: anchorStart,
+            windowEnd: anchorStart + durSec,
+            segments: vadRes.segments,
+          });
+          return;
+        }
+
         const segParts = await Promise.all(
           cluster.map((seg) =>
             segSem.run(async () => {

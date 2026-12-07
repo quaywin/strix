@@ -1,4 +1,6 @@
 import zlib from "node:zlib";
+import { TIMEOUTS } from "../config";
+import { withTimeoutSignal } from "./http";
 import {
   canonicalizeLanguageCode,
   decodeSubtitleBuffer,
@@ -262,10 +264,10 @@ export async function fetchSubdlSubtitles(
     params.set("languages", opts.languages.join(","));
   }
 
-  const timeoutSignal = AbortSignal.timeout(8000);
-  const combinedSignal = opts.signal
-    ? AbortSignal.any([opts.signal, timeoutSignal])
-    : timeoutSignal;
+  const combinedSignal = withTimeoutSignal(
+    TIMEOUTS.SUBTITLE.SUBDL_API_MS,
+    opts.signal,
+  );
 
   let res: Response;
   try {

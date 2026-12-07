@@ -1,9 +1,10 @@
-import { CONFIG, getSubtitleLanguagePriority } from "../config";
+import { CONFIG, getSubtitleLanguagePriority, TIMEOUTS } from "../config";
 import { logger } from "../logger";
 import { parseEmbedVideoIdentity } from "../utils/embedSubtitles";
 import {
   DEFAULT_USER_AGENT,
   fetchWith403Fallback,
+  raceWithTimeout,
   smartFetch,
   withTimeoutSignal,
 } from "../utils/http";
@@ -217,7 +218,7 @@ export class SubtitleStore {
     if (isSubdlSubtitleUrl(url) || url.toLowerCase().includes(".zip")) {
       const res = await smartFetch(url, {
         headers,
-        signal: withTimeoutSignal(12000, signal),
+        signal: withTimeoutSignal(TIMEOUTS.SUBTITLE.SUBDL_ZIP_FETCH_MS, signal),
       });
       if (!res.ok) {
         throw new Error(`Failed to fetch Subdl zip: HTTP ${res.status}`);
@@ -246,7 +247,7 @@ export class SubtitleStore {
 
     const res = await fetchWith403Fallback(url, {
       headers,
-      timeoutMs: 10000,
+      timeoutMs: TIMEOUTS.SUBTITLE.FILE_FETCH_MS,
       signal,
       tryOriginStrip: false,
     });
@@ -640,7 +641,7 @@ export class SubtitleStore {
           try {
             const res = await smartFetch(segUrl, {
               headers,
-              signal: withTimeoutSignal(10000, signal),
+              signal: withTimeoutSignal(TIMEOUTS.SUBTITLE.RENDITION_SEGMENT_MS, signal),
             });
             if (!res.ok) return "";
             const bytes = await readBoundedSubtitleBytes(res);
@@ -751,31 +752,14 @@ export class SubtitleStore {
       },
     );
 
-    const hasTimeout = waitTimeoutMs !== undefined && waitTimeoutMs > 0;
-    if (!hasTimeout && !signal) {
-      return statusPromise;
-    }
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    try {
-      return await Promise.race([
-        statusPromise,
-        new Promise<"timeout">((resolve) => {
-          if (hasTimeout) {
-            timer = setTimeout(() => resolve("timeout"), waitTimeoutMs);
-            (timer as { unref?: () => void }).unref?.();
-          }
-          if (signal) {
-            onAbort = () => resolve("timeout");
-            signal.addEventListener("abort", onAbort, { once: true });
-          }
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-    }
+    const effectiveTimeoutMs =
+      waitTimeoutMs !== undefined && waitTimeoutMs > 0 ? waitTimeoutMs : undefined;
+    return raceWithTimeout(
+      statusPromise,
+      effectiveTimeoutMs,
+      "timeout" as const,
+      signal,
+    );
   }
 
   async verifyAndLoadDirectSubtitle(

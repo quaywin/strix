@@ -1,4 +1,4 @@
-import { CONFIG } from "../config";
+import { CONFIG, TIMEOUTS } from "../config";
 import { logger } from "../logger";
 import {
   curlFetch,
@@ -33,6 +33,13 @@ import {
   isDashMpdBody,
   parseDashVariantUrl,
 } from "../utils/dashToHls";
+import {
+  encodeRemuxProxyMeta,
+  isRemuxVariantUrl,
+  parseRemuxSegmentUrl,
+  REMUX_VARIANT_QUERY_PARAM,
+  type RemuxProxyMeta,
+} from "../utils/mediaRemux";
 import { cookieStore } from "./cookieStore.service";
 
 /**
@@ -63,12 +70,18 @@ export interface HarvestableVideoPayload {
  */
 export class PlaylistHarvesterService {
   private variantBodies = new TtlCache<string>(CONFIG.VOD_CACHE_TTL_MS, 250);
+  private remuxVariantMeta = new TtlCache<RemuxProxyMeta>(
+    CONFIG.VOD_CACHE_TTL_MS,
+    250,
+  );
   private failedPlaylistCache = new TtlCache<boolean>(60 * 1000);
+  private headRejectedHosts = new TtlCache<boolean>(30 * 60 * 1000, 200);
 
   private static readonly MAX_VARIANTS_PER_VOD = 5;
   private static readonly MAX_VARIANT_CACHE_BYTES = 6 * 1024 * 1024;
   private static readonly MAX_PLAYLIST_FETCH_BYTES = 32 * 1024 * 1024;
-  private static readonly HARVEST_BUDGET_MS = 45_000;
+  private static readonly HARVEST_BUDGET_MS =
+    TIMEOUTS.HARVESTER.HARVEST_BUDGET_MS;
 
   private static readonly FORWARDABLE_HEADERS = [
     "user-agent",
@@ -89,9 +102,15 @@ export class PlaylistHarvesterService {
     }
   }
 
+  cacheRemuxVariant(url: string, body: string, meta: RemuxProxyMeta): void {
+    this.cacheVariantBody(url, body);
+    this.remuxVariantMeta.set(url, meta);
+  }
+
   deleteVariantBodies(urls?: string[]): void {
     for (const variantUrl of urls || []) {
       this.variantBodies.delete(variantUrl);
+      this.remuxVariantMeta.delete(variantUrl);
     }
   }
 
@@ -107,7 +126,12 @@ export class PlaylistHarvesterService {
   }
 
   async isPayloadAlive(
-    video: { url: string; format: string; headers: Record<string, string> },
+    video: {
+      url: string;
+      format: string;
+      headers: Record<string, string>;
+      body?: string;
+    },
     lastCheckedAt: number,
     signal?: AbortSignal,
     revalidateMs: number = CONFIG.STREAM_REVALIDATE_MS,
@@ -115,14 +139,31 @@ export class PlaylistHarvesterService {
     if (video.format !== "m3u8" && video.format !== "mpd") return true;
     if (Date.now() - lastCheckedAt < revalidateMs) return true;
 
+    const isRemuxSource = Boolean(video.body?.includes(REMUX_VARIANT_QUERY_PARAM));
     try {
       const res = await smartFetch(video.url, {
         headers: this.pickForwardableHeaders(video.headers),
-        signal: withTimeoutSignal(6000, signal),
+        ...(isRemuxSource ? { range: "bytes=0-15" } : {}),
+        signal: withTimeoutSignal(TIMEOUTS.HARVESTER.LIVENESS_PING_MS, signal),
       });
-      if (!res.ok) return false;
-      const text = await res.text();
-      return HLS_MARKER_RE.test(text) || isDashMpdBody(text);
+      if (!res.ok) {
+        res.body?.cancel().catch(() => {});
+        return false;
+      }
+      if (isRemuxSource) {
+        res.body?.cancel().catch(() => {});
+        return true;
+      }
+      let headText = "";
+      if (res.body) {
+        const headBytes = await this.readHeadBytes(res, 8192);
+        if (headBytes) {
+          headText = new TextDecoder().decode(headBytes);
+        }
+      } else {
+        headText = await res.text();
+      }
+      return HLS_MARKER_RE.test(headText) || isDashMpdBody(headText);
     } catch {
       return false;
     }
@@ -148,7 +189,14 @@ export class PlaylistHarvesterService {
     }
 
     const dashRep = parseDashVariantUrl(playlistUrl);
+    const isRemuxRep = isRemuxVariantUrl(playlistUrl);
+    const remuxMeta = isRemuxRep
+      ? this.remuxVariantMeta.get(playlistUrl)
+      : undefined;
     let harvested = this.variantBodies.get(playlistUrl);
+    if (!harvested && isRemuxRep) {
+      throw new Error("Requested remux media playlist expired or not found");
+    }
     if (!harvested && dashRep) {
       const mpdText = await this.fetchDashMpdText(
         dashRep.baseMpdUrl,
@@ -200,6 +248,20 @@ export class PlaylistHarvesterService {
       proxySegmentUrl: (targetUrl) => {
         if (isNestedMaster) {
           return `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}${mediaParam}`;
+        }
+        const remuxSeg = parseRemuxSegmentUrl(targetUrl);
+        if (remuxSeg) {
+          const meta: RemuxProxyMeta = remuxMeta ?? {
+            u: remuxSeg.sourceUrl,
+            vc: "h264",
+            ca: true,
+            ...(referer ? { r: referer } : {}),
+            ...(origin ? { o: origin } : {}),
+            ...(source ? { s: source } : {}),
+            ...(ua ? { ua } : {}),
+          };
+          const token = encodeRemuxProxyMeta(meta);
+          return `${requestOrigin}/proxy-remux-seg/${token}/seg-${remuxSeg.index}.ts?i=${remuxSeg.index}&s=${remuxSeg.startSec.toFixed(6)}&e=${remuxSeg.endSec.toFixed(6)}`;
         }
         const isVttTarget =
           isSubPlaylist || /\.(vtt|webvtt)(\?|%|$)/i.test(targetUrl);
@@ -270,7 +332,10 @@ export class PlaylistHarvesterService {
         throw new DOMException("The operation was aborted", "AbortError");
       }
       try {
-        const timeoutSignal = withTimeoutSignal(15000, signal);
+        const timeoutSignal = withTimeoutSignal(
+          TIMEOUTS.HARVESTER.PLAYLIST_FETCH_MS,
+          signal,
+        );
         let res: Response;
         if (attempt === 0) {
           res = await smartFetch(playlistUrl, {
@@ -336,7 +401,25 @@ export class PlaylistHarvesterService {
     signal?: AbortSignal,
   ): Promise<boolean> {
     try {
-      const combined = withTimeoutSignal(3000, signal);
+      const combined = withTimeoutSignal(
+        TIMEOUTS.HARVESTER.SEGMENT_PROBE_MS,
+        signal,
+      );
+      let segHost = "";
+      try {
+        segHost = new URL(segUrl).host.toLowerCase();
+      } catch {}
+
+      if (segHost && this.headRejectedHosts.get(segHost)) {
+        const rangeRes = await smartFetch(segUrl, {
+          headers,
+          range: "bytes=0-1",
+          signal: combined,
+        });
+        rangeRes.body?.cancel().catch(() => {});
+        return rangeRes.status >= 200 && rangeRes.status < 400;
+      }
+
       let res = await fetch(segUrl, {
         method: "HEAD",
         headers,
@@ -357,13 +440,25 @@ export class PlaylistHarvesterService {
         res.status === 502 ||
         res.status === 503
       ) {
+        const headStatus = res.status;
         res = await smartFetch(segUrl, {
           headers,
           range: "bytes=0-1",
           signal: combined,
         });
         res.body?.cancel().catch(() => {});
-        return res.status >= 200 && res.status < 400;
+        const ok = res.status >= 200 && res.status < 400;
+        if (
+          ok &&
+          segHost &&
+          (headStatus === 400 ||
+            headStatus === 403 ||
+            headStatus === 405 ||
+            headStatus === 501)
+        ) {
+          this.headRejectedHosts.set(segHost, true);
+        }
+        return ok;
       }
       return false;
     } catch {
@@ -411,7 +506,10 @@ export class PlaylistHarvesterService {
     signal?: AbortSignal,
   ): Promise<{ playable: boolean; firstPts?: number }> {
     try {
-      const combined = withTimeoutSignal(3000, signal);
+      const combined = withTimeoutSignal(
+        TIMEOUTS.HARVESTER.SEGMENT_PROBE_MS,
+        signal,
+      );
       const res = await smartFetch(segUrl, {
         headers,
         range: "bytes=0-32767",
@@ -466,7 +564,7 @@ export class PlaylistHarvesterService {
     try {
       const keyRes = await smartFetch(seg0.key.uri, {
         headers,
-        signal: withTimeoutSignal(3000, signal),
+        signal: withTimeoutSignal(TIMEOUTS.HARVESTER.SEGMENT_PROBE_MS, signal),
       });
       if (!keyRes.ok) {
         keyRes.body?.cancel().catch(() => {});
@@ -488,7 +586,7 @@ export class PlaylistHarvesterService {
       const segRes = await smartFetch(seg0.url, {
         headers,
         range: "bytes=0-32767",
-        signal: withTimeoutSignal(3000, signal),
+        signal: withTimeoutSignal(TIMEOUTS.HARVESTER.SEGMENT_PROBE_MS, signal),
       });
       if (segRes.status === 404 || segRes.status === 410) {
         segRes.body?.cancel().catch(() => {});
@@ -843,7 +941,10 @@ export class PlaylistHarvesterService {
     if (candidates.length === 0) return 0;
 
     const headers = this.pickForwardableHeaders(payload.video.headers);
-    const budgetSignal = withTimeoutSignal(10_000, signal);
+    const budgetSignal = withTimeoutSignal(
+      TIMEOUTS.HARVESTER.DASH_PLAYABLE_BUDGET_MS,
+      signal,
+    );
     let playableCount = 0;
 
     for (const variantUrl of candidates) {

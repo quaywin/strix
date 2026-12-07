@@ -5383,4 +5383,106 @@ describe("/scrape-video Endpoint", () => {
       srv.stop(true);
     }
   });
+
+  it("remembers HEAD-rejecting hosts and skips repeat HEAD probes on subsequent segments", async () => {
+    let headCount = 0;
+    let rangeGetCount = 0;
+    const cdn = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response(
+            [
+              "#EXTM3U",
+              "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080",
+              "/v1.m3u8",
+              "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720",
+              "/v2.m3u8",
+            ].join("\n"),
+          );
+        }
+        if (p === "/v1.m3u8") return new Response("#EXTM3U\n#EXTINF:10.0,\n/seg1.ts\n");
+        if (p === "/v2.m3u8") return new Response("#EXTM3U\n#EXTINF:10.0,\n/seg2.ts\n");
+        if (p === "/seg1.ts" || p === "/seg2.ts") {
+          if (req.method === "HEAD") {
+            headCount++;
+            return new Response(null, { status: 405 });
+          }
+          if (req.headers.get("range")) {
+            rangeGetCount++;
+          }
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            status: 206,
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const harvester = new PlaylistHarvesterService();
+      const payload = {
+        video: {
+          url: `http://localhost:${cdn.port}/master.m3u8`,
+          format: "m3u8",
+          headers: {},
+          body: [
+            "#EXTM3U",
+            "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080",
+            "/v1.m3u8",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720",
+            "/v2.m3u8",
+          ].join("\n"),
+        },
+      };
+      // Harvest once without probePts so both v1 and v2 go through probeSegmentPlayable sequentially/cached
+      await harvester.harvestVariantPlaylists({
+        video: {
+          url: `http://localhost:${cdn.port}/v1.m3u8`,
+          format: "m3u8",
+          headers: {},
+        },
+      });
+      await harvester.harvestVariantPlaylists(payload);
+      // Only the very first probe should send HEAD (and cache 405 host); v1/v2 in second harvest skip HEAD
+      expect(headCount).toBe(1);
+      expect(rangeGetCount).toBeGreaterThanOrEqual(3);
+    } finally {
+      cdn.stop(true);
+    }
+  });
+
+  it("retries without Range when upstream subtitle segment rejects Range probe with 416", async () => {
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/sub-vi.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:10.0,\n/sub0.vtt\n");
+        }
+        if (p === "/sub0.vtt") {
+          if (req.headers.get("range")) {
+            return new Response("Range Not Satisfiable", { status: 416 });
+          }
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nValid VTT\n");
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const svc = new SubtitleService();
+      const res = await svc.probeUpstreamSubtitles(
+        [{ url: `http://localhost:${srv.port}/sub-vi.m3u8`, language: "vi", format: "m3u8", isRendition: true }],
+        {},
+        `http://localhost:${srv.port}/watch/1`,
+      );
+      expect(res.deadSubUrls.size).toBe(0);
+      expect(res.cachedRenditionUrls).toContain(`http://localhost:${srv.port}/sub-vi.m3u8`);
+    } finally {
+      srv.stop(true);
+    }
+  });
 });
