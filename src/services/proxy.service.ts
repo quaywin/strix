@@ -700,6 +700,7 @@ export class ProxyService {
     const needsShortCacheUntilSynced =
       isWyzieSubtitleUrl(subUrl) ||
       isSubdlSubtitleUrl(subUrl) ||
+      videoScraperService.isRescuedExternal(subUrl) ||
       videoScraperService.isCalibrationPending(subUrl, referer);
     const cacheMaxAge =
       videoScraperService.hasSubtitleSync(subUrl, referer) ||

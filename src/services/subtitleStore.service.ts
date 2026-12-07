@@ -77,6 +77,9 @@ export class SubtitleStore {
   readonly wyzieSourceMeta = new TtlCache<WyzieRefreshMeta>(
     CONFIG.SUBTITLE_CACHE_TTL_MS,
   );
+  readonly rescuedExternalUrls = new TtlCache<string>(
+    CONFIG.SUBTITLE_CACHE_TTL_MS,
+  );
   private readonly identityUrlByPage = new TtlCache<string>(
     CONFIG.VOD_CACHE_TTL_MS,
   );
@@ -105,6 +108,10 @@ export class SubtitleStore {
 
   isSubtitleCached(url: string): boolean {
     return this.subCache.get(url) !== undefined;
+  }
+
+  isRescuedExternal(url: string): boolean {
+    return this.rescuedExternalUrls.get(url) !== undefined;
   }
 
   registerCandidateMetadata(candidates: RawSubtitleCandidate[]): void {
@@ -448,6 +455,11 @@ export class SubtitleStore {
             if (countVttCues(vtt, 1) >= 1) {
               this.hooks.onSyncStateInvalidated?.(url);
               this.deadSubtitleUrlCache.delete(url);
+              this.rescuedExternalUrls.set(
+                url,
+                language,
+                CONFIG.SUBTITLE_CACHE_TTL_MS,
+              );
               this.subCache.set(url, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
               this.subCache.set(fallbackUrl, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
               logger.info(

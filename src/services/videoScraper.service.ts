@@ -32,7 +32,10 @@ import {
   playlistHarvesterService,
   type HarvestableVideoPayload,
 } from "./playlistHarvester.service";
-import { subtitleService } from "./subtitle.service";
+import {
+  subtitleService,
+  type SubtitleCalibrationContext,
+} from "./subtitle.service";
 
 export interface VideoStreamInfo {
   url: string;
@@ -433,6 +436,7 @@ export class VideoScraperService {
       "vod:",
       (entry) => entry.fallbackUrl === url,
     );
+    subtitleService.clearCalibrationContext(url);
     return deletedVideo || deletedPrimaryAlias || deletedTargetAlias;
   }
 
@@ -481,6 +485,25 @@ export class VideoScraperService {
 
   isCalibrationPending(url: string, referer?: string): boolean {
     return subtitleService.isCalibrationPending(url, referer);
+  }
+
+  isRescuedExternal(url: string): boolean {
+    return subtitleService.isRescuedExternal(url);
+  }
+
+  private buildCalibrationContext(
+    payload: CachedVideoPayload,
+    identityUrlOverride?: string,
+  ): SubtitleCalibrationContext {
+    return {
+      videoHeaders: payload.video.headers,
+      videoUrl: payload.video.url,
+      videoBody: payload.video.body,
+      firstPts: payload.firstPts,
+      duration: payload.duration,
+      unplayableVariantUrls: payload.unplayableVariantUrls,
+      identityUrl: identityUrlOverride ?? payload.identityUrl,
+    };
   }
 
   getSubtitle(
@@ -883,19 +906,20 @@ export class VideoScraperService {
               (count) => `Cached subtitle became unplayable (${count} dropped) for: ${url}`,
             );
           }
+          const calCtx = this.buildCalibrationContext(
+            cached,
+            resolvedIdentityUrl,
+          );
+          subtitleService.registerCalibrationContext(
+            url,
+            calCtx,
+            cached.subCandidates,
+          );
           subtitleService.maybeRetryCalibration(
             cacheKey,
             url,
             cached.subCandidates,
-            {
-              videoHeaders: cached.video.headers,
-              videoUrl: cached.video.url,
-              videoBody: cached.video.body,
-              firstPts: cached.firstPts,
-              duration: cached.duration,
-              unplayableVariantUrls: cached.unplayableVariantUrls,
-              identityUrl: resolvedIdentityUrl,
-            },
+            calCtx,
           );
           if (cached.video.headers?.cookie) {
             cookieStore.record(url, cached.video.url, cached.video.headers);
@@ -955,7 +979,14 @@ export class VideoScraperService {
 
     const vdrkProbe = subtitleService
       .probeVdrkSubtitleCache(identityUrl, signal, CONFIG.SUBTITLE_LANGUAGES)
-      .catch(() => [] as RawSubtitleCandidate[]);
+      .then((list) => {
+        state.resolvedVdrkCandidates = list;
+        return list;
+      })
+      .catch(() => {
+        state.resolvedVdrkCandidates = [];
+        return [] as RawSubtitleCandidate[];
+      });
     state.vdrkProbe = vdrkProbe;
 
     // Speculatively query Wyzie/Subdl and prefetch subtitles while Chromium runs
@@ -1032,8 +1063,9 @@ export class VideoScraperService {
     targetPayload: CachedVideoPayload,
     pageUrl: string,
     signal?: AbortSignal,
+    candidatesOverride?: RawSubtitleCandidate[],
   ): Promise<void> {
-    const candidates = targetPayload.subCandidates || [];
+    const candidates = candidatesOverride ?? targetPayload.subCandidates ?? [];
     if (candidates.length === 0) return;
     const { deadSubUrls, directSubUrls, cachedRenditionUrls } =
       await subtitleService.probeUpstreamSubtitles(
@@ -1052,10 +1084,20 @@ export class VideoScraperService {
       }
     }
     if (directSubUrls.size > 0) {
-      targetPayload.directSubtitleUrls = directSubUrls;
+      if (!targetPayload.directSubtitleUrls) {
+        targetPayload.directSubtitleUrls = new Set();
+      }
+      for (const u of directSubUrls) {
+        targetPayload.directSubtitleUrls.add(u);
+      }
     }
     if (deadSubUrls.size > 0) {
-      targetPayload.unplayableSubtitleUrls = deadSubUrls;
+      if (!targetPayload.unplayableSubtitleUrls) {
+        targetPayload.unplayableSubtitleUrls = new Set();
+      }
+      for (const u of deadSubUrls) {
+        targetPayload.unplayableSubtitleUrls.add(u);
+      }
       targetPayload.subCandidates = (targetPayload.subCandidates || []).filter(
         (c) => !deadSubUrls.has(c.url),
       );
@@ -1144,13 +1186,10 @@ export class VideoScraperService {
               vdrkCandidates = list;
               vdrkSettled = true;
             }),
-            3000,
+            4500,
             signal,
           );
           probes.vdrkCapped = !vdrkSettled;
-          if (!probes.vdrkCapped) {
-            probes.resolvedVdrkCandidates = vdrkCandidates;
-          }
           if (vdrkCandidates.length > 0) {
             mergeVdrkAfterNative(vdrkCandidates, targetPayload);
             logger.info(
@@ -1160,9 +1199,22 @@ export class VideoScraperService {
           }
           if (probes.vdrkCapped) {
             void probes.vdrkProbe.then((late) => {
-              probes.resolvedVdrkCandidates = late;
               if (late.length === 0) return;
-              mergeVdrkAfterNative(late, getActivePayload());
+              const active = getActivePayload();
+              mergeVdrkAfterNative(late, active);
+              if (probes.responseReturned && active.video.format === "m3u8") {
+                const calCtx = this.buildCalibrationContext(active);
+                subtitleService.registerCalibrationContext(
+                  pageUrl,
+                  calCtx,
+                  active.subCandidates,
+                );
+                void subtitleService.calibrateWyzieSubtitles(
+                  active.subCandidates || [],
+                  pageUrl,
+                  calCtx,
+                );
+              }
               logger.info(
                 probes.responseReturned
                   ? `vdrk caption cache (late): +${late.length} track(s) merged into cached payload for: ${pageUrl}`
@@ -1303,6 +1355,19 @@ export class VideoScraperService {
         ),
     );
 
+    if (probes.vdrkCapped && probes.vdrkProbe) {
+      if (
+        probes.resolvedVdrkCandidates === null &&
+        (targetPayload.subCandidates?.length ?? 0) === 0 &&
+        !signal?.aborted
+      ) {
+        await waitWithCap(probes.vdrkProbe, 3000, signal);
+      }
+      if (probes.resolvedVdrkCandidates && probes.resolvedVdrkCandidates.length > 0) {
+        mergeVdrkAfterNative(probes.resolvedVdrkCandidates, targetPayload);
+      }
+    }
+
     if (targetPayload.subCandidates && targetPayload.subCandidates.length > 0) {
       return {
         promise: subtitleService.prefetchDefaultSubtitles(
@@ -1427,6 +1492,50 @@ export class VideoScraperService {
     return null;
   }
 
+  private async collectLateMasterSubtitleRenditions(
+    payload: CachedVideoPayload,
+    pageUrl: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (payload.video.format !== "m3u8" || signal?.aborted) return;
+    const rawMaster =
+      payload.video.body ||
+      playlistHarvesterService.getVariantBody(payload.video.url) ||
+      "";
+    if (!rawMaster) return;
+
+    const effectiveMaster =
+      flattenMasterChain(rawMaster, payload.video.url, (u) =>
+        playlistHarvesterService.getVariantBody(u),
+      ) || rawMaster;
+    if (!effectiveMaster.includes("#EXT-X-MEDIA")) return;
+
+    let renditions: RawSubtitleCandidate[];
+    try {
+      renditions = parseHlsSubtitleRenditions(effectiveMaster, payload.video.url);
+    } catch {
+      return;
+    }
+    if (renditions.length === 0) return;
+
+    const existingUrls = new Set(
+      (payload.subCandidates || []).map((c) => c.url),
+    );
+    const deadUrls = payload.unplayableSubtitleUrls;
+    const newRenditions = renditions.filter(
+      (r) => r.url && !existingUrls.has(r.url) && !deadUrls?.has(r.url),
+    );
+    if (newRenditions.length === 0) return;
+
+    payload.subCandidates = [...(payload.subCandidates || []), ...newRenditions];
+    await this.probeUpstreamSubtitlesForPayload(
+      payload,
+      pageUrl,
+      signal,
+      newRenditions,
+    );
+  }
+
   private async finalizePayloadSubtitles(
     payload: CachedVideoPayload,
     format: VideoStreamInfo["format"],
@@ -1446,19 +1555,18 @@ export class VideoScraperService {
       }
     }
 
+    const calCtx = this.buildCalibrationContext(payload);
+    subtitleService.registerCalibrationContext(
+      pageUrl,
+      calCtx,
+      payload.subCandidates,
+    );
+
     if (format === "m3u8" && payload.subCandidates && payload.subCandidates.length > 0) {
       const calibrationPromise = subtitleService.calibrateWyzieSubtitles(
         payload.subCandidates,
         pageUrl,
-        {
-          videoHeaders: payload.video.headers,
-          videoUrl: payload.video.url,
-          videoBody: payload.video.body,
-          firstPts: payload.firstPts,
-          duration: payload.duration,
-          unplayableVariantUrls: payload.unplayableVariantUrls,
-          identityUrl: payload.identityUrl,
-        },
+        calCtx,
       );
       if (CONFIG.SUBTITLE_READY_WAIT_MS > 0 && !signal?.aborted) {
         const calWaitMs = Math.max(
@@ -1697,6 +1805,7 @@ export class VideoScraperService {
       if (harvested === 0) {
         this.cacheNotFound(cacheKey);
       }
+      await this.collectLateMasterSubtitleRenditions(payload, url, signal);
     } else {
       const discovered = await this.discoverSubtitlesForPayload({
         targetPayload: payload,

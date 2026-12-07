@@ -7,6 +7,7 @@ import {
 import {
   DEFAULT_USER_AGENT,
   fetchWith403Fallback,
+  withTimeoutSignal,
 } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
 import { extractFirstSegmentUrl } from "../utils/m3u8";
@@ -342,6 +343,7 @@ export class SubtitleDiscoveryService {
   async findVdrkSyncReference(
     embedUrl: string,
     targets: RawSubtitleCandidate[],
+    signal?: AbortSignal,
   ): Promise<RawSubtitleCandidate | null> {
     const excludeUrls = new Set(targets.map((t) => t.url));
     const preferred = ["en", "es", "fr", "pt", "de", "it", "ru"];
@@ -353,14 +355,20 @@ export class SubtitleDiscoveryService {
       if (cached && cached.includes("-->")) return candidate;
     }
 
+    // Bound total vdrk reference probing so a stalled vdrk host cannot starve
+    // Audio-VAD calibration inside /proxy-sub's wait budget.
+    const budgetSignal = withTimeoutSignal(4500, signal);
+
     // Probe uncached reference languages in parallel batches of 3, aborting siblings once one hits
     for (let i = 0; i < candidates.length; i += 3) {
+      if (budgetSignal.aborted) break;
       const batch = candidates.slice(i, i + 3);
       const batchAbort = new AbortController();
+      const attemptSignal = AbortSignal.any([budgetSignal, batchAbort.signal]);
       try {
         const hit = await Promise.any(
           batch.map(async (candidate) => {
-            const vtt = await this.fetchVdrkVtt(candidate, batchAbort.signal);
+            const vtt = await this.fetchVdrkVtt(candidate, attemptSignal);
             if (!vtt) throw new Error("miss");
             return candidate;
           }),

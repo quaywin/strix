@@ -939,7 +939,7 @@ export class ScraperEngine {
           if (!s.isDone()) {
             s.markDone();
           }
-        }, 700);
+        }, 1200);
       };
 
       const notifySubtitleCaptured = (s: ScrapeSession): void => {
@@ -949,7 +949,7 @@ export class ScraperEngine {
             if (!s.isDone()) {
               s.markDone();
             }
-          }, 150);
+          }, 350);
         }
       };
 

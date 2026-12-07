@@ -150,7 +150,7 @@ export const CONFIG = {
   // before serving an uncalibrated track.
   SUBTITLE_PROXY_CALIBRATION_WAIT_MS: parseNonNegativeInt(
     process.env.SUBTITLE_PROXY_CALIBRATION_WAIT_MS,
-    8000,
+    20000,
   ),
   // Grace period (ms) to keep an in-flight VOD scrape alive after the last
   // caller disconnects so fast player retries/engine fallbacks coalesce onto it.

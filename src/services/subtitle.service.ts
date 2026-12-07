@@ -1,6 +1,7 @@
-import { getSubtitleLanguagePriority } from "../config";
+import { CONFIG, getSubtitleLanguagePriority } from "../config";
 import { extractAudioSpeechClusters } from "../utils/audioVad";
 import type { RawSubtitleCandidate, SubtitleTrack } from "../utils/subtitles";
+import { TtlCache } from "../utils/ttlCache";
 import {
   SubtitleDiscoveryService,
   type UpstreamSubtitleProbeResult,
@@ -34,6 +35,11 @@ export class SubtitleService {
     (params) => this.extractAudioClusters(params),
   );
 
+  private readonly calibrationContexts = new TtlCache<{
+    ctx: SubtitleCalibrationContext;
+    candidates: RawSubtitleCandidate[];
+  }>(CONFIG.VOD_CACHE_TTL_MS);
+
   constructor() {
     this.store.setHooks({
       onWyzieRefreshStart: (prefix) => this.discovery.clearWyzieCachePrefix(prefix),
@@ -47,6 +53,25 @@ export class SubtitleService {
 
   registerPageIdentity(pageUrl: string, identityUrl?: string): void {
     this.store.registerPageIdentity(pageUrl, identityUrl);
+  }
+
+  registerCalibrationContext(
+    pageUrl: string,
+    ctx: SubtitleCalibrationContext,
+    candidates: RawSubtitleCandidate[] = [],
+  ): void {
+    if (!pageUrl) return;
+    this.calibrationContexts.set(pageUrl, { ctx, candidates: [...candidates] });
+  }
+
+  clearCalibrationContext(pageUrl: string): void {
+    if (pageUrl) {
+      this.calibrationContexts.delete(pageUrl);
+    }
+  }
+
+  isRescuedExternal(url: string): boolean {
+    return this.store.isRescuedExternal(url);
   }
 
   /** Exposed for cache inspection and test eviction hooks. */
@@ -86,6 +111,48 @@ export class SubtitleService {
     );
   }
 
+  private async ensureRescuedTrackCalibrated(
+    url: string,
+    referer?: string,
+    explicitLang?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (
+      !CONFIG.SUBTITLE_AUTO_SYNC ||
+      signal?.aborted ||
+      !this.store.isRescuedExternal(url) ||
+      this.sync.hasSubtitleSync(url, referer) ||
+      this.sync.isCalibrationPending(url, referer)
+    ) {
+      return;
+    }
+
+    const registered = referer
+      ? this.calibrationContexts.get(referer)
+      : undefined;
+    const lang =
+      this.store.rescuedExternalUrls.get(url) ||
+      explicitLang ||
+      this.store.inferLangHintFromUrl(url);
+    const target: RawSubtitleCandidate = {
+      url,
+      ...(lang ? { language: lang } : {}),
+      format: "srt",
+    };
+    const candidates = [
+      target,
+      ...(registered?.candidates ?? []).filter((c) => c.url !== url),
+    ];
+    void this.sync.calibrateWyzieSubtitles(
+      candidates,
+      referer || url,
+      registered?.ctx,
+      new Set([url]),
+    );
+
+    await this.sync.waitForCalibration(url, signal, referer);
+  }
+
   async getSubtitle(
     url: string,
     referer?: string,
@@ -97,6 +164,14 @@ export class SubtitleService {
     const cached = this.store.subCache.get(url);
     if (cached) {
       await this.sync.waitForCalibration(url, signal, referer);
+      if (allowProviderFallback) {
+        await this.ensureRescuedTrackCalibrated(
+          url,
+          referer,
+          explicitLang,
+          signal,
+        );
+      }
       const latestVtt = this.store.subCache.get(url) ?? cached;
       return this.sync.applySyncTransform(url, latestVtt, referer);
     }
@@ -112,6 +187,14 @@ export class SubtitleService {
       ),
       this.sync.waitForCalibration(url, signal, referer),
     ]);
+    if (allowProviderFallback) {
+      await this.ensureRescuedTrackCalibrated(
+        url,
+        referer,
+        explicitLang,
+        signal,
+      );
+    }
     const latestVtt = this.store.subCache.get(url) ?? rawVtt;
     return this.sync.applySyncTransform(url, latestVtt, referer);
   }

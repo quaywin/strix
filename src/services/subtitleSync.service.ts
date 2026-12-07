@@ -160,12 +160,8 @@ export class SubtitleSyncService {
     if (!scope && this.isExactSyncSettled(url)) return;
     if (signal?.aborted) return;
 
-    const maxWaitMs =
-      isVdrkSubtitleUrl(url) && this.store.subCache.get(url) !== undefined
-        ? 500
-        : isExternalSyncUrl(url)
-          ? CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS
-          : 1200;
+    const maxWaitMs = CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS;
+    if (maxWaitMs <= 0) return;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
@@ -274,11 +270,15 @@ export class SubtitleSyncService {
     candidates: RawSubtitleCandidate[],
     embedUrl: string,
     ctx?: SubtitleCalibrationContext,
+    forceTargetUrls?: Set<string>,
   ): Promise<void> {
     if (!CONFIG.SUBTITLE_AUTO_SYNC) return Promise.resolve();
-    return this.runSubtitleCalibration(candidates, embedUrl, ctx).catch(
-      () => {},
-    );
+    return this.runSubtitleCalibration(
+      candidates,
+      embedUrl,
+      ctx,
+      forceTargetUrls,
+    ).catch(() => {});
   }
 
   maybeRetryCalibration(
@@ -291,18 +291,31 @@ export class SubtitleSyncService {
     if (this.calibrationRetryGate.get(cacheKey)) return;
     const audioMode = ctx?.audioSyncMode ?? CONFIG.SUBTITLE_AUDIO_SYNC;
     const hasNativeRef = candidates.some(
-      (c) => c.isRendition || isNativeSubtitleCandidate(c),
+      (c) =>
+        c.isRendition ||
+        (isNativeSubtitleCandidate(c) && !this.store.isRescuedExternal(c.url)),
+    );
+    const rescuedUrls = new Set(
+      candidates
+        .filter((c) => !c.isRendition && this.store.isRescuedExternal(c.url))
+        .map((c) => c.url),
     );
     const hasPending = candidates.some(
       (c) =>
         !c.isRendition &&
         !this.isExactSyncSettled(c.url, embedUrl) &&
         (isExternalSyncUrl(c.url) ||
+          rescuedUrls.has(c.url) ||
           ((hasNativeRef || audioMode === "verify") && isVdrkSubtitleUrl(c.url))),
     );
     if (!hasPending) return;
     this.calibrationRetryGate.set(cacheKey, true);
-    void this.runSubtitleCalibration(candidates, embedUrl, ctx).catch(() => {});
+    void this.runSubtitleCalibration(
+      candidates,
+      embedUrl,
+      ctx,
+      rescuedUrls.size > 0 ? rescuedUrls : undefined,
+    ).catch(() => {});
   }
 
   private targetPriority(c: RawSubtitleCandidate): number {
@@ -501,6 +514,7 @@ export class SubtitleSyncService {
     candidates: RawSubtitleCandidate[],
     embedUrl: string,
     ctx?: SubtitleCalibrationContext,
+    forceTargetUrls?: Set<string>,
   ): Promise<void> {
     const audioMode = ctx?.audioSyncMode ?? CONFIG.SUBTITLE_AUDIO_SYNC;
     const allowAudioVerify = audioMode === "verify" && Boolean(ctx?.videoUrl);
@@ -514,7 +528,12 @@ export class SubtitleSyncService {
     );
     if (renditionRef) nativeRefs.push(renditionRef);
     const nativeDirectRef = this.pickRenditionReference(
-      candidates.filter((c) => isNativeSubtitleCandidate(c)),
+      candidates.filter(
+        (c) =>
+          isNativeSubtitleCandidate(c) &&
+          !forceTargetUrls?.has(c.url) &&
+          !this.store.isRescuedExternal(c.url),
+      ),
     );
     if (
       nativeDirectRef &&
@@ -530,8 +549,8 @@ export class SubtitleSyncService {
     const externalTargets = candidates.filter(
       (c) =>
         !c.isRendition &&
-        (c.format === "srt" || c.format === "vtt") &&
-        isExternalSyncUrl(c.url) &&
+        c.format !== "m3u8" &&
+        (isExternalSyncUrl(c.url) || Boolean(forceTargetUrls?.has(c.url))) &&
         isPending(c.url),
     );
     const vdrkTargets =

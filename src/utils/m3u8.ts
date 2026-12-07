@@ -153,15 +153,26 @@ export function flattenMasterChain(
   if (!body.includes("#EXT-X-STREAM-INF")) return null;
 
   const out: string[] = ["#EXTM3U", "#EXT-X-INDEPENDENT-SEGMENTS"];
-  const audioLines = new Set<string>();
+  const mediaLines = new Set<string>();
+  const addMediaLine = (tagLine: string, originUrl: string) => {
+    try {
+      const uri = tagLine.match(/URI="([^"]+)"/i)?.[1];
+      const abs = uri ? resolveUrlWithBaseParams(uri, originUrl) : undefined;
+      mediaLines.add(
+        abs ? tagLine.replace(/URI="[^"]+"/i, `URI="${abs}"`) : tagLine,
+      );
+    } catch {
+      mediaLines.add(tagLine);
+    }
+  };
   const entries: string[] = [];
   let pendingInf: string | null = null;
   let flattenedAny = false;
 
   for (const line of body.split(/\r?\n/)) {
     const t = line.trim();
-    if (t.startsWith("#EXT-X-MEDIA:") && /TYPE=AUDIO/i.test(t)) {
-      audioLines.add(t);
+    if (t.startsWith("#EXT-X-MEDIA:") && /TYPE=(?:AUDIO|SUBTITLES)/i.test(t)) {
+      addMediaLine(t, baseUrl);
       continue;
     }
     if (t.startsWith("#EXT-X-STREAM-INF:")) {
@@ -183,18 +194,11 @@ export function flattenMasterChain(
       let childInf: string | null = null;
       for (const l2 of child.split(/\r?\n/)) {
         const t2 = l2.trim();
-        if (t2.startsWith("#EXT-X-MEDIA:") && /TYPE=AUDIO/i.test(t2)) {
-          try {
-            const uri2 = t2.match(/URI="([^"]+)"/i)?.[1];
-            const abs2 = uri2
-              ? resolveUrlWithBaseParams(uri2, resolved)
-              : undefined;
-            audioLines.add(
-              abs2 ? t2.replace(/URI="[^"]+"/i, `URI="${abs2}"`) : t2,
-            );
-          } catch {
-            audioLines.add(t2);
-          }
+        if (
+          t2.startsWith("#EXT-X-MEDIA:") &&
+          /TYPE=(?:AUDIO|SUBTITLES)/i.test(t2)
+        ) {
+          addMediaLine(t2, resolved);
           continue;
         }
         if (t2.startsWith("#EXT-X-STREAM-INF:")) {
@@ -221,7 +225,7 @@ export function flattenMasterChain(
   }
 
   if (!flattenedAny || entries.length === 0) return null;
-  for (const a of audioLines) out.push(a);
+  for (const m of mediaLines) out.push(m);
   for (const e of entries) out.push(e);
   return out.join("\n");
 }
