@@ -12,6 +12,7 @@ import {
   flattenMasterChain,
   parseHlsSubtitleRenditions,
 } from "../utils/m3u8";
+import { convertDashMpdToHls, isDashMpdBody } from "../utils/dashToHls";
 import { isSubdlSubtitleUrl } from "../utils/subdl";
 import {
   canonicalizeLanguageCode,
@@ -511,6 +512,18 @@ export class VideoScraperService {
       source,
       ua,
       media,
+    );
+  }
+
+  fetchDashMpdText(
+    mpdUrl: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    return playlistHarvesterService.fetchDashMpdText(
+      mpdUrl,
+      playlistHarvesterService.pickForwardableHeaders(headers),
+      signal,
     );
   }
 
@@ -1348,31 +1361,42 @@ export class VideoScraperService {
           altServer,
         );
         if (altVideoReq && altVideoReq.url !== primaryVideoUrl) {
-          const altMeta = altVideoReq.body
-            ? extractMasterVideoMeta(altVideoReq.body)
-            : {};
-          const altPayload: CachedVideoPayload = {
-            video: {
-              url: altVideoReq.url,
-              format: "m3u8",
-              headers: altVideoReq.headers,
-              body: altVideoReq.body,
-            },
-            extractedAt: Date.now(),
-            ...(identityUrl ? { identityUrl } : {}),
-            ...(altMeta.frameRate ? { frameRate: altMeta.frameRate } : {}),
-          };
-          const altSubCandidates = extractInitialSubCandidates(altVideoReq, true);
-          if (altSubCandidates) {
-            altPayload.subCandidates = altSubCandidates;
-          }
+          const altRawFormat = detectVideoFormat(altVideoReq.url);
+          const { payload: altPayload, frameRate: altInitFps } =
+            this.buildPayloadFromVideoReq(
+              altVideoReq,
+              altRawFormat,
+              pageUrl,
+              identityUrl,
+            );
+          const altDash = await this.prepareDashPayloadIfNeeded(
+            altPayload,
+            altRawFormat,
+            altInitFps,
+            recoverySignal,
+          );
+          const altProbePromise =
+            altDash.effectiveFormat === "m3u8"
+              ? this.probeUpstreamSubtitlesForPayload(
+                  altPayload,
+                  pageUrl,
+                  recoverySignal,
+                )
+              : Promise.resolve();
           const [, altHarvested] = await Promise.all([
-            this.probeUpstreamSubtitlesForPayload(altPayload, pageUrl, recoverySignal),
-            playlistHarvesterService.harvestVariantPlaylists(
-              altPayload,
-              recoverySignal,
-              { probePts: true },
-            ),
+            altProbePromise,
+            altDash.effectiveFormat === "m3u8"
+              ? altDash.dashConverted
+                ? playlistHarvesterService.verifyConvertedDashPlayable(
+                    altPayload,
+                    recoverySignal,
+                  )
+                : playlistHarvesterService.harvestVariantPlaylists(
+                    altPayload,
+                    recoverySignal,
+                    { probePts: true },
+                  )
+              : Promise.resolve(1),
           ]);
           if (altHarvested > 0) {
             onRecoveredPayload(altPayload);
@@ -1383,7 +1407,7 @@ export class VideoScraperService {
               pageUrl,
               probes,
               budget,
-              frameRate: altMeta.frameRate,
+              frameRate: altDash.frameRate,
               signal: recoverySignal,
               skipUpstreamProbe: true,
             });
@@ -1482,6 +1506,78 @@ export class VideoScraperService {
     return { payload, frameRate: masterMeta.frameRate };
   }
 
+  private async prepareDashPayloadIfNeeded(
+    payload: CachedVideoPayload,
+    format: VideoStreamInfo["format"],
+    frameRate: number | undefined,
+    signal?: AbortSignal,
+  ): Promise<{
+    effectiveFormat: VideoStreamInfo["format"];
+    frameRate?: number;
+    dashConverted: boolean;
+  }> {
+    if (format !== "mpd" && !isDashMpdBody(payload.video.body)) {
+      return { effectiveFormat: format, frameRate, dashConverted: false };
+    }
+
+    let mpdXml = isDashMpdBody(payload.video.body)
+      ? payload.video.body!
+      : "";
+    if (!mpdXml) {
+      try {
+        mpdXml = await this.fetchDashMpdText(
+          payload.video.url,
+          payload.video.headers,
+          signal,
+        );
+        payload.video.body = mpdXml;
+      } catch (err) {
+        logger.warn(
+          `Failed to fetch MPD body for ${payload.video.url.slice(0, 120)}: ${err instanceof Error ? err.message : err}`,
+          "VideoScraperService",
+        );
+        payload.video.format = "mpd";
+        return { effectiveFormat: "mpd", frameRate, dashConverted: false };
+      }
+    }
+
+    const converted = convertDashMpdToHls(mpdXml, payload.video.url);
+    if (!converted) {
+      logger.info(
+        `MPD not converted to HLS (DRM/live/SegmentBase); keeping proxied MPD fallback for: ${payload.video.url.slice(0, 120)}`,
+        "VideoScraperService",
+      );
+      payload.video.format = "mpd";
+      return { effectiveFormat: "mpd", frameRate, dashConverted: false };
+    }
+
+    const variantUrls: string[] = [];
+    for (const [variantUrl, mediaBody] of converted.mediaPlaylists) {
+      playlistHarvesterService.cacheVariantBody(variantUrl, mediaBody);
+      variantUrls.push(variantUrl);
+    }
+    payload.variantUrls = variantUrls;
+    payload.video.format = "m3u8";
+    payload.video.body = converted.masterPlaylist;
+    if (converted.durationSec > 0) {
+      payload.duration = converted.durationSec;
+    }
+    payload.firstPts = 0;
+    const resolvedFps = converted.frameRate ?? frameRate;
+    if (resolvedFps) {
+      payload.frameRate = resolvedFps;
+    }
+    logger.info(
+      `Converted Clear-DASH MPD to HLS (${converted.mediaPlaylists.size} rendition(s), dur=${converted.durationSec}s) for: ${payload.video.url.slice(0, 120)}`,
+      "VideoScraperService",
+    );
+    return {
+      effectiveFormat: "m3u8",
+      frameRate: resolvedFps,
+      dashConverted: true,
+    };
+  }
+
   private cacheNotFound(cacheKey: string): never {
     this.videoCache.set(
       cacheKey,
@@ -1533,14 +1629,21 @@ export class VideoScraperService {
       this.cacheNotFound(cacheKey);
     }
 
-    const format = detectVideoFormat(videoReq.url);
+    const rawFormat = detectVideoFormat(videoReq.url);
     const built = this.buildPayloadFromVideoReq(
       videoReq,
-      format,
+      rawFormat,
       url,
       probes.identity ? identityUrl : undefined,
     );
     let payload = built.payload;
+    const dashPrepared = await this.prepareDashPayloadIfNeeded(
+      payload,
+      rawFormat,
+      built.frameRate,
+      signal,
+    );
+    const format = dashPrepared.effectiveFormat;
     const budget = new SubtitleWaitBudget(CONFIG.SUBTITLE_READY_WAIT_MS);
     let prefetchPromise: Promise<void> | null = null;
 
@@ -1552,12 +1655,14 @@ export class VideoScraperService {
           pageUrl: url,
           probes,
           budget,
-          frameRate: built.frameRate,
+          frameRate: dashPrepared.frameRate,
           signal,
         }),
-        playlistHarvesterService.harvestVariantPlaylists(payload, signal, {
-          probePts: true,
-        }),
+        dashPrepared.dashConverted
+          ? playlistHarvesterService.verifyConvertedDashPlayable(payload, signal)
+          : playlistHarvesterService.harvestVariantPlaylists(payload, signal, {
+              probePts: true,
+            }),
       ]);
       prefetchPromise = discoveredPrefetch?.promise ?? null;
       let harvested = initialHarvested;
@@ -1612,7 +1717,7 @@ export class VideoScraperService {
 
     await this.finalizePayloadSubtitles(
       payload,
-      format,
+      payload.video.format,
       url,
       prefetchPromise,
       budget,

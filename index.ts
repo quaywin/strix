@@ -4,11 +4,16 @@ import { CONFIG } from "./src/config";
 import { logger } from "./src/logger";
 import {
   proxyChunkHandler,
+  proxyMpdSegHandler,
   proxySubHandler,
   stripRefererHosts,
 } from "./src/routes/proxy.route";
 import { handleScrapeStream } from "./src/routes/stream.route";
-import { handlePlaylist, handleScrapeVideo } from "./src/routes/video.route";
+import {
+  handlePlaylist,
+  handleProxyMpd,
+  handleScrapeVideo,
+} from "./src/routes/video.route";
 import { scraperService } from "./src/services/scraper.service";
 
 // Re-export route handlers and shared state so existing callers/tests importing from index.ts keep working
@@ -40,6 +45,13 @@ export const app = new Elysia()
   .get("/playlist", ({ query, request }) => handlePlaylist(query, request))
   .get("/playlist/:filename", ({ query, request }) =>
     handlePlaylist(query, request),
+  )
+  .get("/proxy-mpd/:filename", ({ query, request }) =>
+    handleProxyMpd(query, request),
+  )
+  .get("/proxy-mpd", ({ query, request }) => handleProxyMpd(query, request))
+  .get("/proxy-mpd-seg/:meta/*", ({ params, request }) =>
+    proxyMpdSegHandler(params.meta, params["*"], request),
   )
   .get("/proxy-sub/subs.m3u8", ({ query, request }) =>
     proxySubHandler(query, request),

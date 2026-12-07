@@ -28,6 +28,11 @@ import {
 } from "../utils/hlsMedia";
 import { Semaphore } from "../utils/semaphore";
 import { TtlCache } from "../utils/ttlCache";
+import {
+  convertDashMpdToHls,
+  isDashMpdBody,
+  parseDashVariantUrl,
+} from "../utils/dashToHls";
 import { cookieStore } from "./cookieStore.service";
 
 /**
@@ -107,7 +112,7 @@ export class PlaylistHarvesterService {
     signal?: AbortSignal,
     revalidateMs: number = CONFIG.STREAM_REVALIDATE_MS,
   ): Promise<boolean> {
-    if (video.format !== "m3u8") return true;
+    if (video.format !== "m3u8" && video.format !== "mpd") return true;
     if (Date.now() - lastCheckedAt < revalidateMs) return true;
 
     try {
@@ -117,7 +122,7 @@ export class PlaylistHarvesterService {
       });
       if (!res.ok) return false;
       const text = await res.text();
-      return HLS_MARKER_RE.test(text);
+      return HLS_MARKER_RE.test(text) || isDashMpdBody(text);
     } catch {
       return false;
     }
@@ -142,10 +147,39 @@ export class PlaylistHarvesterService {
       if (cookie) headers["cookie"] = cookie;
     }
 
-    const harvested = this.variantBodies.get(playlistUrl);
+    const dashRep = parseDashVariantUrl(playlistUrl);
+    let harvested = this.variantBodies.get(playlistUrl);
+    if (!harvested && dashRep) {
+      const mpdText = await this.fetchDashMpdText(
+        dashRep.baseMpdUrl,
+        headers,
+        signal,
+      );
+      const converted = convertDashMpdToHls(mpdText, dashRep.baseMpdUrl);
+      if (converted) {
+        for (const [repUrl, repBody] of converted.mediaPlaylists) {
+          this.cacheVariantBody(repUrl, repBody);
+        }
+        harvested = converted.mediaPlaylists.get(playlistUrl);
+      }
+      if (!harvested) {
+        throw new Error("Requested DASH representation not found in MPD");
+      }
+    }
     const normalized = harvested
       ? harvested
       : await this.fetchPlaylistText(playlistUrl, headers, signal);
+
+    // Converted Clear-DASH media playlists already contain fully-resolved URLs;
+    // strip the synthetic variant query so same-host <BaseURL> segments don't inherit
+    // `?__strix_dash_rep=...` or wrapper MPD query parameters.
+    const rewriteBaseUrl = dashRep
+      ? (() => {
+          const u = new URL(dashRep.baseMpdUrl);
+          u.search = "";
+          return u.toString();
+        })()
+      : playlistUrl;
 
     const isDisguised = hasDisguisedMediaSegments(normalized);
     const isFmp4 = /#EXT-X-MAP:/i.test(normalized);
@@ -157,12 +191,12 @@ export class PlaylistHarvesterService {
       : isAudioPlaylist
         ? "&media=audio"
         : "";
-    const refererParam = encodeURIComponent(referer || playlistUrl);
+    const refererParam = encodeURIComponent(referer || (dashRep ? dashRep.baseMpdUrl : playlistUrl));
     const originParam = origin ? `&origin=${encodeURIComponent(origin)}` : "";
     const sourceParam = source ? `&source=${encodeURIComponent(source)}` : "";
     const uaParam = ua ? `&ua=${encodeURIComponent(ua)}` : "";
     const unwrapParam = isDisguised ? "&unwrap=1" : "";
-    return rewriteM3u8Playlist(normalized, playlistUrl, {
+    return rewriteM3u8Playlist(normalized, rewriteBaseUrl, {
       proxySegmentUrl: (targetUrl) => {
         if (isNestedMaster) {
           return `${requestOrigin}/playlist?url=${encodeURIComponent(targetUrl)}&referer=${refererParam}${originParam}${sourceParam}${uaParam}${mediaParam}`;
@@ -180,14 +214,49 @@ export class PlaylistHarvesterService {
     });
   }
 
+  fetchDashMpdText(
+    mpdUrl: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+    maxAttempts: number = 3,
+  ): Promise<string> {
+    return this.fetchValidatedText(
+      mpdUrl,
+      headers,
+      isDashMpdBody,
+      "Upstream DASH response is not a valid MPD manifest",
+      signal,
+      maxAttempts,
+    );
+  }
+
   private async fetchPlaylistText(
     playlistUrl: string,
     headers: Record<string, string>,
     signal?: AbortSignal,
     maxAttempts: number = 3,
   ): Promise<string> {
+    const text = await this.fetchValidatedText(
+      playlistUrl,
+      headers,
+      (body) => HLS_MARKER_RE.test(body),
+      "Upstream playlist response is not an m3u8 document",
+      signal,
+      maxAttempts,
+    );
+    return text.includes("#EXTM3U") ? text : `#EXTM3U\n${text}`;
+  }
+
+  private async fetchValidatedText(
+    playlistUrl: string,
+    headers: Record<string, string>,
+    isValidBody: (text: string) => boolean,
+    invalidBodyError: string,
+    signal?: AbortSignal,
+    maxAttempts: number = 3,
+  ): Promise<string> {
     if (this.failedPlaylistCache.get(playlistUrl)) {
-      throw new Error("Upstream playlist response is not an m3u8 document (cached failure)");
+      throw new Error(`${invalidBodyError} (cached failure)`);
     }
     const BACKOFF_MS = [1000, 2500];
     let lastError: unknown;
@@ -232,10 +301,10 @@ export class PlaylistHarvesterService {
           );
         }
         const text = await res.text();
-        if (!HLS_MARKER_RE.test(text)) {
-          throw new Error("Upstream playlist response is not an m3u8 document");
+        if (!isValidBody(text)) {
+          throw new Error(invalidBodyError);
         }
-        return text.includes("#EXTM3U") ? text : `#EXTM3U\n${text}`;
+        return text;
       } catch (e) {
         if (signal?.aborted) {
           throw e;
@@ -758,6 +827,63 @@ export class PlaylistHarvesterService {
       "PlaylistHarvester",
     );
     return okCount;
+  }
+
+  /**
+   * Probes the initial segment / `#EXT-X-MAP` of converted Clear-DASH video variants
+   * so dead/403 DASH servers trigger fallback recovery just like harvested HLS streams.
+   */
+  async verifyConvertedDashPlayable(
+    payload: HarvestableVideoPayload,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    const variantUrls = payload.variantUrls || [];
+    const videoVariants = variantUrls.filter((u) => /__strix_dash_rep=video-/i.test(u));
+    const candidates = (videoVariants.length > 0 ? videoVariants : variantUrls).slice(0, 2);
+    if (candidates.length === 0) return 0;
+
+    const headers = this.pickForwardableHeaders(payload.video.headers);
+    const budgetSignal = withTimeoutSignal(10_000, signal);
+    let playableCount = 0;
+
+    for (const variantUrl of candidates) {
+      if (signal?.aborted) break;
+      const body = this.variantBodies.get(variantUrl);
+      if (!body) continue;
+      const dashRep = parseDashVariantUrl(variantUrl);
+      const cleanBase = dashRep
+        ? (() => {
+            const u = new URL(dashRep.baseMpdUrl);
+            u.search = "";
+            return u.toString();
+          })()
+        : variantUrl;
+      const segUrl = extractFirstSegmentUrl(body, cleanBase);
+      if (!segUrl) {
+        playableCount++;
+        continue;
+      }
+      const ok = await this.probeSegmentPlayable(segUrl, headers, budgetSignal);
+      if (signal?.aborted) break;
+      if (ok) {
+        playableCount++;
+      } else {
+        logger.warn(
+          `Converted DASH variant segment check failed (unplayable upstream): ${segUrl.slice(0, 100)}`,
+          "PlaylistHarvester",
+        );
+        if (!payload.unplayableVariantUrls) {
+          payload.unplayableVariantUrls = new Set();
+        }
+        payload.unplayableVariantUrls.add(variantUrl);
+      }
+    }
+
+    if (playableCount === 0) {
+      this.deleteVariantBodies(payload.variantUrls);
+      return 0;
+    }
+    return variantUrls.length || playableCount;
   }
 }
 

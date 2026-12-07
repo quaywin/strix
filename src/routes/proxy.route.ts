@@ -10,7 +10,9 @@ import {
   stripRefererHosts,
   UnwrappedChunkCache,
 } from "../services/proxy.service";
+import { decodeDashProxyMeta } from "../utils/dashToHls";
 import { getRequestOrigin } from "../utils/http";
+import { resolveUrlWithBaseParams } from "../utils/m3u8";
 import { rejectInvalidUrl } from "./helpers";
 
 export {
@@ -273,4 +275,42 @@ export const proxyChunkHandler = async (
       headers: { "Content-Type": "application/json" },
     });
   }
+};
+
+export const proxyMpdSegHandler = async (
+  metaToken: string,
+  subPath: string,
+  request: Request,
+): Promise<Response> => {
+  const meta = decodeDashProxyMeta(metaToken);
+  if (!meta) {
+    return new Response(JSON.stringify({ error: "Invalid DASH proxy token" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  const invalidBase = rejectInvalidUrl(meta.b);
+  if (invalidBase) return invalidBase;
+
+  let targetUrl: string;
+  try {
+    const search = new URL(request.url).search;
+    targetUrl = resolveUrlWithBaseParams(`${subPath || ""}${search}`, meta.b);
+  } catch {
+    return new Response(JSON.stringify({ error: "Invalid DASH segment path" }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  return proxyChunkHandler(
+    {
+      url: targetUrl,
+      referer: meta.r,
+      origin: meta.o,
+      source: meta.s,
+      ua: meta.u,
+    },
+    request,
+  );
 };
