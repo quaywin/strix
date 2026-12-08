@@ -9,12 +9,12 @@ import { canonicalizeLanguageCode, parseCueTimingLine } from "./subtitles";
 
 const LLM_SUB_BASE = "https://generativelanguage.googleapis.com/strix-sub";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const OPENING_BATCH_TARGET = 45;
-const OPENING_BATCH_MIN = 30;
-const OPENING_BATCH_MAX = 60;
-const REGULAR_BATCH_TARGET = 150;
-const REGULAR_BATCH_MIN = 115;
-const REGULAR_BATCH_MAX = 175;
+const OPENING_BATCH_TARGET = 26;
+const OPENING_BATCH_MIN = 20;
+const OPENING_BATCH_MAX = 36;
+const REGULAR_BATCH_TARGET = 120;
+const REGULAR_BATCH_MIN = 95;
+const REGULAR_BATCH_MAX = 145;
 const RECOVERY_BATCH_SIZE = 45;
 const BATCH_CONCURRENCY = 2;
 const SCENE_CHUNKING_GAP_SEC = 2.5;
@@ -73,6 +73,7 @@ interface InFlightLlmJob {
   firstBatchReady: Promise<void>;
   isFirstBatchSettled: () => boolean;
   hasRangeCoverage: (startSec: number, endSec?: number) => boolean;
+  prioritizeRange: (startSec: number, endSec?: number) => void;
   subscribeBatchDone: (cb: () => void) => () => void;
   getProgressiveSnapshot: () => {
     vtt: string;
@@ -339,9 +340,19 @@ export function splitIntoSceneBatches(
       break;
     }
 
-    const minEnd = pos + minSize;
+    let minEnd = pos + minSize;
     const maxEnd = Math.min(translatableIndices.length - 1, pos + maxSize);
-    const targetEnd = pos + targetSize;
+    if (isOpening) {
+      let endOfFirstMin = minEnd;
+      while (
+        endOfFirstMin < maxEnd &&
+        cues[translatableIndices[endOfFirstMin]!]!.startSec <= 60
+      ) {
+        endOfFirstMin++;
+      }
+      minEnd = Math.min(maxEnd, Math.max(minEnd, endOfFirstMin));
+    }
+    const targetEnd = Math.max(minEnd, Math.min(maxEnd, pos + targetSize));
 
     let bestEnd = targetEnd;
     let bestScore = -Infinity;
@@ -479,6 +490,7 @@ async function buildGlobalGlossary(opts: {
   mediaHint?: string;
   layout: ParsedVttLayout;
   translatableIndices: number[];
+  startKeyOffset?: number;
   signal: AbortSignal;
 }): Promise<string | null> {
   if (opts.keys.length === 0 || opts.signal.aborted) return null;
@@ -510,7 +522,7 @@ async function buildGlobalGlossary(opts: {
     new Set([opts.model, opts.fallbackModel].filter(Boolean)),
   );
   for (const model of modelsToTry) {
-    let localKeyIdx = activeKeyIdx % opts.keys.length;
+    let localKeyIdx = (activeKeyIdx + (opts.startKeyOffset ?? 0)) % opts.keys.length;
     for (let kAttempt = 0; kAttempt < opts.keys.length; kAttempt++) {
       if (opts.signal.aborted) return null;
       const usedIdx = localKeyIdx;
@@ -824,11 +836,52 @@ export async function translateVttWithGemini(
         : undefined;
 
     const batches = splitIntoSceneBatches(layout.cues, translatableIndices);
+    const batchBounds = batches.map((cueIdxList) => {
+      let minStart = Infinity;
+      let maxEnd = 0;
+      for (const idx of cueIdxList) {
+        const c = layout.cues[idx]!;
+        if (c.startSec < minStart) minStart = c.startSec;
+        if (c.endSec > maxEnd) maxEnd = c.endSec;
+      }
+      return { startSec: minStart, endSec: maxEnd };
+    });
 
     const translated: Array<string | undefined> = new Array(layout.cues.length);
     let translatedCount = 0;
     let firstBatchSucceeded = false;
     let firstBatchSettled = false;
+
+    const startedBatches = new Set<number>([0]);
+    const priorityQueue: number[] = [];
+
+    const prioritizeRange = (startSec: number, endSec?: number): void => {
+      let firstMatched = -1;
+      for (let bIdx = 1; bIdx < batches.length; bIdx++) {
+        const bound = batchBounds[bIdx]!;
+        if (
+          bound.endSec >= startSec &&
+          (endSec === undefined || bound.startSec <= endSec)
+        ) {
+          if (firstMatched === -1) firstMatched = bIdx;
+          if (!startedBatches.has(bIdx) && !priorityQueue.includes(bIdx)) {
+            priorityQueue.push(bIdx);
+          }
+        }
+      }
+      // Pre-arm the immediately following batch so playback continues smoothly after seeking.
+      if (
+        firstMatched > 0 &&
+        firstMatched + 1 < batches.length &&
+        !startedBatches.has(firstMatched + 1) &&
+        !priorityQueue.includes(firstMatched + 1)
+      ) {
+        priorityQueue.push(firstMatched + 1);
+      }
+    };
+    if (opts.segmentRange) {
+      prioritizeRange(opts.segmentRange.startSec, opts.segmentRange.endSec);
+    }
 
     const batchListeners = new Set<() => void>();
     const notifyBatchDone = () => {
@@ -845,7 +898,7 @@ export async function translateVttWithGemini(
     });
 
     const bgController = new AbortController();
-    const sem = new Semaphore(BATCH_CONCURRENCY);
+    const batchConcurrency = keys.length >= 2 ? 3 : BATCH_CONCURRENCY;
 
     const buildBatchContext = (cueIdxList: number[]) => {
       const payload: Record<string, string> = {};
@@ -900,6 +953,7 @@ export async function translateVttWithGemini(
           }
         }
         if (added > 0) {
+          firstBatchSucceeded = true;
           notifyBatchDone();
         }
       }
@@ -925,9 +979,15 @@ export async function translateVttWithGemini(
     } | null> => {
       try {
         const startMs = Date.now();
-        // Phase 1: Run Batch 0 (~45 opening cues) in parallel with 1-pass global glossary
-        // so opening subtitles arrive fast while glossary informs all subsequent scene chunks.
+        // Phase 1: Run Batch 0 (~26 opening cues) in parallel with 1-pass global glossary
+        // (and any cold mid-episode seek batch if requested right at start).
         const openingBatch = batches[0]!;
+        const initialSeekBatchIdx =
+          priorityQueue.length > 0 ? priorityQueue.shift()! : -1;
+        if (initialSeekBatchIdx > 0) {
+          startedBatches.add(initialSeekBatchIdx);
+        }
+
         const glossaryPromise =
           translatableIndices.length >= GLOSSARY_MIN_CUES
             ? buildGlobalGlossary({
@@ -938,19 +998,46 @@ export async function translateVttWithGemini(
                 mediaHint: opts.mediaHint,
                 layout,
                 translatableIndices,
+                startKeyOffset: keys.length > 1 ? 1 : 0,
                 signal: bgController.signal,
               }).catch(() => null)
             : Promise.resolve(null);
 
-        const [, glossaryNote] = await Promise.all([
-          runSingleBatch(openingBatch, [], null).then(() => {
+        const openingTask = runSingleBatch(openingBatch, [], null).then(
+          async () => {
+            const openingMissed = openingBatch.filter(
+              (idx) => translated[idx] === undefined,
+            );
+            if (openingMissed.length > 0 && openingMissed.length < openingBatch.length) {
+              await runSingleBatch(openingMissed, [], null);
+            }
             if (translatedCount > 0) {
               firstBatchSucceeded = true;
             }
             firstBatchSettled = true;
             resolveFirstBatch();
             notifyBatchDone();
-          }),
+          },
+        );
+
+        const initialSeekTask =
+          initialSeekBatchIdx > 0
+            ? runSingleBatch(batches[initialSeekBatchIdx]!, [], null).then(
+                async () => {
+                  const seekBatch = batches[initialSeekBatchIdx]!;
+                  const seekMissed = seekBatch.filter(
+                    (idx) => translated[idx] === undefined,
+                  );
+                  if (seekMissed.length > 0 && seekMissed.length < seekBatch.length) {
+                    await runSingleBatch(seekMissed, [], null);
+                  }
+                },
+              )
+            : Promise.resolve();
+
+        const [, , glossaryNote] = await Promise.all([
+          openingTask,
+          initialSeekTask,
           glossaryPromise,
         ]);
 
@@ -963,16 +1050,37 @@ export async function translateVttWithGemini(
           }
         }
 
-        // Phase 2: Translate remaining scene chunks (~150 cues each) with glossary + anchor.
+        // Phase 2: Dynamic priority queue (sought mid-episode segments jump ahead of FIFO order).
         if (batches.length > 1) {
+          const nextPendingBatchIdx = (): number | null => {
+            while (priorityQueue.length > 0) {
+              const candidate = priorityQueue.shift()!;
+              if (candidate > 0 && !startedBatches.has(candidate)) {
+                startedBatches.add(candidate);
+                return candidate;
+              }
+            }
+            for (let b = 1; b < batches.length; b++) {
+              if (!startedBatches.has(b)) {
+                startedBatches.add(b);
+                return b;
+              }
+            }
+            return null;
+          };
+          const workerCount = Math.min(batchConcurrency, batches.length - 1);
           await Promise.all(
-            batches
-              .slice(1)
-              .map((cueIdxList) =>
-                sem.run(() =>
-                  runSingleBatch(cueIdxList, anchorExamples, glossaryNote),
-                ),
-              ),
+            Array.from({ length: workerCount }, async () => {
+              while (!bgController.signal.aborted) {
+                const nextIdx = nextPendingBatchIdx();
+                if (nextIdx === null) break;
+                await runSingleBatch(
+                  batches[nextIdx]!,
+                  anchorExamples,
+                  glossaryNote,
+                );
+              }
+            }),
           );
         }
 
@@ -1040,6 +1148,7 @@ export async function translateVttWithGemini(
       firstBatchReady,
       isFirstBatchSettled: () => firstBatchSettled,
       hasRangeCoverage,
+      prioritizeRange,
       subscribeBatchDone: (cb) => {
         batchListeners.add(cb);
         return () => batchListeners.delete(cb);
@@ -1068,6 +1177,9 @@ export async function translateVttWithGemini(
   if (opts.signal?.aborted) return null;
 
   const segRange = opts.segmentRange;
+  if (segRange) {
+    job.prioritizeRange(segRange.startSec, segRange.endSec);
+  }
   const isJoiningActiveJob = !createdNewJob && job.isFirstBatchSettled();
   if (isJoiningActiveJob) {
     const rangeReadyNow =
@@ -1113,7 +1225,11 @@ export async function translateVttWithGemini(
     }
   }
 
-  const waitMs = opts.waitBudgetMs ?? TIMEOUTS.SUBTITLE.LLM_WAIT_MS;
+  const waitMs =
+    opts.waitBudgetMs ??
+    (segRange
+      ? Math.max(TIMEOUTS.SUBTITLE.LLM_WAIT_MS, TIMEOUTS.SUBTITLE.LLM_SEGMENT_WAIT_MS)
+      : TIMEOUTS.SUBTITLE.LLM_WAIT_MS);
   const waiterSignal = withTimeoutSignal(waitMs, opts.signal);
 
   const raceResult = await new Promise<"full" | "wait_ended">((resolve) => {

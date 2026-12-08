@@ -981,7 +981,9 @@ export class SubtitleStore {
         bestVtt = vtt;
         bestScore = q.score;
         bestQuality = q;
-        this.qualityCache.set(url, q, CONFIG.SUBTITLE_CACHE_TTL_MS);
+        if (!this.partialLlmUrls.get(url)) {
+          this.qualityCache.set(url, q, CONFIG.SUBTITLE_CACHE_TTL_MS);
+        }
       }
       return q;
     };

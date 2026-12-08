@@ -6302,9 +6302,9 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
   });
 
   it("aligns batches to scene pauses, injects 1-pass global glossary, rotates 429 keys, inherits AI track sync, and guards quiet seg-0", async () => {
-    // 1) Scene-boundary chunking breaks right at a >=2.5s scene silence around cue #40
+    // 1) Scene-boundary chunking breaks right at a >=2.5s scene silence around cue #25
     const mockCues = Array.from({ length: 240 }, (_, i) => {
-      const start = i < 40 ? i * 2 : 100 + (i - 40) * 2; // +20s silence gap between cue 39 and cue 40
+      const start = i < 25 ? i * 2 : 80 + (i - 25) * 2; // +30s silence gap between cue 24 and cue 25
       return {
         startSec: start,
         endSec: start + 1.5,
@@ -6312,14 +6312,14 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
         textEndLine: i + 1,
         rawText: `Line ${i}`,
         modelText: `Line ${i}`,
-        plainText: i === 39 ? "End scene." : `Line ${i}.`,
+        plainText: i === 24 ? "End scene." : `Line ${i}.`,
         skip: false,
       };
     });
     const idxAll = mockCues.map((_, i) => i);
     const sceneBatches = splitIntoSceneBatches(mockCues, idxAll);
-    expect(sceneBatches[0]!.length).toBe(40);
-    // Remaining 200 cues (> max 175) splits cleanly into ~150 + ~50 = 3 batches total.
+    expect(sceneBatches[0]!.length).toBe(25);
+    // Remaining 215 cues (> max 145) splits cleanly into ~120 + ~95 = 3 batches total.
     expect(sceneBatches.length).toBe(3);
 
     // 2) Global glossary + multi-key 429 rotation
@@ -6558,7 +6558,7 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
 
           if (prompt.includes("sổ tay ngắn gọn")) {
             glossaryModelsTried.push(`${model}:${usedKey}`);
-            if (usedKey === "bad-429-key") {
+            if (usedKey.startsWith("bad-429")) {
               return new Response(JSON.stringify({ error: { code: 429 } }), {
                 status: 429,
                 headers: { "Content-Type": "application/json" },
@@ -6586,7 +6586,7 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
             );
           }
 
-          if (usedKey === "bad-429-key") {
+          if (usedKey.startsWith("bad-429")) {
             return new Response(JSON.stringify({ error: { code: 429 } }), {
               status: 429,
               headers: { "Content-Type": "application/json" },
@@ -6645,7 +6645,7 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
         resolveFullReady = r;
       });
       const pSeg0 = translateVttWithGemini(vtt90Segmented, {
-        apiKey: "bad-429-key,good-backup-key",
+        apiKey: "bad-429-first,bad-429-key,good-backup-key",
         cacheDir: tmpDir,
         targetLang: "vi",
         waitBudgetMs: 8_000,
@@ -6655,7 +6655,7 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
       // Give job microtask a tick to create inFlightJobs, then join with seg-2 [120..184]
       await new Promise((r) => setTimeout(r, 40));
       const pSeg2 = translateVttWithGemini(vtt90Segmented, {
-        apiKey: "bad-429-key,good-backup-key",
+        apiKey: "bad-429-first,bad-429-key,good-backup-key",
         cacheDir: tmpDir,
         targetLang: "vi",
         waitBudgetMs: 2_500,
@@ -6864,6 +6864,91 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
       scraperService.invalidateCache(pageUrl);
       clearTmdbMediaHintCache();
       srv.stop(true);
+    }
+  });
+
+  it("prioritizes mid-episode seeks immediately in Phase 1 and Phase 2 queue", async () => {
+    clearTmdbMediaHintCache();
+    const realFetch = globalThis.fetch;
+
+    const makeFmt = (sec: number) => {
+      const whole = Math.floor(sec);
+      const ms = Math.round((sec - whole) * 1000);
+      const h = String(Math.floor(whole / 3600)).padStart(2, "0");
+      const m = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
+      const ss = String(whole % 60).padStart(2, "0");
+      return `${h}:${m}:${ss}.${String(ms).padStart(3, "0")}`;
+    };
+
+    // 450 cues (~900s = 15 min) => ~4-5 scene batches
+    const vttLong =
+      "WEBVTT\n\n" +
+      Array.from({ length: 450 }, (_, i) => {
+        const s = i * 2;
+        return `${makeFmt(s)} --> ${makeFmt(s + 1.5)}\nLong dialogue cue ${i + 1}`;
+      }).join("\n\n") +
+      "\n";
+
+    const batchOrder: number[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const prompt = body.contents?.[0]?.parts?.[0]?.text || "";
+        if (prompt.includes("sổ tay ngắn gọn")) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ tone: "Hành động", characters: [], terms: [] }) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const jsonStart = prompt.indexOf("{");
+        const inputMap = JSON.parse(prompt.slice(jsonStart)) as Record<string, string>;
+        const firstIdx = Math.min(...Object.keys(inputMap).map(Number));
+        batchOrder.push(firstIdx);
+        await new Promise((r) => setTimeout(r, 80));
+        const outMap: Record<string, string> = {};
+        for (const k of Object.keys(inputMap)) {
+          outMap[k] = `Phụ đề giữa tập số ${Number(k) + 1}`;
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(outMap) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      // 1) Cold seek straight to ~13m (780..840s -> cue indices 390..420) executes in Phase 1 immediately
+      let resolveColdSeekFull!: () => void;
+      const coldSeekDone = new Promise<void>((r) => {
+        resolveColdSeekFull = r;
+      });
+      const resMid = await translateVttWithGemini(vttLong, {
+        apiKey: "seek-key-1",
+        cacheDir: "",
+        targetLang: "vi",
+        waitBudgetMs: 12_000,
+        segmentRange: { startSec: 780, endSec: 840 },
+        onFullReady: () => resolveColdSeekFull(),
+      });
+      expect(resMid).not.toBeNull();
+      expect(resMid!.segmentComplete).toBe(true);
+      expect(resMid!.vtt).toContain("Phụ đề giữa tập số 400");
+      // The very first 2 batches started at t=0 must be Batch 0 (idx 0) and the mid-episode seek batch (>250),
+      // jumping straight over earlier Phase 2 batches (~31..250)!
+      expect(batchOrder.slice(0, 2).some((idx) => idx >= 250)).toBe(true);
+      await coldSeekDone;
+    } finally {
+      globalThis.fetch = realFetch;
+      clearTmdbMediaHintCache();
     }
   });
 });
