@@ -61,6 +61,7 @@ export class SubtitleService {
     candidates: RawSubtitleCandidate[] = [],
   ): void {
     if (!pageUrl) return;
+    this.store.registerPageDuration(pageUrl, ctx.duration);
     this.calibrationContexts.set(pageUrl, { ctx, candidates: [...candidates] });
   }
 
@@ -116,6 +117,7 @@ export class SubtitleService {
     referer?: string,
     explicitLang?: string,
     signal?: AbortSignal,
+    maxWaitMsOverride?: number,
   ): Promise<void> {
     if (
       !CONFIG.SUBTITLE_AUTO_SYNC ||
@@ -150,7 +152,7 @@ export class SubtitleService {
       new Set([url]),
     );
 
-    await this.sync.waitForCalibration(url, signal, referer);
+    await this.sync.waitForCalibration(url, signal, referer, maxWaitMsOverride);
   }
 
   async getSubtitle(
@@ -161,15 +163,21 @@ export class SubtitleService {
     explicitLang?: string,
     allowProviderFallback: boolean = true,
   ): Promise<string> {
+    const calStartMs = Date.now();
     const cached = this.store.subCache.get(url);
-    if (cached) {
+    if (cached && !(allowProviderFallback && this.store.hasPendingQualityUpgrade(url))) {
       await this.sync.waitForCalibration(url, signal, referer);
       if (allowProviderFallback) {
+        const remainingWaitMs = Math.max(
+          0,
+          CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS - (Date.now() - calStartMs),
+        );
         await this.ensureRescuedTrackCalibrated(
           url,
           referer,
           explicitLang,
           signal,
+          remainingWaitMs,
         );
       }
       const latestVtt = this.store.subCache.get(url) ?? cached;
@@ -188,11 +196,16 @@ export class SubtitleService {
       this.sync.waitForCalibration(url, signal, referer),
     ]);
     if (allowProviderFallback) {
+      const remainingWaitMs = Math.max(
+        0,
+        CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS - (Date.now() - calStartMs),
+      );
       await this.ensureRescuedTrackCalibrated(
         url,
         referer,
         explicitLang,
         signal,
+        remainingWaitMs,
       );
     }
     const latestVtt = this.store.subCache.get(url) ?? rawVtt;

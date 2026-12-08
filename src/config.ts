@@ -147,10 +147,10 @@ export const CONFIG = {
     0,
   ),
   // Max time (ms) /proxy-sub waits for in-flight subtitle calibration / Audio-VAD
-  // before serving an uncalibrated track.
+  // before serving an uncalibrated track (bounded so players don't time out sub requests).
   SUBTITLE_PROXY_CALIBRATION_WAIT_MS: parseNonNegativeInt(
     process.env.SUBTITLE_PROXY_CALIBRATION_WAIT_MS,
-    20000,
+    7500,
   ),
   // Grace period (ms) to keep an in-flight VOD scrape alive after the last
   // caller disconnects so fast player retries/engine fallbacks coalesce onto it.
@@ -187,7 +187,7 @@ export const CONFIG = {
 export const TIMEOUTS = {
   SCRAPER: {
     RESPONSE_BODY_MS: 3_000,
-    SUBTITLE_GRACE_MS: 1_200,
+    SUBTITLE_GRACE_MS: 2_200,
     SUBTITLE_SETTLE_MS: 350,
     DIRECT_FALLBACK_STAGE_MS: 3_000,
     VARIANT_FALLBACK_STAGE_MS: 5_000,
@@ -217,6 +217,7 @@ export const TIMEOUTS = {
     UPSTREAM_RENDITION_MS: 3_000,
     UPSTREAM_FIRST_SEG_MS: 2_500,
     CALIBRATION_WAIT_CAP_MS: 2_500,
+    QUALITY_UPGRADE_BUDGET_MS: 4_000,
   },
   AUDIO_VAD: {
     MODEL_DOWNLOAD_MS: 15_000,

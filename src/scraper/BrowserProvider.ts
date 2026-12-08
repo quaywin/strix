@@ -86,6 +86,40 @@ const STEALTH_INIT_SCRIPT = `
       }),
     });
   } catch (e) {}
+
+  // Bridge JWPlayer state/tracks from Main World to Patchright's isolated evaluation world via DOM dataset
+  (() => {
+    let exported = false;
+    const poll = () => {
+      try {
+        if (typeof window.jwplayer !== 'function') return;
+        const jw = window.jwplayer('player') || window.jwplayer('jwplayer') || window.jwplayer();
+        if (!jw) return;
+        if (typeof jw.play === 'function') {
+          const st = typeof jw.getState === 'function' ? jw.getState() : '';
+          if (st !== 'playing' && st !== 'buffering') jw.play();
+        }
+        if (!exported) {
+          const list = [];
+          const item = typeof jw.getPlaylistItem === 'function' ? jw.getPlaylistItem() : null;
+          if (item && Array.isArray(item.tracks)) list.push(...item.tracks);
+          if (typeof jw.getCaptionsList === 'function') {
+            const caps = jw.getCaptionsList();
+            if (Array.isArray(caps)) list.push(...caps);
+          }
+          if (list.length > 0 && document.documentElement) {
+            document.documentElement.dataset.strixJwTracks = JSON.stringify(list);
+            exported = true;
+          }
+        }
+      } catch (e) {}
+    };
+    const timer = setInterval(() => {
+      poll();
+      if (exported) clearInterval(timer);
+    }, 300);
+    setTimeout(() => clearInterval(timer), 25000);
+  })();
 `;
 
 export class PlaywrightBrowserProvider {

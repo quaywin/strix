@@ -10,6 +10,7 @@ export interface RequestData {
   resource_type: string;
   post_data: string | null;
   body?: string;
+  frameUrl?: string;
   hasServerMenu?: boolean;
   subtitles?: Array<{
     url: string;
@@ -924,6 +925,27 @@ export class ScraperEngine {
 
       let subtitleGraceScheduled = false;
       let subtitleSettleScheduled = false;
+      let idleSubGraceTimer: ReturnType<typeof setTimeout> | null = null;
+      let observedFrameUrl = "";
+      const pendingMetaRequests = new Set<Request>();
+
+      const isTrackableMetaRequest = (req: Request): boolean => {
+        const rType = req.resourceType();
+        if (rType !== "xhr" && rType !== "fetch") return false;
+        const lower = req.url().toLowerCase();
+        if (
+          /\.(ts|m4s|mp4|mkv|webm|m3u8|mpd|png|jpe?g|gif|webp|ico|svg|woff2?|ttf|eot|css|js)($|\?)/i.test(
+            lower,
+          ) ||
+          AD_TRACKER_REGEX.test(lower) ||
+          /\/(?:ping|beacon|analytics|metrics|telemetry|collect|gtag|ga4|events?)(?:[/?#]|$)/i.test(
+            lower,
+          )
+        ) {
+          return false;
+        }
+        return true;
+      };
 
       const finishVideoCapture = (s: ScrapeSession): void => {
         if (s.isDone()) return;
@@ -933,24 +955,59 @@ export class ScraperEngine {
         }
         if (subtitleGraceScheduled) return;
         subtitleGraceScheduled = true;
-        // Wait briefly when no subtitles have been captured yet so late subtitle
-        // XHRs or DOM <track> mounts right after manifest load aren't aborted.
+        // Event-driven grace ceiling: when metadata/caption XHRs are still in flight, allow
+        // up to 5.5s for them to finish instead of cutting off slow servers prematurely.
+        const graceMs =
+          pendingMetaRequests.size > 0
+            ? Math.max(TIMEOUTS.SCRAPER.SUBTITLE_GRACE_MS, 5_500)
+            : TIMEOUTS.SCRAPER.SUBTITLE_GRACE_MS;
         s.trackedTimeout(() => {
           if (!s.isDone()) {
             s.markDone();
           }
-        }, TIMEOUTS.SCRAPER.SUBTITLE_GRACE_MS);
+        }, graceMs);
+        if (pendingMetaRequests.size === 0) {
+          scheduleIdleSubtitleFinish(s);
+        }
       };
 
       const notifySubtitleCaptured = (s: ScrapeSession): void => {
         if (subtitleGraceScheduled && !subtitleSettleScheduled && !s.isDone()) {
           subtitleSettleScheduled = true;
+          if (idleSubGraceTimer) {
+            clearTimeout(idleSubGraceTimer);
+            idleSubGraceTimer = null;
+          }
           s.trackedTimeout(() => {
             if (!s.isDone()) {
               s.markDone();
             }
           }, TIMEOUTS.SCRAPER.SUBTITLE_SETTLE_MS);
         }
+      };
+
+      const scheduleIdleSubtitleFinish = (s: ScrapeSession): void => {
+        if (
+          !subtitleGraceScheduled ||
+          subtitleSettleScheduled ||
+          idleSubGraceTimer !== null ||
+          pendingMetaRequests.size > 0 ||
+          s.isDone()
+        ) {
+          return;
+        }
+        // Give JS players ~1s (two processFrame ticks) after all XHRs settle to mount
+        // DOM <track> / jwplayer tracks or kick off follow-up subtitle fetches.
+        idleSubGraceTimer = s.trackedTimeout(() => {
+          idleSubGraceTimer = null;
+          if (
+            !s.isDone() &&
+            !subtitleSettleScheduled &&
+            pendingMetaRequests.size === 0
+          ) {
+            s.markDone();
+          }
+        }, Math.min(TIMEOUTS.SCRAPER.SUBTITLE_GRACE_MS, 1_000));
       };
 
       const serverKeywords = preferredServer
@@ -996,6 +1053,23 @@ export class ScraperEngine {
             ),
           registerHandlers: async (s) => {
             sessionStartedAt = Date.now();
+            s.page.on("request", (req: Request) => {
+              if (isTrackableMetaRequest(req)) {
+                pendingMetaRequests.add(req);
+                if (idleSubGraceTimer) {
+                  clearTimeout(idleSubGraceTimer);
+                  idleSubGraceTimer = null;
+                }
+              }
+            });
+            const onMetaReqSettled = (req: Request) => {
+              if (pendingMetaRequests.delete(req)) {
+                scheduleIdleSubtitleFinish(s);
+              }
+            };
+            s.page.on("requestfinished", onMetaReqSettled);
+            s.page.on("requestfailed", onMetaReqSettled);
+
             await s.page.route("**/*", (route) => {
               const req = route.request();
               const type = req.resourceType();
@@ -1351,6 +1425,85 @@ export class ScraperEngine {
                     })
                     .filter((x): x is NonNullable<typeof x> => x !== null);
 
+                  const seenTrackUrls = new Set(tracks.map((t) => t.url));
+                  const pushJsTrack = (
+                    rawFile: unknown,
+                    label?: unknown,
+                    kind?: unknown,
+                    lang?: unknown,
+                    isDef?: unknown,
+                  ) => {
+                    const f = typeof rawFile === "string" ? rawFile.trim() : "";
+                    if (!f || !f.startsWith("http") || seenTrackUrls.has(f)) return;
+                    const k = typeof kind === "string" ? kind.toLowerCase() : "captions";
+                    if (k && k !== "captions" && k !== "subtitles") return;
+                    seenTrackUrls.add(f);
+                    tracks.push({
+                      url: f,
+                      label:
+                        typeof label === "string" ? label.trim() || undefined : undefined,
+                      language:
+                        typeof lang === "string" ? lang.trim() || undefined : undefined,
+                      isDefault: Boolean(isDef),
+                    });
+                  };
+                  try {
+                    const ds = document.documentElement?.dataset?.strixJwTracks;
+                    if (ds) {
+                      const parsed = JSON.parse(ds);
+                      if (Array.isArray(parsed)) {
+                        for (const tr of parsed) {
+                          pushJsTrack(
+                            tr?.file || tr?.src || tr?.id,
+                            tr?.label,
+                            tr?.kind,
+                            tr?.language || tr?.srclang,
+                            tr?.default,
+                          );
+                        }
+                      }
+                    }
+                  } catch (_) {}
+                  try {
+                    const win = window as any;
+                    if (typeof win.jwplayer === "function") {
+                      const jw =
+                        win.jwplayer("player") ||
+                        win.jwplayer("jwplayer") ||
+                        win.jwplayer();
+                      const item =
+                        typeof jw?.getPlaylistItem === "function"
+                          ? jw.getPlaylistItem()
+                          : null;
+                      if (Array.isArray(item?.tracks)) {
+                        for (const tr of item.tracks) {
+                          pushJsTrack(
+                            tr?.file || tr?.src,
+                            tr?.label,
+                            tr?.kind,
+                            tr?.language || tr?.srclang,
+                            tr?.default,
+                          );
+                        }
+                      }
+                      const captions =
+                        typeof jw?.getCaptionsList === "function"
+                          ? jw.getCaptionsList()
+                          : null;
+                      if (Array.isArray(captions)) {
+                        for (const cap of captions) {
+                          pushJsTrack(
+                            cap?.file || cap?.id,
+                            cap?.label,
+                            "captions",
+                            cap?.language,
+                            cap?.default,
+                          );
+                        }
+                      }
+                    }
+                  } catch (_) {}
+
                   const videoEl = document.querySelector("video");
                   const src = videoEl?.currentSrc || videoEl?.src || "";
                   const videoSrc =
@@ -1372,6 +1525,16 @@ export class ScraperEngine {
               .catch(() => null);
 
             if (!evalRes) return;
+
+            const fUrl = frame.url();
+            if (
+              !observedFrameUrl &&
+              fUrl &&
+              fUrl.startsWith("http") &&
+              /\/(?:movie|m|tv|show|series)\/\d{2,}/i.test(fUrl)
+            ) {
+              observedFrameUrl = fUrl;
+            }
 
             for (const tr of evalRes.tracks || []) {
               if (isNonDialogueSubtitleUrl(tr.url)) {
@@ -1746,6 +1909,9 @@ export class ScraperEngine {
           }
           if (capturedVideo) {
             capturedVideo.hasServerMenu = hasServerMenu;
+            if (observedFrameUrl && !capturedVideo.frameUrl) {
+              capturedVideo.frameUrl = observedFrameUrl;
+            }
             const effectiveSubtitles =
               capturedSubtitles.size > 0
                 ? Array.from(capturedSubtitles.values())

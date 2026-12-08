@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import zlib from "node:zlib";
 import { app } from "../index";
-import { CONFIG } from "../src/config";
+import { CONFIG, TIMEOUTS } from "../src/config";
 import {
   buildMasterPlaylistWithSubtitles,
   extractDurationFromMediaPlaylist,
@@ -12,6 +12,7 @@ import {
 } from "../src/utils/m3u8";
 import {
   applyVttTimestampMap,
+  assessSubtitleContentQuality,
   inferSubtitleMetadata,
   normalizeSubtitleTracks,
   sliceVttSegment,
@@ -1435,7 +1436,7 @@ describe("/scrape-video Endpoint", () => {
           await Bun.sleep(25);
           const blocks = segCues.map(
             ([s, e], i) =>
-              `${i + 1}\n${fmt(s + 4).replace(".", ",")} --> ${fmt(e + 4).replace(".", ",")}\nLine ${i}`,
+              `${i + 1}\n${fmt(s + 4).replace(".", ",")} --> ${fmt(e + 4).replace(".", ",")}\nDòng thoại tiếng Việt ${i}`,
           );
           return new Response(blocks.join("\n\n"));
         }
@@ -5482,6 +5483,571 @@ describe("/scrape-video Endpoint", () => {
       expect(res.deadSubUrls.size).toBe(0);
       expect(res.cachedRenditionUrls).toContain(`http://localhost:${srv.port}/sub-vi.m3u8`);
     } finally {
+      srv.stop(true);
+    }
+  });
+
+  it("keeps slow subtitle fetches alive briefly across caller abort grace window and caps proxy calibration wait", async () => {
+    expect(CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS).toBeLessThanOrEqual(10_000);
+    expect(TIMEOUTS.SCRAPER.SUBTITLE_GRACE_MS).toBeGreaterThanOrEqual(2_000);
+
+    let fetchCount = 0;
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/slow-vi.vtt") {
+          fetchCount++;
+          await Bun.sleep(60);
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nXin chào chậm\n");
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const prevGrace = CONFIG.VOD_SCRAPE_ABORT_GRACE_MS;
+    CONFIG.VOD_SCRAPE_ABORT_GRACE_MS = 300;
+    try {
+      const svc = new SubtitleService();
+      const subUrl = `http://localhost:${srv.port}/slow-vi.vtt`;
+      const controller = new AbortController();
+      const firstPromise = svc.getSubtitle(subUrl, undefined, undefined, controller.signal, "vi", false);
+      setTimeout(() => controller.abort(), 15);
+      await expect(firstPromise).rejects.toThrow();
+
+      // Grace window lets the in-flight subtitle fetch settle into subCache
+      await Bun.sleep(80);
+      const second = await svc.getSubtitle(subUrl, undefined, undefined, undefined, "vi", false);
+      expect(second).toContain("Xin chào chậm");
+      expect(fetchCount).toBe(1);
+    } finally {
+      CONFIG.VOD_SCRAPE_ABORT_GRACE_MS = prevGrace;
+      srv.stop(true);
+    }
+  });
+
+  it("discovers late embed TMDB identity from captured iframe frameUrl on first scrape", async () => {
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v1.m3u8\n");
+        }
+        if (p === "/v1.m3u8") {
+          return new Response("#EXTM3U\n#EXTINF:6.0,\n/seg0.ts\n#EXT-X-ENDLIST\n");
+        }
+        if (p === "/seg0.ts") {
+          return new Response(new Uint8Array(188).fill(0x47) as BodyInit, {
+            headers: { "Content-Type": "video/mp2t" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const pageUrl = `https://wrapper.example/watch/phim-cham-${Date.now()}`;
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origProbeVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origProbeWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origProbeSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const probedUrls: string[] = [];
+
+    scraperEngine.collectVideo = (async () => ({
+      url: `http://localhost:${srv.port}/master.m3u8`,
+      method: "GET",
+      headers: { referer: "https://player-cdn.example/" },
+      frameUrl: "https://vidnest.fun/movie/991234",
+      resource_type: "xhr",
+      post_data: null,
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/v1.m3u8\n",
+    })) as typeof scraperEngine.collectVideo;
+    subtitleService.probeWyzieSubtitles = async () => [];
+    subtitleService.probeSubdlSubtitles = async () => [];
+    subtitleService.probeVdrkSubtitleCache = async (idUrl: string) => {
+      probedUrls.push(idUrl);
+      return [
+        {
+          url: "https://cache.vdrk.site/v2/movie/991234/Vietnamese.vtt",
+          label: "Vietnamese",
+          language: "vi",
+          format: "vtt",
+        },
+      ];
+    };
+
+    try {
+      const res = await app.handle(
+        new Request(`http://localhost/scrape-video?url=${encodeURIComponent(pageUrl)}`),
+      );
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(probedUrls).toContain("https://vidnest.fun/movie/991234");
+      expect(text).toContain('NAME="Vietnamese",DEFAULT=YES');
+    } finally {
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeVdrkSubtitleCache = origProbeVdrk;
+      subtitleService.probeWyzieSubtitles = origProbeWyzie;
+      subtitleService.probeSubdlSubtitles = origProbeSubdl;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      srv.stop(true);
+    }
+  });
+
+  it(
+    "waits for >2.2s in-flight subtitle XHR on first Chromium scrape and also captures JWPlayer JS tracks",
+    async () => {
+      const srv = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          const p = new URL(req.url).pathname;
+          if (p === "/player-slow-sub") {
+            return new Response(
+              `<!doctype html><html><body>
+              <script>
+                // Fire slow subtitle XHR (2.6s > fixed 2.2s SUBTITLE_GRACE_MS) concurrently with fast m3u8
+                fetch(location.origin + "/slow-en.vtt").catch(() => {});
+                fetch(location.origin + "/master.m3u8").catch(() => {});
+              </script>
+              </body></html>`,
+              { headers: { "Content-Type": "text/html; charset=utf-8" } },
+            );
+          }
+          if (p === "/player-jw-tracks") {
+            return new Response(
+              `<!doctype html><html><body>
+              <script>
+                window.jwplayer = function() {
+                  return {
+                    getState: () => "playing",
+                    play: () => {},
+                    getPlaylistItem: () => ({
+                      tracks: [{ file: location.origin + "/jw-vi.vtt", label: "Vietnamese", kind: "captions", srclang: "vi", default: true }]
+                    })
+                  };
+                };
+                fetch(location.origin + "/master.m3u8").catch(() => {});
+              </script>
+              </body></html>`,
+              { headers: { "Content-Type": "text/html; charset=utf-8" } },
+            );
+          }
+          if (p === "/master.m3u8") {
+            return new Response(
+              "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n/v1.m3u8\n",
+              { headers: { "Content-Type": "application/vnd.apple.mpegurl" } },
+            );
+          }
+          if (p === "/slow-en.vtt") {
+            await Bun.sleep(2600);
+            return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello slow\n", {
+              headers: { "Content-Type": "text/vtt" },
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      });
+
+      try {
+        const slowCaptured = await scraperEngine.collectVideo(
+          `http://localhost:${srv.port}/player-slow-sub`,
+          15,
+          true,
+        );
+        expect(slowCaptured).not.toBeNull();
+        expect((slowCaptured!.subtitles || []).map((s) => s.url)).toContain(
+          `http://localhost:${srv.port}/slow-en.vtt`,
+        );
+
+        const jwCaptured = await scraperEngine.collectVideo(
+          `http://localhost:${srv.port}/player-jw-tracks`,
+          15,
+          true,
+        );
+        expect(jwCaptured).not.toBeNull();
+        expect((jwCaptured!.subtitles || []).map((s) => s.url)).toContain(
+          `http://localhost:${srv.port}/jw-vi.vtt`,
+        );
+      } finally {
+        srv.stop(true);
+      }
+    },
+    20000,
+  );
+});
+
+describe("Subtitle content quality assessment and automatic upgrade", () => {
+  const buildVtt = (lines: string[], stepSec = 4, offsetSec = 5): string => {
+    const fmt = (sec: number) => {
+      const totalMs = Math.round(sec * 1000);
+      const h = String(Math.floor(totalMs / 3600000)).padStart(2, "0");
+      const m = String(Math.floor((totalMs % 3600000) / 60000)).padStart(2, "0");
+      const s = String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0");
+      const ms = String(totalMs % 1000).padStart(3, "0");
+      return `${h}:${m}:${s}.${ms}`;
+    };
+    return (
+      "WEBVTT\n\n" +
+      lines
+        .map((line, i) => {
+          const s = offsetSec + i * stepSec;
+          return `${fmt(s)} --> ${fmt(s + 2.5)}\n${line}`;
+        })
+        .join("\n\n") +
+      "\n"
+    );
+  };
+
+  it("distinguishes natural Vietnamese dialogue from stiff tôi/bạn translations, wrong languages, leaks, truncation, garbled text, and ads", () => {
+    const naturalViLines = [
+      "Anh ăn cơm tối chưa, để em hâm nóng lại canh nhé?",
+      "Mình vừa mới về tới nhà thôi, trời hôm nay lạnh quá.",
+      "Em thấy cậu bạn thân của anh gọi điện suốt từ chiều.",
+      "Các bạn ở công ty cũ cũng hỏi thăm chuyện của anh đấy.",
+      "Đừng lo lắng quá, ngày mai anh sẽ giải quyết ổn thỏa.",
+      "Em đã chuẩn bị sẵn hồ sơ để sáng mai tụi mình đi nộp.",
+      "Bố mẹ có nhắn tin hỏi cuối tuần này hai đứa có về không.",
+      "Để em gọi lại cho mẹ báo là chiều thứ bảy mình ghé.",
+      "Cậu nhớ mang theo chìa khóa dự phòng kẻo quên nữa nhé.",
+      "Hôm qua tôi với thằng bạn đi uống cà phê gần cầu Rồng.",
+      "Chuyện đó anh đã dặn em từ tuần trước rồi mà.",
+      "Ừ, em nhớ rồi, lần sau em sẽ kiểm tra kỹ hơn nữa.",
+      "Ngoài trời đang bắt đầu mưa to rồi, anh đóng cửa sổ đi.",
+      "Con mèo nhà hàng xóm lại chạy sang ban công tìm đồ ăn kìa.",
+      "Anh lấy cho em cái áo khoác mỏng ở trên ghế với nhé.",
+      "Xong việc sớm thì tụi mình đi xem phim buổi tối luôn.",
+      "Cháu chào bác, hôm nay bác thấy trong người khỏe hơn chưa ạ?",
+      "May quá, nhờ bác sĩ dặn dò nên tuần này đỡ đau hẳn rồi.",
+      "Chú bảo chiều nay giao hàng qua kho trước năm giờ chiều.",
+      "Tụi nhỏ ở trường học rất ngoan, cô giáo khen suốt thôi.",
+      "Lát nữa anh ghé tiệm bánh mua thêm ít sữa tươi cho con.",
+      "Được rồi, anh đi một lát rồi về ngay, em nghỉ ngơi đi.",
+    ];
+    const naturalQuality = assessSubtitleContentQuality(buildVtt(naturalViLines), "vi");
+    expect(naturalQuality.isAcceptable).toBe(true);
+    expect(naturalQuality.issues).toEqual([]);
+    expect(naturalQuality.score).toBeGreaterThanOrEqual(80);
+
+    const stiffMtLines = Array.from({ length: 24 }, (_, i) =>
+      i % 3 === 0
+        ? "Tôi xin lỗi bạn rất nhiều vì sự chậm trễ này."
+        : i % 3 === 1
+          ? "Bạn có chắc chắn muốn rời khỏi căn phòng này của tôi không?"
+          : "Tôi yêu bạn và tôi cần sự giúp đỡ của bạn ngay bây giờ.",
+    );
+    const stiffQuality = assessSubtitleContentQuality(buildVtt(stiffMtLines), "vi");
+    expect(stiffQuality.isAcceptable).toBe(false);
+    expect(stiffQuality.issues).toContain("stiff_machine_pronouns");
+
+    const englishLinesInVi = Array.from(
+      { length: 24 },
+      (_, i) =>
+        `Episode dialogue number ${i + 1}, we must leave the building before the security arrives tonight.`,
+    );
+    const wrongViLang = assessSubtitleContentQuality(buildVtt(englishLinesInVi), "vi");
+    expect(wrongViLang.isAcceptable).toBe(false);
+    expect(wrongViLang.issues).toContain("wrong_language");
+
+    const wrongEnLang = assessSubtitleContentQuality(buildVtt(naturalViLines), "en");
+    expect(wrongEnLang.isAcceptable).toBe(false);
+    expect(wrongEnLang.issues).toContain("wrong_language");
+
+    const mixedLeakLines = [
+      ...naturalViLines.slice(0, 14),
+      ...Array.from(
+        { length: 10 },
+        (_, i) =>
+          `Look carefully at what they are doing with the suitcase number ${i + 1} right there.`,
+      ),
+    ];
+    const leakQuality = assessSubtitleContentQuality(buildVtt(mixedLeakLines), "vi");
+    expect(leakQuality.isAcceptable).toBe(false);
+    expect(leakQuality.issues).toContain("untranslated_leak");
+
+    const shortFeatureVtt = buildVtt(naturalViLines.slice(0, 12), 5, 10);
+    const tooFewQuality = assessSubtitleContentQuality(shortFeatureVtt, "vi", {
+      videoDurationSec: 2700,
+    });
+    expect(tooFewQuality.isAcceptable).toBe(false);
+    expect(tooFewQuality.issues).toContain("too_few_cues");
+
+    const earlyEndVtt = buildVtt(
+      Array.from({ length: 44 }, (_, i) => naturalViLines[i % naturalViLines.length]!),
+      4,
+      5,
+    );
+    const shortCoverageQuality = assessSubtitleContentQuality(earlyEndVtt, "vi", {
+      videoDurationSec: 2700,
+    });
+    expect(shortCoverageQuality.isAcceptable).toBe(false);
+    expect(shortCoverageQuality.issues).toContain("short_coverage");
+
+    const garbledVtt = buildVtt(
+      Array.from({ length: 12 }, () => "{\\an8}Xin chÃ¡o báº¡n, hÃ´m nay tháº¿ nÃ o \uFFFD"),
+    );
+    const garbledQuality = assessSubtitleContentQuality(garbledVtt, "vi");
+    expect(garbledQuality.isAcceptable).toBe(false);
+    expect(garbledQuality.issues).toContain("mojibake_or_garbled");
+
+    const adSpamLines = [
+      ...naturalViLines.slice(0, 14),
+      "Subtitles by https://spam-casino.example.com - Telegram @subvip",
+      "Visit www.bet88promo.example.com for free bonus now",
+      "Download more subtitles at http://opensub-spam.example.org/join",
+      "Liên hệ telegram @quangcaosub để nhận ưu đãi cá cược",
+    ];
+    const adQuality = assessSubtitleContentQuality(buildVtt(adSpamLines), "vi");
+    expect(adQuality.isAcceptable).toBe(false);
+    expect(adQuality.issues).toContain("ad_spam");
+  });
+
+  it("upgrades low-quality primary subtitle via backup track or Subdl fallback without ever dropping subtitles if no better source exists", async () => {
+    const naturalViVtt = buildVtt(
+      Array.from({ length: 24 }, (_, i) =>
+        i % 2 === 0
+          ? `Anh xem xong tài liệu số ${i + 1} chưa, để em mang sang phòng họp nhé.`
+          : `Mình kiểm tra kỹ hết rồi, lát nữa tụi mình cùng đi gặp đối tác luôn.`,
+      ),
+    );
+    const englishInViVtt = buildVtt(
+      Array.from(
+        { length: 24 },
+        (_, i) =>
+          `This track was mistakenly tagged Vietnamese but line ${i + 1} is entirely in English.`,
+      ),
+    );
+    const stiffMtVtt = buildVtt(
+      Array.from(
+        { length: 24 },
+        (_, i) =>
+          `Tôi cần nói chuyện với bạn về kế hoạch của bạn ngày mai lần ${i + 1}.`,
+      ),
+    );
+
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/primary-wrong-lang.vtt") {
+          return new Response(englishInViVtt, { headers: { "Content-Type": "text/vtt" } });
+        }
+        if (p === "/backup-good-vi.vtt") {
+          return new Response(naturalViVtt, { headers: { "Content-Type": "text/vtt" } });
+        }
+        if (p === "/primary-stiff-mt.vtt") {
+          return new Response(stiffMtVtt, { headers: { "Content-Type": "text/vtt" } });
+        }
+        if (p === "/subdl-human-vi.vtt") {
+          return new Response(naturalViVtt, { headers: { "Content-Type": "text/vtt" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const svc = new SubtitleService();
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevSubdlKey = CONFIG.SUBDL_API_KEY;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    CONFIG.SUBTITLE_AUTO_SYNC = false;
+    CONFIG.SUBDL_API_KEY = "test-subdl-key";
+    CONFIG.WYZIE_API_KEY = "";
+
+    try {
+      // 1) Wrong-language track upgrades automatically from its registered backup track.
+      const wrongPrimaryUrl = `http://localhost:${srv.port}/primary-wrong-lang.vtt`;
+      const goodBackupUrl = `http://localhost:${srv.port}/backup-good-vi.vtt`;
+      svc.normalizeCandidates(
+        [
+          {
+            url: wrongPrimaryUrl,
+            language: "vi",
+            format: "vtt",
+            backupUrls: [goodBackupUrl],
+          },
+        ],
+        `http://localhost:${srv.port}`,
+      );
+      const upgradedFromBackup = await svc.getSubtitle(
+        wrongPrimaryUrl,
+        undefined,
+        undefined,
+        undefined,
+        "vi",
+        false,
+      );
+      expect(upgradedFromBackup).toContain("Anh xem xong tài liệu");
+      expect(upgradedFromBackup).not.toContain("mistakenly tagged Vietnamese");
+
+      // 2) Stiff tôi/bạn machine translation triggers external Subdl fallback upgrade.
+      const embedUrl = "https://vidnest.fun/movie/777123";
+      const stiffPrimaryUrl = `http://localhost:${srv.port}/primary-stiff-mt.vtt`;
+      const subdlHumanUrl = `http://localhost:${srv.port}/subdl-human-vi.vtt`;
+      svc.registerPageIdentity(embedUrl, "https://www.themoviedb.org/movie/777123");
+      svc.probeSubdlSubtitles = async () => [
+        { url: subdlHumanUrl, language: "vi", format: "vtt", isDefault: false },
+      ];
+      const upgradedFromExternal = await svc.getSubtitle(
+        stiffPrimaryUrl,
+        embedUrl,
+        undefined,
+        undefined,
+        "vi",
+        true,
+      );
+      expect(upgradedFromExternal).toContain("Anh xem xong tài liệu");
+      expect(upgradedFromExternal).not.toContain("Tôi cần nói chuyện với bạn");
+
+      // 3) When external fallback returns nothing better, keep the low-quality primary instead of failing empty.
+      const embedNoBetter = "https://vidnest.fun/movie/777124";
+      svc.registerPageIdentity(embedNoBetter, "https://www.themoviedb.org/movie/777124");
+      svc.probeSubdlSubtitles = async () => [];
+      const keptWhenNoBetter = await svc.getSubtitle(
+        `http://localhost:${srv.port}/primary-stiff-mt.vtt?fallback=none`,
+        embedNoBetter,
+        undefined,
+        undefined,
+        "vi",
+        true,
+      );
+      expect(keptWhenNoBetter).toContain("Tôi cần nói chuyện với bạn");
+
+      // 4) Background prefetchDefaultSubtitles(allowProviderFallback=false) must NOT lock poor tracks in subCache
+      //    against later quality upgrade when player requests /proxy-sub(allowProviderFallback=true).
+      const embedPrefetch = "https://vidnest.fun/movie/777125";
+      const prefetchedStiffUrl = `http://localhost:${srv.port}/primary-stiff-mt.vtt?prefetch=1`;
+      svc.registerPageIdentity(embedPrefetch, "https://www.themoviedb.org/movie/777125");
+      let subdlCalls = 0;
+      svc.probeSubdlSubtitles = async () => {
+        subdlCalls++;
+        return [{ url: subdlHumanUrl, language: "vi", format: "vtt", isDefault: false }];
+      };
+      await svc.prefetchDefaultSubtitles(
+        [{ url: prefetchedStiffUrl, language: "vi", format: "vtt", isDefault: true }],
+        embedPrefetch,
+      );
+      expect(subdlCalls).toBe(0);
+      expect(svc.subCache.get(prefetchedStiffUrl)).toContain("Tôi cần nói chuyện với bạn");
+
+      const upgradedAfterPrefetch = await svc.getSubtitle(
+        prefetchedStiffUrl,
+        embedPrefetch,
+        undefined,
+        undefined,
+        "vi",
+        true,
+      );
+      expect(subdlCalls).toBe(1);
+      expect(upgradedAfterPrefetch).toContain("Anh xem xong tài liệu");
+
+      // Subsequent playback call hits upgraded subCache without re-probing Subdl.
+      const secondHit = await svc.getSubtitle(
+        prefetchedStiffUrl,
+        embedPrefetch,
+        undefined,
+        undefined,
+        "vi",
+        true,
+      );
+      expect(subdlCalls).toBe(1);
+      expect(secondHit).toContain("Anh xem xong tài liệu");
+    } finally {
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.SUBDL_API_KEY = prevSubdlKey;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      srv.stop(true);
+    }
+  });
+
+  it("keeps Subdl enabled when Wyzie only returns /translate machine-translated subtitles", async () => {
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevSubdlKey = CONFIG.SUBDL_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    CONFIG.WYZIE_API_KEY = "test-wyzie-key";
+    CONFIG.SUBDL_API_KEY = "test-subdl-key";
+    CONFIG.SUBTITLE_AUTO_SYNC = false;
+
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/888444/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/888444/v1.m3u8\n");
+        }
+        if (p === "/888444/v1.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\n/888444/seg0.ts\n#EXT-X-ENDLIST\n");
+        }
+        if (p === "/888444/en.vtt") {
+          return new Response("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello world\n");
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const pageUrl = "https://vidnest.fun/movie/888444";
+    const wyzieMtUrl = "https://sub.wyzie.io/translate?id=888444&tk=mt-only&target=Vietnamese";
+    const subdlHumanUrl = "https://dl.subdl.com/subtitle/888444-human.zip";
+    let subdlQueried = false;
+
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const origPrefetch = subtitleService.prefetchDefaultSubtitles.bind(subtitleService);
+    const realFetch = globalThis.fetch;
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.includes("vdrk")) {
+        return Promise.resolve(new Response("Not Found", { status: 404 }));
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    scraperEngine.collectVideo = async () => ({
+      url: `http://localhost:${srv.port}/888444/master.m3u8`,
+      method: "GET",
+      resource_type: "xhr",
+      post_data: null,
+      type: "hls",
+      headers: { referer: pageUrl },
+      pageUrl,
+      discoveredTmdbId: "888444",
+      subtitles: [{ url: `http://localhost:${srv.port}/888444/en.vtt`, language: "en", format: "vtt" }],
+    });
+    subtitleService.probeWyzieSubtitles = async () => [
+      { url: wyzieMtUrl, language: "vi", format: "srt", release: "WEB-DL" },
+    ];
+    subtitleService.probeSubdlSubtitles = async () => {
+      subdlQueried = true;
+      return [{ url: subdlHumanUrl, language: "vi", format: "srt", release: "BluRay" }];
+    };
+    subtitleService.prefetchDefaultSubtitles = async () => {};
+
+    try {
+      const res = await app.handle(
+        new Request(`http://localhost/scrape-video?url=${encodeURIComponent(pageUrl)}&json=1`),
+      );
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        subtitles: Array<{ language: string; url: string; rawUrl?: string; backupUrls?: string[] }>;
+      };
+      expect(subdlQueried).toBe(true);
+      const viTracks = data.subtitles.filter((s) => s.language === "vi");
+      expect(viTracks.length).toBe(1);
+      const viTrack = viTracks[0]!;
+      expect(viTrack.rawUrl ?? viTrack.url).toBe(subdlHumanUrl);
+      expect((viTrack as { default?: boolean }).default).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeWyzieSubtitles = origWyzie;
+      subtitleService.probeSubdlSubtitles = origSubdl;
+      subtitleService.prefetchDefaultSubtitles = origPrefetch;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBDL_API_KEY = prevSubdlKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
       srv.stop(true);
     }
   });

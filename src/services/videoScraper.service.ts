@@ -23,6 +23,7 @@ import {
   canonicalizeLanguageCode,
   filterTracksByLanguages,
   inferLanguageFromUrl,
+  isMachineTranslatedSubtitleUrl,
   isVdrkSubtitleUrl,
   isWyzieSubtitleUrl,
   languageDisplayName,
@@ -74,8 +75,11 @@ type CapturedSubItem = {
   url: string;
   label?: string;
   language?: string;
-  format?: "vtt" | "srt";
+  format?: "vtt" | "srt" | "m3u8";
   isDefault?: boolean;
+  isRendition?: boolean;
+  release?: string;
+  backupUrls?: string[];
 };
 
 type EarlyExternalResult = {
@@ -180,7 +184,7 @@ function dedupeCapturedSubtitles(subs: CapturedSubItem[]): RawSubtitleCandidate[
       continue;
     }
 
-    const hint = `${s.label || ""} ${decodedHint}`;
+    const hint = `${s.label || ""} ${s.release || ""} ${decodedHint}`;
     const score = scoreSubtitleRelease({
       release: hint,
       url: s.url,
@@ -199,11 +203,18 @@ function dedupeCapturedSubtitles(subs: CapturedSubItem[]): RawSubtitleCandidate[
     const isDefault = bucket.some((entry) => entry.item.isDefault);
     const backupUrls: string[] = [];
     const seenBackup = new Set<string>([winner.item.url]);
-    for (let i = 1; i < bucket.length && backupUrls.length < 3; i++) {
-      const backupUrl = bucket[i]!.item.url;
-      if (!seenBackup.has(backupUrl)) {
-        seenBackup.add(backupUrl);
-        backupUrls.push(backupUrl);
+    const pushBackup = (candidateUrl?: string) => {
+      if (!candidateUrl || seenBackup.has(candidateUrl) || backupUrls.length >= 5) return;
+      seenBackup.add(candidateUrl);
+      backupUrls.push(candidateUrl);
+    };
+    for (const existingBackup of winner.item.backupUrls || []) {
+      pushBackup(existingBackup);
+    }
+    for (let i = 1; i < bucket.length; i++) {
+      pushBackup(bucket[i]!.item.url);
+      for (const nestedBackup of bucket[i]!.item.backupUrls || []) {
+        pushBackup(nestedBackup);
       }
     }
     out.push({
@@ -212,6 +223,8 @@ function dedupeCapturedSubtitles(subs: CapturedSubItem[]): RawSubtitleCandidate[
       language: winner.item.language || code,
       format: winner.item.format,
       isDefault,
+      ...(winner.item.isRendition ? { isRendition: winner.item.isRendition } : {}),
+      ...(winner.item.release ? { release: winner.item.release } : {}),
       ...(backupUrls.length > 0 ? { backupUrls } : {}),
     });
   }
@@ -223,6 +236,9 @@ function dedupeCapturedSubtitles(subs: CapturedSubItem[]): RawSubtitleCandidate[
       language: u.language,
       format: u.format,
       isDefault: u.isDefault,
+      ...(u.isRendition ? { isRendition: u.isRendition } : {}),
+      ...(u.release ? { release: u.release } : {}),
+      ...(u.backupUrls?.length ? { backupUrls: u.backupUrls } : {}),
     });
   }
   return out;
@@ -1026,9 +1042,12 @@ export class VideoScraperService {
         }
       }
       let subdl: RawSubtitleCandidate[] = [];
+      const nonMtAfterWyzie = [...vdrkList, ...wyzie].filter(
+        (c) => !isMachineTranslatedSubtitleUrl(c.url),
+      );
       const missingAfterWyzie = missingLanguages(
         CONFIG.SUBTITLE_LANGUAGES,
-        [...vdrkList, ...wyzie],
+        nonMtAfterWyzie,
       );
       if (CONFIG.SUBDL_API_KEY && missingAfterWyzie.length > 0) {
         for (const l of missingAfterWyzie) state.earlyQueriedSubdlLangs.add(l);
@@ -1244,10 +1263,13 @@ export class VideoScraperService {
       probe: (langs: string[]) => Promise<RawSubtitleCandidate[]>,
     ): Promise<void> => {
       if (!enabled || !probes.identity) return;
-      const missing = missingLanguages(
-        CONFIG.SUBTITLE_LANGUAGES,
-        targetPayload.subCandidates || [],
-      );
+      const existingCandidates = targetPayload.subCandidates || [];
+      // Do not let Wyzie machine-translated tracks (`/translate`) block Subdl human lookup.
+      const effectivePool =
+        providerName === "Subdl"
+          ? existingCandidates.filter((c) => !isMachineTranslatedSubtitleUrl(c.url))
+          : existingCandidates;
+      const missing = missingLanguages(CONFIG.SUBTITLE_LANGUAGES, effectivePool);
       if (missing.length === 0) return;
 
       const addedCandidates: RawSubtitleCandidate[] = [];
@@ -1270,9 +1292,15 @@ export class VideoScraperService {
         }
       }
 
+      const currentPool =
+        providerName === "Subdl"
+          ? (targetPayload.subCandidates || []).filter(
+              (c) => !isMachineTranslatedSubtitleUrl(c.url),
+            )
+          : targetPayload.subCandidates || [];
       const unqueriedMissing = missingLanguages(
         CONFIG.SUBTITLE_LANGUAGES,
-        targetPayload.subCandidates || [],
+        currentPool,
       ).filter((l) => !early || !earlyQueried.has(l));
       if (unqueriedMissing.length > 0) {
         try {
@@ -1351,9 +1379,14 @@ export class VideoScraperService {
     );
 
     if (probes.vdrkCapped && probes.vdrkProbe) {
+      const stillMissingPreferred =
+        missingLanguages(
+          CONFIG.SUBTITLE_LANGUAGES,
+          targetPayload.subCandidates || [],
+        ).length > 0;
       if (
         probes.resolvedVdrkCandidates === null &&
-        (targetPayload.subCandidates?.length ?? 0) === 0 &&
+        stillMissingPreferred &&
         !signal?.aborted
       ) {
         await waitWithCap(
@@ -1368,6 +1401,9 @@ export class VideoScraperService {
     }
 
     if (targetPayload.subCandidates && targetPayload.subCandidates.length > 0) {
+      targetPayload.subCandidates = dedupeCapturedSubtitles(
+        targetPayload.subCandidates,
+      );
       return {
         promise: subtitleService.prefetchDefaultSubtitles(
           targetPayload.subCandidates,
@@ -1865,12 +1901,27 @@ export class VideoScraperService {
       this.cacheNotFound(cacheKey);
     }
 
+    let effectiveIdentityUrl = probes.identity ? identityUrl : undefined;
+    let activeProbes = probes;
+    if (!activeProbes.identity) {
+      const discoveredIdentity = [
+        videoReq.frameUrl,
+        getHeader(videoReq.headers, "referer"),
+        getHeader(videoReq.headers, "origin"),
+      ].find((cand) => cand && Boolean(parseEmbedVideoIdentity(cand)));
+      if (discoveredIdentity) {
+        effectiveIdentityUrl = discoveredIdentity;
+        subtitleService.registerPageIdentity(url, discoveredIdentity);
+        activeProbes = this.startSpeculativeProbes(url, discoveredIdentity, signal);
+      }
+    }
+
     const rawFormat = detectVideoFormat(videoReq.url);
     const built = this.buildPayloadFromVideoReq(
       videoReq,
       rawFormat,
       url,
-      probes.identity ? identityUrl : undefined,
+      effectiveIdentityUrl,
     );
     let payload = built.payload;
     const prepared = await this.preparePlayableMediaPayload(
@@ -1890,7 +1941,7 @@ export class VideoScraperService {
           targetPayload: payload,
           getActivePayload: () => payload,
           pageUrl: url,
-          probes,
+          probes: activeProbes,
           budget,
           frameRate: prepared.frameRate,
           signal,
@@ -1915,8 +1966,8 @@ export class VideoScraperService {
           pageUrl: url,
           primaryVideoUrl: payload.video.url,
           isEmbed,
-          identityUrl: probes.identity ? identityUrl : undefined,
-          probes,
+          identityUrl: effectiveIdentityUrl,
+          probes: activeProbes,
           budget,
           signal,
           onRecoveredPayload: (alt) => {
@@ -1942,7 +1993,7 @@ export class VideoScraperService {
         targetPayload: payload,
         getActivePayload: () => payload,
         pageUrl: url,
-        probes,
+        probes: activeProbes,
         budget,
         frameRate: built.frameRate,
         signal,
@@ -1964,7 +2015,7 @@ export class VideoScraperService {
       signal,
     );
 
-    probes.responseReturned = true;
+    activeProbes.responseReturned = true;
     this.videoCache.set(cacheKey, payload, CONFIG.VOD_CACHE_TTL_MS);
     return payload;
   }

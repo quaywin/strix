@@ -151,6 +151,7 @@ export class SubtitleSyncService {
     url: string,
     signal?: AbortSignal,
     scope?: string,
+    maxWaitMsOverride?: number,
   ): Promise<void> {
     if (scope && this.isExactSyncSettled(url, scope)) return;
     const pending =
@@ -160,7 +161,10 @@ export class SubtitleSyncService {
     if (!scope && this.isExactSyncSettled(url)) return;
     if (signal?.aborted) return;
 
-    const maxWaitMs = CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS;
+    const maxWaitMs =
+      maxWaitMsOverride !== undefined
+        ? Math.min(CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS, Math.max(0, maxWaitMsOverride))
+        : CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS;
     if (maxWaitMs <= 0) return;
     await raceWithTimeout(pending, maxWaitMs, undefined, signal);
   }

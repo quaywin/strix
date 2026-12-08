@@ -13,6 +13,7 @@ import { resolveUrlWithBaseParams } from "../utils/m3u8";
 import { Semaphore } from "../utils/semaphore";
 import { extractSubtitleFromZip, isSubdlSubtitleUrl } from "../utils/subdl";
 import {
+  assessSubtitleContentQuality,
   canonicalizeLanguageCode,
   decodeSubtitleBuffer,
   extractDurationFromVtt,
@@ -22,6 +23,7 @@ import {
   normalizeSubtitleTracks,
   srtToVtt,
   type RawSubtitleCandidate,
+  type SubtitleContentQuality,
   type SubtitleTrack,
 } from "../utils/subtitles";
 import { TtlCache } from "../utils/ttlCache";
@@ -84,6 +86,15 @@ export class SubtitleStore {
   private readonly identityUrlByPage = new TtlCache<string>(
     CONFIG.VOD_CACHE_TTL_MS,
   );
+  private readonly pageDurationByPage = new TtlCache<number>(
+    CONFIG.VOD_CACHE_TTL_MS,
+  );
+  // Tracks poor-quality subtitles cached during background prefetch (allowProviderFallback=false)
+  // so the first real playback request can still upgrade them via external providers.
+  private readonly unupgradedQualityCache = new TtlCache<{
+    score: number;
+    lang?: string;
+  }>(CONFIG.SUBTITLE_CACHE_TTL_MS);
   private inFlightSubtitles = new Map<string, InFlightEntry<string>>();
   private inFlightProviderFallbacks = new Map<string, InFlightEntry<string | null>>();
   private hooks: SubtitleStoreHooks = {};
@@ -96,6 +107,25 @@ export class SubtitleStore {
     if (pageUrl && identityUrl && parseEmbedVideoIdentity(identityUrl)) {
       this.identityUrlByPage.set(pageUrl, identityUrl);
     }
+  }
+
+  registerPageDuration(pageUrl: string, durationSec?: number): void {
+    if (pageUrl && durationSec && Number.isFinite(durationSec) && durationSec > 0) {
+      this.pageDurationByPage.set(pageUrl, durationSec);
+    }
+  }
+
+  hasPendingQualityUpgrade(url: string): boolean {
+    return this.unupgradedQualityCache.get(url) !== undefined;
+  }
+
+  private scoreFetchedVtt(
+    vttText: string,
+    expectedLang?: string,
+    referer?: string,
+  ): SubtitleContentQuality {
+    const videoDurationSec = referer ? this.pageDurationByPage.get(referer) : undefined;
+    return assessSubtitleContentQuality(vttText, expectedLang, { videoDurationSec });
   }
 
   getSubtitleDuration(subUrl: string): number | undefined {
@@ -163,6 +193,49 @@ export class SubtitleStore {
     }
   }
 
+  private async runPendingQualityUpgrade(
+    url: string,
+    referer: string | undefined,
+    signal: AbortSignal | undefined,
+    explicitLang: string | undefined,
+    pendingUpgrade: { score: number; lang?: string },
+    fallbackVtt: string,
+    abortGraceMs: number,
+  ): Promise<string> {
+    const langHint =
+      explicitLang || pendingUpgrade.lang || this.inferLangHintFromUrl(url);
+    const upgradedVtt = await runCoalesced(
+      this.inFlightProviderFallbacks,
+      url,
+      async (fbSignal) => {
+        const upgradeSignal = withTimeoutSignal(
+          TIMEOUTS.SUBTITLE.QUALITY_UPGRADE_BUDGET_MS,
+          fbSignal,
+        );
+        try {
+          const res = await this.tryFallbackToExternalProviders(
+            url,
+            referer,
+            upgradeSignal,
+            langHint,
+            pendingUpgrade.score,
+          );
+          this.unupgradedQualityCache.delete(url);
+          return res;
+        } catch (err) {
+          if (fbSignal.aborted) throw err;
+          this.unupgradedQualityCache.delete(url);
+          return null;
+        }
+      },
+      signal,
+      undefined,
+      { abortGraceMs },
+    );
+    if (upgradedVtt !== null) return upgradedVtt;
+    return this.subCache.get(url) ?? fallbackVtt;
+  }
+
   async getRawSubtitle(
     url: string,
     referer?: string,
@@ -171,17 +244,52 @@ export class SubtitleStore {
     allowProviderFallback: boolean = false,
     explicitLang?: string,
   ): Promise<string> {
+    const abortGraceMs = Math.min(CONFIG.VOD_SCRAPE_ABORT_GRACE_MS, 5000);
+    const pendingUpgrade = allowProviderFallback
+      ? this.unupgradedQualityCache.get(url)
+      : undefined;
     const cached = this.subCache.get(url);
-    if (cached) return cached;
+    if (cached && !pendingUpgrade) return cached;
 
+    if (cached && pendingUpgrade) {
+      return this.runPendingQualityUpgrade(
+        url,
+        referer,
+        signal,
+        explicitLang,
+        pendingUpgrade,
+        cached,
+        abortGraceMs,
+      );
+    }
     try {
-      return await runCoalesced(
+      const vtt = await runCoalesced(
         this.inFlightSubtitles,
         url,
         (fetchSignal) =>
-          this.fetchAndCacheSubtitle(url, referer, userAgent, fetchSignal),
+          this.fetchAndCacheSubtitle(url, referer, userAgent, fetchSignal, {
+            expectedLang: explicitLang,
+            allowQualityUpgrade: allowProviderFallback,
+          }),
         signal,
+        undefined,
+        { abortGraceMs },
       );
+      const postPending = allowProviderFallback
+        ? this.unupgradedQualityCache.get(url)
+        : undefined;
+      if (postPending) {
+        return this.runPendingQualityUpgrade(
+          url,
+          referer,
+          signal,
+          explicitLang,
+          postPending,
+          vtt,
+          abortGraceMs,
+        );
+      }
+      return vtt;
     } catch (err) {
       if (allowProviderFallback && !signal?.aborted) {
         const langHint = explicitLang || this.inferLangHintFromUrl(url);
@@ -191,6 +299,8 @@ export class SubtitleStore {
           (fbSignal) =>
             this.tryFallbackToExternalProviders(url, referer, fbSignal, langHint),
           signal,
+          undefined,
+          { abortGraceMs },
         );
         if (rescuedVtt !== null) return rescuedVtt;
       }
@@ -376,6 +486,7 @@ export class SubtitleStore {
     referer?: string,
     signal?: AbortSignal,
     langHint?: string,
+    upgradeFloorScore?: number,
   ): Promise<string | null> {
     if (signal?.aborted || isSubdlSubtitleUrl(url)) {
       return null;
@@ -424,6 +535,11 @@ export class SubtitleStore {
       },
     ];
 
+    let bestVtt: string | null = null;
+    let bestUrl = "";
+    let bestProvider: "Wyzie" | "Subdl" = "Wyzie";
+    let bestScore = upgradeFloorScore ?? -1;
+
     for (const provider of providers) {
       if (!provider.enabled || !provider.probe || signal?.aborted) continue;
       let candidates: RawSubtitleCandidate[];
@@ -445,6 +561,7 @@ export class SubtitleStore {
         );
         for (const fallbackUrl of tryUrls) {
           if (signal?.aborted) return null;
+          if (fallbackUrl === url) continue;
           try {
             const vtt = await this.fetchSingleSubtitle(
               fallbackUrl,
@@ -453,7 +570,10 @@ export class SubtitleStore {
               signal,
               langHint || language,
             );
-            if (countVttCues(vtt, 1) >= 1) {
+            const quality = this.scoreFetchedVtt(vtt, langHint || language, referer);
+            if (quality.cueCount === 0) continue;
+
+            if (quality.isAcceptable && quality.score > bestScore) {
               this.hooks.onSyncStateInvalidated?.(url);
               this.deadSubtitleUrlCache.delete(url);
               this.rescuedExternalUrls.set(
@@ -464,16 +584,37 @@ export class SubtitleStore {
               this.subCache.set(url, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
               this.subCache.set(fallbackUrl, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
               logger.info(
-                `ProxySub fallback -> ${provider.name} succeeded for TMDB ${tmdbId} (${language})`,
+                `ProxySub ${upgradeFloorScore !== undefined ? "quality-upgrade" : "fallback"} -> ${provider.name} succeeded (score=${quality.score}) for TMDB ${tmdbId} (${language})`,
                 "SubtitleService",
               );
               return vtt;
+            }
+            if (quality.score > bestScore) {
+              bestVtt = vtt;
+              bestUrl = fallbackUrl;
+              bestProvider = provider.name;
+              bestScore = quality.score;
             }
           } catch (err) {
             if (signal?.aborted) throw err;
           }
         }
       }
+    }
+
+    if (bestVtt !== null && (upgradeFloorScore === undefined || bestScore >= upgradeFloorScore + 10)) {
+      this.hooks.onSyncStateInvalidated?.(url);
+      this.deadSubtitleUrlCache.delete(url);
+      this.rescuedExternalUrls.set(url, language, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      this.subCache.set(url, bestVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      if (bestUrl) {
+        this.subCache.set(bestUrl, bestVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      }
+      logger.info(
+        `ProxySub ${upgradeFloorScore !== undefined ? "quality-upgrade" : "fallback"} -> ${bestProvider} succeeded (score=${bestScore}) for TMDB ${tmdbId} (${language})`,
+        "SubtitleService",
+      );
+      return bestVtt;
     }
     return null;
   }
@@ -483,25 +624,55 @@ export class SubtitleStore {
     referer?: string,
     userAgent?: string,
     signal?: AbortSignal,
+    opts?: { expectedLang?: string; allowQualityUpgrade?: boolean },
   ): Promise<string> {
-    const langHint = this.inferLangHintFromUrl(url);
+    const langHint = opts?.expectedLang || this.inferLangHintFromUrl(url);
     const backups = this.backupUrlsMap.get(url) || [];
+    const allowQualityUpgrade = Boolean(opts?.allowQualityUpgrade);
 
-    if (backups.length === 0) {
-      try {
-        const vttText = await this.fetchSingleSubtitle(
-          url,
-          referer,
-          userAgent,
-          signal,
-          langHint,
-        );
-        if (countVttCues(vttText, 1) === 0) {
-          throw new Error("Subtitle response yielded invalid or empty WebVTT");
-        }
+    let bestVtt: string | null = null;
+    let bestScore = -1;
+    let bestQuality: SubtitleContentQuality | null = null;
+    let primaryError: unknown = null;
+    let triedWyzieRefresh = false;
+
+    const recordCandidate = (vtt: string): SubtitleContentQuality => {
+      const q = this.scoreFetchedVtt(vtt, langHint, referer);
+      if (q.cueCount >= 1 && (bestVtt === null || q.score > bestScore)) {
+        bestVtt = vtt;
+        bestScore = q.score;
+        bestQuality = q;
+      }
+      return q;
+    };
+
+    try {
+      const vttText = await this.fetchSingleSubtitle(
+        url,
+        referer,
+        userAgent,
+        signal,
+        langHint,
+      );
+      const q = recordCandidate(vttText);
+      if (q.cueCount === 0 && backups.length === 0) {
+        throw new Error("Subtitle response yielded invalid or empty WebVTT");
+      }
+      if (q.isAcceptable && q.cueCount >= (backups.length > 0 ? 5 : 1)) {
+        this.unupgradedQualityCache.delete(url);
         this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
         return vttText;
-      } catch (err) {
+      }
+      if (q.issues.length > 0) {
+        logger.warn(
+          `Subtitle content check flagged [${q.issues.join(",")}] (score=${q.score}, cues=${q.cueCount}, lang=${langHint || "?"}) for ${url.slice(0, 90)}`,
+          "SubtitleService",
+        );
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      primaryError = err;
+      if (backups.length === 0) {
         if (
           !signal?.aborted &&
           isWyzieSubtitleUrl(url) &&
@@ -516,31 +687,6 @@ export class SubtitleStore {
         }
         throw err;
       }
-    }
-
-    let bestVtt: string | null = null;
-    let bestCues = -1;
-    let primaryError: unknown = null;
-    let triedWyzieRefresh = false;
-
-    try {
-      const vttText = await this.fetchSingleSubtitle(
-        url,
-        referer,
-        userAgent,
-        signal,
-        langHint,
-      );
-      const cues = countVttCues(vttText, 5);
-      if (cues >= 5) {
-        this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
-        return vttText;
-      }
-      bestVtt = vttText;
-      bestCues = cues;
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      primaryError = err;
     }
 
     // If primary is an expired Wyzie link and every backup comes from the same
@@ -561,35 +707,75 @@ export class SubtitleStore {
       if (refreshed !== null) return refreshed;
     }
 
+    let upgradeSignal: AbortSignal | undefined;
+    const getUpgradeSignal = (): AbortSignal | undefined =>
+      bestVtt !== null
+        ? (upgradeSignal ??= withTimeoutSignal(
+            TIMEOUTS.SUBTITLE.QUALITY_UPGRADE_BUDGET_MS,
+            signal,
+          ))
+        : signal;
+
     for (const backupUrl of backups) {
-      if (signal?.aborted) break;
+      const trySignal = getUpgradeSignal();
+      if (trySignal?.aborted) break;
       try {
         const bVtt = await this.fetchSingleSubtitle(
           backupUrl,
           referer,
           userAgent,
-          signal,
+          trySignal,
           langHint,
         );
-        const cues = countVttCues(bVtt, 5);
-        if (cues >= 5) {
+        const q = recordCandidate(bVtt);
+        if (q.isAcceptable && q.cueCount >= 5) {
           logger.info(
-            `Subtitle fallback succeeded (${cues} cues) from backup ${backupUrl.slice(0, 80)}`,
+            `Subtitle backup succeeded (${q.cueCount} cues, score=${q.score}) from ${backupUrl.slice(0, 80)}`,
             "SubtitleService",
           );
+          if (primaryError === null) {
+            this.hooks.onSyncStateInvalidated?.(url);
+          }
+          this.unupgradedQualityCache.delete(url);
           this.subCache.set(url, bVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
           return bVtt;
         }
-        if (cues > bestCues) {
-          bestVtt = bVtt;
-          bestCues = cues;
-        }
       } catch (err) {
         if (signal?.aborted) throw err;
+        if (trySignal?.aborted) break;
       }
     }
 
-    if (bestVtt !== null && bestCues >= 1) {
+    // Primary and backups all came back poor quality -> attempt external provider upgrade
+    // (e.g. vdrk/native wrong-language or stiff machine-translated pronouns -> Subdl/Wyzie).
+    if (
+      bestVtt !== null &&
+      bestQuality !== null &&
+      !(bestQuality as SubtitleContentQuality).isAcceptable
+    ) {
+      const trySignal = getUpgradeSignal();
+      if (allowQualityUpgrade && !trySignal?.aborted) {
+        const upgraded = await this.tryFallbackToExternalProviders(
+          url,
+          referer,
+          trySignal,
+          langHint,
+          bestScore,
+        ).catch(() => null);
+        this.unupgradedQualityCache.delete(url);
+        if (upgraded !== null) {
+          return upgraded;
+        }
+      } else if (!allowQualityUpgrade) {
+        this.unupgradedQualityCache.set(
+          url,
+          { score: bestScore, lang: langHint },
+          CONFIG.SUBTITLE_CACHE_TTL_MS,
+        );
+      }
+    }
+
+    if (bestVtt !== null) {
       this.subCache.set(url, bestVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
       return bestVtt;
     }

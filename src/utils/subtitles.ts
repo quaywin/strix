@@ -424,12 +424,12 @@ export function scoreSubtitleRelease(info: SubtitleQualityInput): number {
   }
 
   const isMachineTranslated =
-    Boolean(info.url && /\/translate\b/i.test(info.url)) ||
+    Boolean(info.url && isMachineTranslatedSubtitleUrl(info.url)) ||
     /\b(auto[-.\s]?translat\w*|machine[-.\s]?translat\w*|google[-.\s]?translat\w*|ai[-.\s]?translat\w*)\b/i.test(
       rel,
     );
   if (isMachineTranslated) {
-    score -= 40;
+    score -= 80;
   }
 
   const isHi =
@@ -440,6 +440,11 @@ export function scoreSubtitleRelease(info: SubtitleQualityInput): number {
   }
 
   return score;
+}
+
+/** True when a candidate URL points at a machine-translation subtitle endpoint. */
+export function isMachineTranslatedSubtitleUrl(url: string): boolean {
+  return /\/translate\b|[?&](?:mt|machine|auto_?translate)=1\b/i.test(url);
 }
 
 /** True when a candidate URL points at the static vdrk subtitle cache. */
@@ -1151,7 +1156,13 @@ export function normalizeSubtitleTracks(
       (t) => canonicalizeLanguageCode(t.language) === targetCode,
     );
     if (matches.length > 0) {
-      chosenDefault = matches.find((t) => t.default) || matches[0];
+      chosenDefault =
+        matches.find(
+          (t) => t.default && !isMachineTranslatedSubtitleUrl(t.url),
+        ) ||
+        matches.find((t) => !isMachineTranslatedSubtitleUrl(t.url)) ||
+        matches.find((t) => t.default) ||
+        matches[0];
       break;
     }
   }
@@ -1185,4 +1196,233 @@ export function extractDurationFromVtt(content: string): number {
     }
   }
   return maxEndSec > 0 ? Math.ceil(maxEndSec + 15) : 0;
+}
+
+export type SubtitleQualityIssue =
+  | "too_few_cues"
+  | "short_coverage"
+  | "wrong_language"
+  | "untranslated_leak"
+  | "stiff_machine_pronouns"
+  | "mojibake_or_garbled"
+  | "ad_spam";
+
+export interface SubtitleContentQuality {
+  /** Overall quality score (0..100). Values below 55 indicate poor/mismatched subtitles. */
+  score: number;
+  cueCount: number;
+  durationSec: number;
+  issues: SubtitleQualityIssue[];
+  isAcceptable: boolean;
+}
+
+const VI_DIACRITIC_RE =
+  /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+const ENGLISH_STOPWORDS_RE =
+  /\b(?:the|you|are|this|that|what|with|have|they|from|your|there|here|know|just|like|about|would|could|should|will|were|been|don't|can't|didn't|i'm|it's|we're)\b/gi;
+const GARBLED_MOJIBAKE_RE =
+  /\uFFFD|Ã¡|Ã©|Ã³|Ãº|Ã­|Ã¨|Ã¬|Ã²|Ã¹|Ã¢|Ãª|Ã´|Ä‘|Æ°|Æ¡|á»|áº|[ØÙ][\u0080-\u00BF]|\{\\(?:[Aa][Nn]\d|[Pp][Oo][Ss]|[Mm][Oo][Vv][Ee])/;
+const URL_SPAM_RE = /\b(?:https?:\/\/|t\.me\/|www\.)\S+/i;
+
+const VI_MT_PHRASE_RE =
+  /(?<![\p{L}\p{N}_])(?:của bạn|cho bạn|với bạn|tới bạn|về bạn|vì bạn|từ bạn|đến bạn|tin bạn|yêu bạn|nhớ bạn|ghét bạn|hỏi bạn|nói với bạn|hứa với bạn|nói chuyện với bạn|xin lỗi bạn|cảm ơn bạn|chào bạn|tạm biệt bạn|chúc bạn|mời bạn|giúp bạn|đợi bạn|gặp bạn|bạn có ổn không|bạn có sao không|bạn đang làm gì|bạn muốn gì|bạn nghĩ sao|bạn biết không|bạn biết đấy|bạn hiểu không|bạn phải|bạn cần|bạn nên|bạn không thể|bạn đã|bạn sẽ|làm ơn đi bạn|này bạn)(?![\p{L}\p{N}_])/iu;
+const VI_NOUN_BAN_EXCLUDE_RE =
+  /(?:(?<![\p{L}\p{N}_])(?:các|những|người|tình|làm|kết)\s+bạn(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])bạn\s+(?:bè|thân|gái|trai|học|cùng|đồng|đời)(?![\p{L}\p{N}_]))/igu;
+const VI_DIRECT_BAN_RE = /(?<![\p{L}\p{N}_])bạn(?![\p{L}\p{N}_])/iu;
+const VI_TOI_RE = /(?<![\p{L}\p{N}_])tôi(?![\p{L}\p{N}_])/iu;
+const VI_NATURAL_PRONOUN_RE =
+  /(?<![\p{L}\p{N}_])(?:anh|em|mình|cậu|tớ|mày|tao|ta|ngươi|chàng|nàng|huynh|đệ|muội|tỷ|thiếp|thầy|trò|chị|bố|mẹ|ba|má|con|cháu|cụ|bác|chú|thím|dì|dượng|hắn|gã)(?![\p{L}\p{N}_])/iu;
+
+/**
+ * Scores the actual dialogue content of a WebVTT subtitle file to catch
+ * wrong-language tracks (e.g. English body labeled "vi"), untranslated lines,
+ * stiff machine-translated pronouns ("tôi"/"bạn"), mojibake, ad spam, and
+ * truncated/incomplete episode tracks.
+ */
+export function assessSubtitleContentQuality(
+  vttText: string,
+  expectedLang?: string,
+  opts?: { videoDurationSec?: number },
+): SubtitleContentQuality {
+  if (!vttText) {
+    return {
+      score: 0,
+      cueCount: 0,
+      durationSec: 0,
+      issues: ["too_few_cues"],
+      isAcceptable: false,
+    };
+  }
+
+  const lines = vttText.split(/\r?\n/);
+  let cueCount = 0;
+  let lastCueEndSec = 0;
+  let inCueBody = false;
+  let currentCueLines: string[] = [];
+  const cueTexts: string[] = [];
+
+  const flushCue = () => {
+    if (currentCueLines.length > 0) {
+      const joined = currentCueLines.join(" ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (joined) cueTexts.push(joined);
+      currentCueLines = [];
+    }
+    inCueBody = false;
+  };
+
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    const timing = parseCueTimingLine(trimmed);
+    if (timing) {
+      flushCue();
+      if (timing.end > timing.start) {
+        cueCount++;
+        if (timing.end > lastCueEndSec) lastCueEndSec = timing.end;
+        inCueBody = true;
+      }
+      continue;
+    }
+    if (trimmed === "") {
+      flushCue();
+      continue;
+    }
+    if (inCueBody) {
+      currentCueLines.push(trimmed);
+    }
+  }
+  flushCue();
+
+  const durationSec = Math.round(lastCueEndSec);
+  const issues: SubtitleQualityIssue[] = [];
+  let score = 100;
+
+  if (cueCount === 0) {
+    return {
+      score: 0,
+      cueCount: 0,
+      durationSec: 0,
+      issues: ["too_few_cues"],
+      isAcceptable: false,
+    };
+  }
+
+  const videoDurationSec = opts?.videoDurationSec ?? 0;
+  if (videoDurationSec >= 600) {
+    if (cueCount < 40) {
+      issues.push("too_few_cues");
+      score -= 50;
+    } else if (lastCueEndSec > 0 && lastCueEndSec < videoDurationSec * 0.45) {
+      issues.push("short_coverage");
+      score -= 50;
+    }
+  }
+
+  const textCount = cueTexts.length;
+  if (textCount >= 5) {
+    let garbledCues = 0;
+    let spamCues = 0;
+    for (const txt of cueTexts) {
+      if (GARBLED_MOJIBAKE_RE.test(txt)) garbledCues++;
+      if (URL_SPAM_RE.test(txt) || isSubtitleAd(txt)) spamCues++;
+    }
+    if (garbledCues >= 2 && garbledCues / textCount >= 0.1) {
+      issues.push("mojibake_or_garbled");
+      score -= 50;
+    }
+    if (textCount >= 10 && spamCues >= 2 && spamCues / textCount >= 0.15) {
+      issues.push("ad_spam");
+      score -= 45;
+    }
+  }
+
+  const canonLang = canonicalizeLanguageCode(expectedLang || "");
+  let totalLetters = 0;
+  let totalLatinAscii = 0;
+  for (const txt of cueTexts) {
+    for (const ch of txt) {
+      const code = ch.charCodeAt(0);
+      if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+        totalLetters++;
+        totalLatinAscii++;
+      } else if (code >= 128 && /\p{L}/u.test(ch)) {
+        totalLetters++;
+      }
+    }
+  }
+
+  if (textCount >= 20 && totalLetters >= 200) {
+    if (canonLang === "vi") {
+      let viDiacriticCues = 0;
+      let englishLeakCues = 0;
+      let mtPhraseCues = 0;
+      let directBanCues = 0;
+      let toiCues = 0;
+      let naturalPronounCues = 0;
+
+      for (const txt of cueTexts) {
+        const hasVi = VI_DIACRITIC_RE.test(txt);
+        if (hasVi) {
+          viDiacriticCues++;
+        } else {
+          const enMatches = txt.match(ENGLISH_STOPWORDS_RE);
+          if (enMatches && enMatches.length >= 2) {
+            englishLeakCues++;
+          }
+        }
+
+        if (VI_MT_PHRASE_RE.test(txt)) mtPhraseCues++;
+        const withoutNounBan = txt.replace(VI_NOUN_BAN_EXCLUDE_RE, " ");
+        if (VI_DIRECT_BAN_RE.test(withoutNounBan)) directBanCues++;
+        if (VI_TOI_RE.test(txt)) toiCues++;
+        if (VI_NATURAL_PRONOUN_RE.test(txt)) naturalPronounCues++;
+      }
+
+      const viLineRatio = viDiacriticCues / textCount;
+      const latinShare = totalLatinAscii / totalLetters;
+      const enLeakRatio = englishLeakCues / textCount;
+
+      if (viLineRatio < 0.2 && latinShare >= 0.5) {
+        issues.push("wrong_language");
+        score -= 75;
+      } else if (viLineRatio < 0.48 || enLeakRatio >= 0.12) {
+        issues.push("untranslated_leak");
+        score -= 50;
+      }
+
+      const mtPhraseRatio = mtPhraseCues / textCount;
+      const directBanRatio = directBanCues / textCount;
+      const toiRatio = toiCues / textCount;
+      const naturalRatio = naturalPronounCues / textCount;
+      if (
+        !issues.includes("wrong_language") &&
+        (mtPhraseRatio >= 0.08 ||
+          (directBanRatio >= 0.14 && naturalRatio < directBanRatio * 0.8) ||
+          (toiRatio >= 0.18 && directBanRatio >= 0.1 && naturalRatio < 0.06))
+      ) {
+        issues.push("stiff_machine_pronouns");
+        score -= 50;
+      }
+    } else if (canonLang === "en") {
+      let viDiacriticCues = 0;
+      for (const txt of cueTexts) {
+        if (VI_DIACRITIC_RE.test(txt)) viDiacriticCues++;
+      }
+      const nonLatinShare = 1 - totalLatinAscii / totalLetters;
+      if (nonLatinShare > 0.35 || viDiacriticCues / textCount >= 0.2) {
+        issues.push("wrong_language");
+        score -= 75;
+      }
+    }
+  }
+
+  score = Math.max(0, Math.min(100, score));
+  const isAcceptable = score >= 55 && issues.length === 0;
+
+  return {
+    score,
+    cueCount,
+    durationSec,
+    issues,
+    isAcceptable,
+  };
 }
