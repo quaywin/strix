@@ -103,8 +103,12 @@ export const proxySubHandler = async (
       lang: query.lang,
     });
 
+    const segTag =
+      query.start !== undefined
+        ? `, seg=${query.start}..${query.end ?? "end"}`
+        : "";
     logger.info(
-      `ProxySub vtt 200 (${vttOut.length}B, mpegts=${resolvedMpegts ?? 0}, range=${reqRange || "none"}, ${Date.now() - startedAt}ms, ua=${reqUa}) for: ${safeSubUrl}`,
+      `ProxySub vtt 200 (${vttOut.length}B${segTag}, mpegts=${resolvedMpegts ?? 0}, range=${reqRange || "none"}, ${Date.now() - startedAt}ms, ua=${reqUa}) for: ${safeSubUrl}`,
       "ProxySub",
     );
     return new Response(vttOut, {

@@ -6319,8 +6319,8 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
     const idxAll = mockCues.map((_, i) => i);
     const sceneBatches = splitIntoSceneBatches(mockCues, idxAll);
     expect(sceneBatches[0]!.length).toBe(25);
-    // Remaining 215 cues (> max 145) splits cleanly into ~120 + ~95 = 3 batches total.
-    expect(sceneBatches.length).toBe(3);
+    // Remaining 215 cues (> max 110) splits cleanly into ~90 + ~90 + ~35 = 4 batches total.
+    expect(sceneBatches.length).toBe(4);
 
     // 2) Global glossary + multi-key 429 rotation
     const tmpDir = await mkdtemp(path.join(tmpdir(), "strix-v3-llm-"));
@@ -6630,7 +6630,7 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
       });
       expect(underThreshold).not.toBeNull();
       expect(underThreshold!.isPartial).toBe(true);
-      expect(await readdir(tmpDir)).toEqual([]);
+      expect((await readdir(tmpDir)).filter((f) => f.endsWith(".vtt"))).toEqual([]);
 
       // 2) Glossary rotates 429 key staying on primaryModel + Phase 3 rescues 100% -> disk=true
       //    + segmentRange early-wakeup for seg-0 & non-stale join for seg-2
@@ -6949,6 +6949,308 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
     } finally {
       globalThis.fetch = realFetch;
       clearTmdbMediaHintCache();
+    }
+  });
+
+  it("supports lazy lookahead buffering under 15 RPM, fast opening timeout failover, and completed-batch release", async () => {
+    clearTmdbMediaHintCache();
+    const realFetch = globalThis.fetch;
+    const prevOpenTimeout = TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS;
+
+    const makeFmt = (sec: number) => {
+      const whole = Math.floor(sec);
+      const ms = Math.round((sec - whole) * 1000);
+      const h = String(Math.floor(whole / 3600)).padStart(2, "0");
+      const m = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
+      const ss = String(whole % 60).padStart(2, "0");
+      return `${h}:${m}:${ss}.${String(ms).padStart(3, "0")}`;
+    };
+
+    // 500 cues (~1000s => ~6 scene batches)
+    const vttLazy =
+      "WEBVTT\n\n" +
+      Array.from({ length: 500 }, (_, i) => {
+        const s = i * 2;
+        return `${makeFmt(s)} --> ${makeFmt(s + 1.5)}\nLazy dialogue line ${i + 1}`;
+      }).join("\n\n") +
+      "\n";
+
+    let batchCalls = 0;
+    const keysTriedOnOpen: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+        const hdrs = new Headers(init?.headers);
+        const usedKey = hdrs.get("x-goog-api-key") || "";
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const prompt = body.contents?.[0]?.parts?.[0]?.text || "";
+        if (prompt.includes("sổ tay ngắn gọn")) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ tone: "Hài hước", characters: [], terms: [] }) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        batchCalls++;
+        const jsonStart = prompt.indexOf("{");
+        const inputMap = JSON.parse(prompt.slice(jsonStart)) as Record<string, string>;
+        const keys = Object.keys(inputMap);
+
+        // Simulate slow stalled socket on slow-key-1 during opening Batch 0 to test LLM_OPENING_BATCH_MS failover
+        if (usedKey === "slow-key-1" && keys.includes("0")) {
+          keysTriedOnOpen.push(usedKey);
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(resolve, 1_500);
+            init?.signal?.addEventListener("abort", () => {
+              clearTimeout(t);
+              reject(new DOMException("Aborted", "AbortError"));
+            }, { once: true });
+          });
+        }
+        if (keys.includes("0")) keysTriedOnOpen.push(usedKey);
+
+        const outMap: Record<string, string> = {};
+        for (const k of keys) {
+          // Permanently omit cue #450 even during recovery so completedBatches release is exercised
+          if (k === "450") continue;
+          outMap[k] = `Phụ đề lazy dòng ${Number(k) + 1}`;
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(outMap) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      (TIMEOUTS.SUBTITLE as { LLM_OPENING_BATCH_MS: number }).LLM_OPENING_BATCH_MS = 120;
+
+      // 1) Open seg-0 [0..60s] with lazyLookahead: true -> slow-key-1 fails over in ~120ms to fast-key-2;
+      //    only Batch 0 + Batch 1 (lookahead buffer) translate and then worker pauses idle!
+      let fullResolved = false;
+      const seg0 = await translateVttWithGemini(vttLazy, {
+        apiKey: "slow-key-1,fast-key-2",
+        cacheDir: "",
+        targetLang: "vi",
+        waitBudgetMs: 8_000,
+        segmentRange: { startSec: 0, endSec: 60 },
+        lazyLookahead: true,
+        onFullReady: () => {
+          fullResolved = true;
+        },
+      });
+      expect(seg0).not.toBeNull();
+      expect(seg0!.isPartial).toBe(true);
+      expect(seg0!.segmentComplete).toBe(true);
+      expect(seg0!.vtt).toContain("Phụ đề lazy dòng 1");
+      expect(keysTriedOnOpen).toContain("slow-key-1");
+      expect(keysTriedOnOpen).toContain("fast-key-2");
+
+      // Wait 120ms: lazy mode MUST pause after Batch 0 + 1 lookahead batch (<< 6 total batches)
+      await new Promise((r) => setTimeout(r, 120));
+      expect(batchCalls).toBeLessThanOrEqual(4);
+      expect(fullResolved).toBe(false);
+
+      // 2) Jump to minute 15 (900..960s containing stubborn omitted cue #450):
+      //    completedBatches releases immediately (<250ms) instead of hanging up to 10s!
+      const tSeek = Date.now();
+      const segFar = await translateVttWithGemini(vttLazy, {
+        apiKey: "fast-key-2",
+        cacheDir: "",
+        targetLang: "vi",
+        waitBudgetMs: 10_000,
+        segmentRange: { startSec: 900, endSec: 960 },
+        lazyLookahead: true,
+      });
+      expect(Date.now() - tSeek).toBeLessThan(800);
+      expect(segFar).not.toBeNull();
+      expect(segFar!.segmentComplete).toBe(true);
+      expect(segFar!.vtt).toContain("Phụ đề lazy dòng 460");
+      expect(fullResolved).toBe(false);
+
+      // 3) Calling without segmentRange triggers wakeAll() and completes the remaining untouched batches
+      const eagerFull = await translateVttWithGemini(vttLazy, {
+        apiKey: "fast-key-2",
+        cacheDir: "",
+        targetLang: "vi",
+        waitBudgetMs: 10_000,
+      });
+      expect(eagerFull).not.toBeNull();
+      expect(eagerFull!.vtt).toContain("Phụ đề lazy dòng 200");
+      expect(fullResolved).toBe(true);
+    } finally {
+      (TIMEOUTS.SUBTITLE as { LLM_OPENING_BATCH_MS: number }).LLM_OPENING_BATCH_MS = prevOpenTimeout;
+      globalThis.fetch = realFetch;
+      clearTmdbMediaHintCache();
+    }
+  });
+
+  it("preempts busy lookahead batch for urgent mid-episode seeks with fast timeout failover, and resumes from partial disk checkpoints", async () => {
+    clearTmdbMediaHintCache();
+    const tmpDir = await mkdtemp(path.join(tmpdir(), "strix-partial-cp-"));
+    const realFetch = globalThis.fetch;
+    const prevUrgentTimeout = TIMEOUTS.SUBTITLE.LLM_URGENT_BATCH_MS;
+    const prevLazyIdle = TIMEOUTS.SUBTITLE.LLM_LAZY_IDLE_MS;
+
+    const makeFmt = (sec: number) => {
+      const whole = Math.floor(sec);
+      const ms = Math.round((sec - whole) * 1000);
+      const h = String(Math.floor(whole / 3600)).padStart(2, "0");
+      const m = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
+      const ss = String(whole % 60).padStart(2, "0");
+      return `${h}:${m}:${ss}.${String(ms).padStart(3, "0")}`;
+    };
+
+    const vttCp =
+      "WEBVTT\n\n" +
+      Array.from({ length: 420 }, (_, i) => {
+        const s = i * 2;
+        return `${makeFmt(s)} --> ${makeFmt(s + 1.5)}\nCheckpoint dialogue line ${i + 1}`;
+      }).join("\n\n") +
+      "\n";
+
+    let slowLookaheadDoneAt = 0;
+    let urgentSeekDoneAt = 0;
+    const keysTriedOnUrgent: string[] = [];
+    const seenBatchStarts: number[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+        const hdrs = new Headers(init?.headers);
+        const usedKey = hdrs.get("x-goog-api-key") || "";
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const prompt = body.contents?.[0]?.parts?.[0]?.text || "";
+        if (prompt.includes("sổ tay ngắn gọn")) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ tone: "Hành động", characters: [], terms: [] }) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const jsonStart = prompt.indexOf("{");
+        const inputMap = JSON.parse(prompt.slice(jsonStart)) as Record<string, string>;
+        const keys = Object.keys(inputMap);
+        const firstIdx = Math.min(...keys.map(Number));
+        seenBatchStarts.push(firstIdx);
+
+        // Simulate slow Batch 1 lookahead (350ms) while urgent seek to Batch 4+ (cue >= 250) arrives
+        if (firstIdx >= 25 && firstIdx < 120) {
+          await new Promise((r) => setTimeout(r, 350));
+          slowLookaheadDoneAt = Date.now();
+        }
+        if (firstIdx >= 250) {
+          keysTriedOnUrgent.push(usedKey);
+          if (usedKey === "slow-urgent-1") {
+            await new Promise<void>((resolve, reject) => {
+              const t = setTimeout(resolve, 1_500);
+              init?.signal?.addEventListener("abort", () => {
+                clearTimeout(t);
+                reject(new DOMException("Aborted", "AbortError"));
+              }, { once: true });
+            });
+          }
+          urgentSeekDoneAt = Date.now();
+        }
+
+        const outMap: Record<string, string> = {};
+        for (const k of keys) {
+          outMap[k] = `Đã dịch checkpoint câu ${Number(k) + 1}`;
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(outMap) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      (TIMEOUTS.SUBTITLE as { LLM_URGENT_BATCH_MS: number }).LLM_URGENT_BATCH_MS = 100;
+      (TIMEOUTS.SUBTITLE as { LLM_LAZY_IDLE_MS: number }).LLM_LAZY_IDLE_MS = 250;
+
+      // 1) Open seg-0 (Batch 0 fast, Batch 1 lookahead takes 350ms). While Batch 1 is still running at 50ms,
+      //    jump to [700..760s] -> urgent slot preempts AND fails over in 100ms, finishing BEFORE Batch 1 (350ms)!
+      const seg0Res = await translateVttWithGemini(vttCp, {
+        apiKey: "slow-urgent-1,fast-urgent-2",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 8_000,
+        segmentRange: { startSec: 0, endSec: 60 },
+        lazyLookahead: true,
+      });
+      expect(seg0Res).not.toBeNull();
+      await new Promise((r) => setTimeout(r, 40));
+
+      const seekRes = await translateVttWithGemini(vttCp, {
+        apiKey: "slow-urgent-1,fast-urgent-2",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 8_000,
+        segmentRange: { startSec: 700, endSec: 760 },
+        lazyLookahead: true,
+      });
+      expect(seekRes).not.toBeNull();
+      expect(seekRes!.segmentComplete).toBe(true);
+      expect(seekRes!.vtt).toContain("Đã dịch checkpoint câu 360");
+      expect(keysTriedOnUrgent).toContain("slow-urgent-1");
+      expect(keysTriedOnUrgent).toContain("fast-urgent-2");
+      expect(urgentSeekDoneAt).toBeGreaterThan(0);
+      if (slowLookaheadDoneAt > 0) {
+        expect(urgentSeekDoneAt).toBeLessThan(slowLookaheadDoneAt);
+      }
+
+      // 2) Wait past lazy idle timeout (~250ms after Batch 1 finishes at ~350ms) so inFlightJobs clears -> .partial.json persists
+      await new Promise((r) => setTimeout(r, 700));
+      const filesMid = await readdir(tmpDir);
+      expect(filesMid.some((f) => f.endsWith(".partial.json"))).toBe(true);
+      expect(filesMid.some((f) => f.endsWith(".vtt"))).toBe(false);
+
+      // 3) Resume after restart/idle: seg-0 hydrates directly from .partial.json with 0 new Gemini calls!
+      const callsBeforeResume = seenBatchStarts.length;
+      const resumedSeg0 = await translateVttWithGemini(vttCp, {
+        apiKey: "fast-urgent-2",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 8_000,
+        segmentRange: { startSec: 0, endSec: 60 },
+        lazyLookahead: true,
+      });
+      expect(resumedSeg0).not.toBeNull();
+      expect(resumedSeg0!.vtt).toContain("Đã dịch checkpoint câu 1");
+      // Batch 0 and Batch 1 were already hydrated from checkpoint -> never re-requested!
+      expect(seenBatchStarts.slice(callsBeforeResume).some((idx) => idx === 0)).toBe(false);
+
+      // 4) Eager finish writes full .vtt and deletes .partial.json
+      const fullDone = await translateVttWithGemini(vttCp, {
+        apiKey: "fast-urgent-2",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 10_000,
+      });
+      expect(fullDone).not.toBeNull();
+      expect(fullDone!.isPartial).toBe(false);
+      const filesEnd = await readdir(tmpDir);
+      expect(filesEnd.some((f) => f.endsWith(".vtt"))).toBe(true);
+      expect(filesEnd.some((f) => f.endsWith(".partial.json"))).toBe(false);
+    } finally {
+      (TIMEOUTS.SUBTITLE as { LLM_URGENT_BATCH_MS: number }).LLM_URGENT_BATCH_MS = prevUrgentTimeout;
+      (TIMEOUTS.SUBTITLE as { LLM_LAZY_IDLE_MS: number }).LLM_LAZY_IDLE_MS = prevLazyIdle;
+      globalThis.fetch = realFetch;
+      clearTmdbMediaHintCache();
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });

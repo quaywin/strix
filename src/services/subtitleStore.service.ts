@@ -115,7 +115,7 @@ export class SubtitleStore {
   private readonly releaseByUrl = new TtlCache<string>(
     CONFIG.SUBTITLE_CACHE_TTL_MS,
   );
-  private readonly partialLlmUrls = new TtlCache<boolean>(180_000);
+  private readonly partialLlmUrls = new TtlCache<boolean>(CONFIG.SUBTITLE_CACHE_TTL_MS);
   private readonly partialSegmentState = new TtlCache<boolean>(30_000);
   private inFlightSubtitles = new Map<string, InFlightEntry<string>>();
   private inFlightProviderFallbacks = new Map<string, InFlightEntry<string | null>>();
@@ -496,6 +496,7 @@ export class SubtitleStore {
         targetLang: parsed.targetLang,
         mediaHint,
         segmentRange,
+        lazyLookahead: Boolean(segmentRange),
         signal,
         onFullReady: (fullVtt) => {
           this.partialLlmUrls.delete(url);
@@ -512,7 +513,7 @@ export class SubtitleStore {
         throw new Error("Gemini subtitle translation failed");
       }
       if (llmRes.isPartial) {
-        this.partialLlmUrls.set(url, true, 180_000);
+        this.partialLlmUrls.set(url, true, CONFIG.SUBTITLE_CACHE_TTL_MS);
         if (segmentRange) {
           this.partialSegmentState.set(
             `${url}|${segmentRange.startSec}|${segmentRange.endSec ?? ""}`,
@@ -765,7 +766,7 @@ export class SubtitleStore {
     this.deadSubtitleUrlCache.delete(url);
     this.unupgradedQualityCache.delete(url);
     if (llmRes.isPartial) {
-      this.partialLlmUrls.set(url, true, 180_000);
+      this.partialLlmUrls.set(url, true, CONFIG.SUBTITLE_CACHE_TTL_MS);
       this.subCache.set(url, llmRes.vtt, 15_000);
       logger.info(
         `ProxySub quality-upgrade -> Gemini (${llmRes.translatedCues}/${llmRes.totalCues} opening cues ready; finishing rest in background) (${language})`,

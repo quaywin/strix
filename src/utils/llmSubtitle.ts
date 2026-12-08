@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CONFIG, getGeminiApiKeys, TIMEOUTS } from "../config";
 import { logger } from "../logger";
@@ -12,11 +12,12 @@ const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models
 const OPENING_BATCH_TARGET = 26;
 const OPENING_BATCH_MIN = 20;
 const OPENING_BATCH_MAX = 36;
-const REGULAR_BATCH_TARGET = 120;
-const REGULAR_BATCH_MIN = 95;
-const REGULAR_BATCH_MAX = 145;
+const REGULAR_BATCH_TARGET = 90;
+const REGULAR_BATCH_MIN = 70;
+const REGULAR_BATCH_MAX = 110;
 const RECOVERY_BATCH_SIZE = 45;
 const BATCH_CONCURRENCY = 2;
+const LOOKAHEAD_BUFFER_SEC = 180;
 const SCENE_CHUNKING_GAP_SEC = 2.5;
 const SCENE_BREAK_GAP_SEC = 8;
 const GLOSSARY_MIN_CUES = 60;
@@ -61,6 +62,7 @@ export interface TranslateVttOptions {
   fallbackVtt?: string;
   mediaHint?: string;
   segmentRange?: { startSec: number; endSec?: number };
+  lazyLookahead?: boolean;
   onFullReady?: (fullVtt: string) => void;
 }
 
@@ -74,6 +76,7 @@ interface InFlightLlmJob {
   isFirstBatchSettled: () => boolean;
   hasRangeCoverage: (startSec: number, endSec?: number) => boolean;
   prioritizeRange: (startSec: number, endSec?: number) => void;
+  wakeAll: () => void;
   subscribeBatchDone: (cb: () => void) => () => void;
   getProgressiveSnapshot: () => {
     vtt: string;
@@ -437,6 +440,12 @@ async function readDiskCache(
   }
 }
 
+async function writeAtomicFile(target: string, content: string): Promise<void> {
+  const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  await writeFile(tmp, content, "utf8");
+  await rename(tmp, target);
+}
+
 async function writeDiskCache(
   cacheDir: string,
   key: string,
@@ -445,16 +454,66 @@ async function writeDiskCache(
   if (!cacheDir || !vtt.includes("-->")) return;
   try {
     await mkdir(cacheDir, { recursive: true });
-    const target = path.join(cacheDir, `${key}.vtt`);
-    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmp, vtt, "utf8");
-    await rename(tmp, target);
+    await writeAtomicFile(path.join(cacheDir, `${key}.vtt`), vtt);
   } catch (err) {
     logger.warn(
       `Failed writing Gemini subtitle disk cache: ${err instanceof Error ? err.message : err}`,
       "SubtitleService",
     );
   }
+}
+
+async function readPartialDiskCache(
+  cacheDir: string,
+  key: string,
+): Promise<Record<string, string> | null> {
+  if (!cacheDir) return null;
+  try {
+    const raw = await readFile(path.join(cacheDir, `${key}.partial.json`), "utf8");
+    const parsed = JSON.parse(raw) as { v?: string; cues?: Record<string, unknown> };
+    if (!parsed || parsed.v !== CACHE_SCHEMA_VERSION || !parsed.cues || typeof parsed.cues !== "object") {
+      return null;
+    }
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.cues)) {
+      if (typeof v === "string" && v.length > 0) {
+        clean[k] = v;
+      }
+    }
+    return Object.keys(clean).length > 0 ? clean : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writePartialDiskCache(
+  cacheDir: string,
+  key: string,
+  translatableIndices: readonly number[],
+  translated: ReadonlyArray<string | undefined>,
+): Promise<void> {
+  if (!cacheDir) return;
+  const cues: Record<string, string> = {};
+  for (const idx of translatableIndices) {
+    const tr = translated[idx];
+    if (tr) cues[String(idx)] = tr;
+  }
+  if (Object.keys(cues).length === 0) return;
+  try {
+    await mkdir(cacheDir, { recursive: true });
+    await writeAtomicFile(
+      path.join(cacheDir, `${key}.partial.json`),
+      JSON.stringify({ v: CACHE_SCHEMA_VERSION, cues }),
+    );
+  } catch {}
+}
+
+async function deletePartialDiskCache(
+  cacheDir: string,
+  key: string,
+): Promise<void> {
+  if (!cacheDir) return;
+  await rm(path.join(cacheDir, `${key}.partial.json`), { force: true }).catch(() => {});
 }
 
 function buildSystemInstruction(targetLang: string, mediaHint?: string): string {
@@ -605,6 +664,7 @@ async function callGeminiBatchApi(opts: {
   contextLines: string[];
   anchorExamples: string[];
   sceneBreakIds: number[];
+  timeoutMs: number;
   signal: AbortSignal;
 }): Promise<{ status: number; translations: Record<string, string> | null }> {
   const notes: string[] = [];
@@ -658,7 +718,7 @@ async function callGeminiBatchApi(opts: {
         "x-goog-api-key": opts.apiKey,
       },
       body: JSON.stringify(body),
-      signal: withTimeoutSignal(TIMEOUTS.SUBTITLE.LLM_BATCH_MS, opts.signal),
+      signal: withTimeoutSignal(opts.timeoutMs, opts.signal),
     },
   );
   if (!res.ok) {
@@ -702,6 +762,7 @@ async function translateBatchWithFallback(opts: {
   contextLines: string[];
   anchorExamples: string[];
   sceneBreakIds: number[];
+  batchTimeoutMs?: number;
   signal: AbortSignal;
 }): Promise<Record<string, string> | null> {
   if (opts.keys.length === 0) return null;
@@ -747,6 +808,7 @@ async function translateBatchWithFallback(opts: {
         contextLines: opts.contextLines,
         anchorExamples: opts.anchorExamples,
         sceneBreakIds: opts.sceneBreakIds,
+        timeoutMs: opts.batchTimeoutMs ?? TIMEOUTS.SUBTITLE.LLM_BATCH_MS,
         signal: opts.signal,
       });
       lastStatus = res.status;
@@ -777,6 +839,19 @@ async function translateBatchWithFallback(opts: {
       }
     } catch {
       if (opts.signal.aborted) return null;
+      lastStatus = 408;
+      if (opts.keys.length > 1) {
+        keysTried++;
+        localKeyIdx = (usedIdx + 1) % opts.keys.length;
+        activeKeyIdx = localKeyIdx;
+        logger.warn(
+          `Gemini API key #${usedIdx + 1} timed out (${opts.batchTimeoutMs ?? TIMEOUTS.SUBTITLE.LLM_BATCH_MS}ms); rotating to backup key #${localKeyIdx + 1}`,
+          "SubtitleService",
+        );
+        if (keysTried < opts.keys.length) {
+          attempts.splice(i + 1, 0, { model: attempt.model, delayMs: 0 });
+        }
+      }
     }
   }
   logger.warn(
@@ -851,33 +926,65 @@ export async function translateVttWithGemini(
     let translatedCount = 0;
     let firstBatchSucceeded = false;
     let firstBatchSettled = false;
+    let eagerAll = !opts.lazyLookahead;
 
     const startedBatches = new Set<number>([0]);
+    const completedBatches = new Set<number>();
+    const urgentBatches = new Set<number>();
     const priorityQueue: number[] = [];
 
+    const demandListeners = new Set<() => void>();
+    const notifyDemand = () => {
+      for (const cb of demandListeners) {
+        try {
+          cb();
+        } catch {}
+      }
+    };
+
     const prioritizeRange = (startSec: number, endSec?: number): void => {
-      let firstMatched = -1;
+      const baseEnd = endSec ?? startSec + 60;
+      const horizonEnd = baseEnd + LOOKAHEAD_BUFFER_SEC;
+      let queuedLookahead = false;
       for (let bIdx = 1; bIdx < batches.length; bIdx++) {
         const bound = batchBounds[bIdx]!;
-        if (
+        const overlapsTarget =
           bound.endSec >= startSec &&
-          (endSec === undefined || bound.startSec <= endSec)
-        ) {
-          if (firstMatched === -1) firstMatched = bIdx;
+          (endSec === undefined || bound.startSec <= endSec);
+        if (overlapsTarget) {
+          urgentBatches.add(bIdx);
           if (!startedBatches.has(bIdx) && !priorityQueue.includes(bIdx)) {
             priorityQueue.push(bIdx);
           }
+          const nextIdx = bIdx + 1;
+          if (
+            !queuedLookahead &&
+            nextIdx < batches.length &&
+            batchBounds[nextIdx]!.startSec <= horizonEnd &&
+            !startedBatches.has(nextIdx) &&
+            !priorityQueue.includes(nextIdx)
+          ) {
+            priorityQueue.push(nextIdx);
+            queuedLookahead = true;
+          }
+          continue;
+        }
+        if (
+          !queuedLookahead &&
+          bound.startSec <= horizonEnd &&
+          bound.endSec >= startSec &&
+          !startedBatches.has(bIdx) &&
+          !priorityQueue.includes(bIdx)
+        ) {
+          priorityQueue.push(bIdx);
+          queuedLookahead = true;
         }
       }
-      // Pre-arm the immediately following batch so playback continues smoothly after seeking.
-      if (
-        firstMatched > 0 &&
-        firstMatched + 1 < batches.length &&
-        !startedBatches.has(firstMatched + 1) &&
-        !priorityQueue.includes(firstMatched + 1)
-      ) {
-        priorityQueue.push(firstMatched + 1);
-      }
+      notifyDemand();
+    };
+    const wakeAll = (): void => {
+      eagerAll = true;
+      notifyDemand();
     };
     if (opts.segmentRange) {
       prioritizeRange(opts.segmentRange.startSec, opts.segmentRange.endSec);
@@ -898,7 +1005,7 @@ export async function translateVttWithGemini(
     });
 
     const bgController = new AbortController();
-    const batchConcurrency = keys.length >= 2 ? 3 : BATCH_CONCURRENCY;
+    const eagerConcurrency = keys.length >= 2 ? 3 : BATCH_CONCURRENCY;
 
     const buildBatchContext = (cueIdxList: number[]) => {
       const payload: Record<string, string> = {};
@@ -927,6 +1034,7 @@ export async function translateVttWithGemini(
       cueIdxList: number[],
       anchorExamples: string[],
       glossaryNote: string | null,
+      batchTimeoutMs?: number,
     ): Promise<void> => {
       const { payload, sceneBreakIds, contextLines } = buildBatchContext(cueIdxList);
       const out = await translateBatchWithFallback({
@@ -940,6 +1048,7 @@ export async function translateVttWithGemini(
         contextLines,
         anchorExamples,
         sceneBreakIds,
+        batchTimeoutMs,
         signal: bgController.signal,
       });
       if (out) {
@@ -960,36 +1069,119 @@ export async function translateVttWithGemini(
     };
 
     const hasRangeCoverage = (startSec: number, endSec?: number): boolean => {
+      let allTranslated = true;
+      let anyTranslatedInRange = false;
       for (const cueIdx of translatableIndices) {
         const cue = layout.cues[cueIdx]!;
         if (
           cue.endSec >= startSec &&
           (endSec === undefined || cue.startSec <= endSec)
         ) {
-          if (translated[cueIdx] === undefined) return false;
+          if (translated[cueIdx] === undefined) {
+            allTranslated = false;
+          } else {
+            anyTranslatedInRange = true;
+          }
+        }
+      }
+      if (allTranslated) return true;
+      if (!anyTranslatedInRange) return false;
+      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+        const bound = batchBounds[bIdx]!;
+        if (
+          bound.endSec >= startSec &&
+          (endSec === undefined || bound.startSec <= endSec) &&
+          !completedBatches.has(bIdx)
+        ) {
+          return false;
         }
       }
       return true;
     };
+
+    const waitForDemandOrIdle = (): Promise<"demand" | "idle"> =>
+      new Promise((resolve) => {
+        if (
+          bgController.signal.aborted ||
+          eagerAll ||
+          priorityQueue.some((b) => b > 0 && !startedBatches.has(b))
+        ) {
+          return resolve("demand");
+        }
+        let settled = false;
+        const finish = (tag: "demand" | "idle") => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          demandListeners.delete(onDemand);
+          bgController.signal.removeEventListener("abort", onAbort);
+          resolve(tag);
+        };
+        const onDemand = () => finish("demand");
+        const onAbort = () => finish("idle");
+        const timer = setTimeout(
+          () => finish("idle"),
+          TIMEOUTS.SUBTITLE.LLM_LAZY_IDLE_MS,
+        );
+        demandListeners.add(onDemand);
+        bgController.signal.addEventListener("abort", onAbort, { once: true });
+      });
 
     const runAll = async (): Promise<{
       vtt: string;
       translatedCues: number;
       persistedToDisk: boolean;
     } | null> => {
+      let partialFlushChain: Promise<void> = Promise.resolve();
+      const schedulePartialFlush = () => {
+        if (!cacheDir || translatedCount === 0) return;
+        partialFlushChain = partialFlushChain.then(() =>
+          writePartialDiskCache(cacheDir, cacheKey, translatableIndices, translated),
+        );
+      };
+
       try {
         const startMs = Date.now();
-        // Phase 1: Run Batch 0 (~26 opening cues) in parallel with 1-pass global glossary
-        // (and any cold mid-episode seek batch if requested right at start).
+        // Hydrate any previously saved partial checkpoint so paused/restarted episodes resume instantly.
+        const partialSaved = await readPartialDiskCache(cacheDir, cacheKey);
+        if (partialSaved) {
+          for (const cueIdx of translatableIndices) {
+            const saved = partialSaved[String(cueIdx)];
+            if (saved && !translated[cueIdx]) {
+              const sanitized = sanitizeTranslatedCueForVtt(saved);
+              if (sanitized) {
+                translated[cueIdx] = sanitized;
+                translatedCount++;
+              }
+            }
+          }
+          if (translatedCount > 0) {
+            firstBatchSucceeded = true;
+          }
+          for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+            if (batches[bIdx]!.every((idx) => translated[idx] !== undefined)) {
+              startedBatches.add(bIdx);
+              completedBatches.add(bIdx);
+            }
+          }
+        }
+
+        // Phase 1: Run fast opening batch (~26 cues, 10s attempt timeout) in parallel
+        // with 1-pass global glossary (and any cold mid-episode seek batch).
         const openingBatch = batches[0]!;
+        const remainingBatchesToRun = batches.some((_, idx) => !completedBatches.has(idx));
         const initialSeekBatchIdx =
-          priorityQueue.length > 0 ? priorityQueue.shift()! : -1;
-        if (initialSeekBatchIdx > 0) {
+          opts.segmentRange &&
+          opts.segmentRange.startSec > batchBounds[0]!.endSec &&
+          priorityQueue.length > 0
+            ? priorityQueue.shift()!
+            : -1;
+        if (initialSeekBatchIdx > 0 && !completedBatches.has(initialSeekBatchIdx)) {
           startedBatches.add(initialSeekBatchIdx);
         }
 
         const glossaryPromise =
-          translatableIndices.length >= GLOSSARY_MIN_CUES
+          remainingBatchesToRun && translatableIndices.length >= GLOSSARY_MIN_CUES
             ? buildGlobalGlossary({
                 keys,
                 model: primaryModel,
@@ -1003,36 +1195,63 @@ export async function translateVttWithGemini(
               }).catch(() => null)
             : Promise.resolve(null);
 
-        const openingTask = runSingleBatch(openingBatch, [], null).then(
-          async () => {
-            const openingMissed = openingBatch.filter(
-              (idx) => translated[idx] === undefined,
-            );
-            if (openingMissed.length > 0 && openingMissed.length < openingBatch.length) {
-              await runSingleBatch(openingMissed, [], null);
-            }
-            if (translatedCount > 0) {
-              firstBatchSucceeded = true;
-            }
-            firstBatchSettled = true;
-            resolveFirstBatch();
-            notifyBatchDone();
-          },
-        );
+        const openingTask = completedBatches.has(0)
+          ? Promise.resolve().then(() => {
+              firstBatchSettled = true;
+              resolveFirstBatch();
+              notifyBatchDone();
+            })
+          : runSingleBatch(
+              openingBatch,
+              [],
+              null,
+              TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
+            ).then(async () => {
+              const openingMissed = openingBatch.filter(
+                (idx) => translated[idx] === undefined,
+              );
+              if (openingMissed.length > 0 && openingMissed.length < openingBatch.length) {
+                await runSingleBatch(
+                  openingMissed,
+                  [],
+                  null,
+                  TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
+                );
+              }
+              completedBatches.add(0);
+              if (translatedCount > 0) {
+                firstBatchSucceeded = true;
+              }
+              firstBatchSettled = true;
+              resolveFirstBatch();
+              notifyBatchDone();
+              schedulePartialFlush();
+            });
 
         const initialSeekTask =
-          initialSeekBatchIdx > 0
-            ? runSingleBatch(batches[initialSeekBatchIdx]!, [], null).then(
-                async () => {
-                  const seekBatch = batches[initialSeekBatchIdx]!;
-                  const seekMissed = seekBatch.filter(
-                    (idx) => translated[idx] === undefined,
+          initialSeekBatchIdx > 0 && !completedBatches.has(initialSeekBatchIdx)
+            ? runSingleBatch(
+                batches[initialSeekBatchIdx]!,
+                [],
+                null,
+                TIMEOUTS.SUBTITLE.LLM_URGENT_BATCH_MS,
+              ).then(async () => {
+                const seekBatch = batches[initialSeekBatchIdx]!;
+                const seekMissed = seekBatch.filter(
+                  (idx) => translated[idx] === undefined,
+                );
+                if (seekMissed.length > 0 && seekMissed.length < seekBatch.length) {
+                  await runSingleBatch(
+                    seekMissed,
+                    [],
+                    null,
+                    TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
                   );
-                  if (seekMissed.length > 0 && seekMissed.length < seekBatch.length) {
-                    await runSingleBatch(seekMissed, [], null);
-                  }
-                },
-              )
+                }
+                completedBatches.add(initialSeekBatchIdx);
+                notifyBatchDone();
+                schedulePartialFlush();
+              })
             : Promise.resolve();
 
         const [, , glossaryNote] = await Promise.all([
@@ -1050,7 +1269,8 @@ export async function translateVttWithGemini(
           }
         }
 
-        // Phase 2: Dynamic priority queue (sought mid-episode segments jump ahead of FIFO order).
+        // Phase 2: Dynamic priority + lazy-lookahead queue (pauses when buffer is satisfied).
+        let exitedOnIdle = false;
         if (batches.length > 1) {
           const nextPendingBatchIdx = (): number | null => {
             while (priorityQueue.length > 0) {
@@ -1060,28 +1280,104 @@ export async function translateVttWithGemini(
                 return candidate;
               }
             }
-            for (let b = 1; b < batches.length; b++) {
-              if (!startedBatches.has(b)) {
-                startedBatches.add(b);
-                return b;
+            if (eagerAll) {
+              for (let b = 1; b < batches.length; b++) {
+                if (!startedBatches.has(b)) {
+                  startedBatches.add(b);
+                  return b;
+                }
               }
             }
             return null;
           };
-          const workerCount = Math.min(batchConcurrency, batches.length - 1);
-          await Promise.all(
-            Array.from({ length: workerCount }, async () => {
-              while (!bgController.signal.aborted) {
-                const nextIdx = nextPendingBatchIdx();
-                if (nextIdx === null) break;
-                await runSingleBatch(
-                  batches[nextIdx]!,
-                  anchorExamples,
-                  glossaryNote,
-                );
+
+          const runPhase2Batch = async (bIdx: number): Promise<void> => {
+            const batchCues = batches[bIdx]!;
+            const attemptTimeout = urgentBatches.has(bIdx)
+              ? TIMEOUTS.SUBTITLE.LLM_URGENT_BATCH_MS
+              : TIMEOUTS.SUBTITLE.LLM_BATCH_MS;
+            await runSingleBatch(batchCues, anchorExamples, glossaryNote, attemptTimeout);
+            const missed = batchCues.filter((idx) => translated[idx] === undefined);
+            if (missed.length > 0 && missed.length <= 12 && missed.length < batchCues.length) {
+              await runSingleBatch(
+                missed,
+                anchorExamples,
+                glossaryNote,
+                TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
+              );
+            }
+            completedBatches.add(bIdx);
+            notifyBatchDone();
+            schedulePartialFlush();
+          };
+
+          // Coordinator + worker pool: stays 1-at-a-time for lazy background lookahead under 15 RPM,
+          // opens a 2nd preemption slot if an urgent seek arrives while lookahead is busy,
+          // and scales up to eagerConcurrency whenever eagerAll is enabled.
+          const activeWorkers = new Set<Promise<void>>();
+          while (!bgController.signal.aborted) {
+            const hasUrgentQueued = priorityQueue.some(
+              (b) => b > 0 && !startedBatches.has(b) && urgentBatches.has(b),
+            );
+            const maxWorkers = eagerAll
+              ? Math.min(eagerConcurrency, batches.length - 1)
+              : hasUrgentQueued
+                ? 2
+                : 1;
+            let launched = false;
+            while (activeWorkers.size < maxWorkers) {
+              const nextIdx = nextPendingBatchIdx();
+              if (nextIdx === null) break;
+              launched = true;
+              const p = runPhase2Batch(nextIdx).finally(() => {
+                activeWorkers.delete(p);
+              });
+              activeWorkers.add(p);
+            }
+            if (activeWorkers.size > 0) {
+              if (!launched || activeWorkers.size >= maxWorkers) {
+                const cleanupListeners: Array<() => void> = [];
+                await Promise.race([
+                  ...activeWorkers,
+                  ...(!eagerAll && activeWorkers.size < 2
+                    ? [
+                        new Promise<void>((resolve) => {
+                          const onDemand = () => {
+                            if (
+                              priorityQueue.some(
+                                (b) => b > 0 && !startedBatches.has(b) && urgentBatches.has(b),
+                              )
+                            ) {
+                              resolve();
+                            }
+                          };
+                          demandListeners.add(onDemand);
+                          cleanupListeners.push(() => demandListeners.delete(onDemand));
+                        }),
+                      ]
+                    : []),
+                ]);
+                for (const fn of cleanupListeners) fn();
               }
-            }),
-          );
+              continue;
+            }
+            if (startedBatches.size >= batches.length) {
+              break;
+            }
+            const wakeReason = await waitForDemandOrIdle();
+            if (wakeReason === "idle") {
+              exitedOnIdle = true;
+              break;
+            }
+          }
+          if (activeWorkers.size > 0) {
+            await Promise.all(activeWorkers);
+          }
+        }
+
+        if (exitedOnIdle) {
+          await partialFlushChain;
+          return null;
         }
 
         // Phase 3: Small-batch multi-round recovery (45 cues/chunk) for missed cues.
@@ -1120,6 +1416,7 @@ export async function translateVttWithGemini(
             `Gemini translation yielded too few translated lines (${translatedCount}/${translatableIndices.length})`,
             "SubtitleService",
           );
+          await partialFlushChain;
           return null;
         }
 
@@ -1127,8 +1424,12 @@ export async function translateVttWithGemini(
         const persistRatio =
           translatableIndices.length >= 20 ? MIN_DISK_CACHE_RATIO : 0.01;
         const persistedToDisk = ratio >= persistRatio;
+        await partialFlushChain;
         if (persistedToDisk) {
           await writeDiskCache(cacheDir, cacheKey, fullVtt);
+          await deletePartialDiskCache(cacheDir, cacheKey);
+        } else {
+          await writePartialDiskCache(cacheDir, cacheKey, translatableIndices, translated);
         }
         logger.info(
           `Gemini translated ${translatedCount}/${translatableIndices.length} cues (${batches.length} scene batches, glossary=${Boolean(glossaryNote)}, disk=${persistedToDisk}) in ${Date.now() - startMs}ms`,
@@ -1149,6 +1450,7 @@ export async function translateVttWithGemini(
       isFirstBatchSettled: () => firstBatchSettled,
       hasRangeCoverage,
       prioritizeRange,
+      wakeAll,
       subscribeBatchDone: (cb) => {
         batchListeners.add(cb);
         return () => batchListeners.delete(cb);
@@ -1179,8 +1481,13 @@ export async function translateVttWithGemini(
   const segRange = opts.segmentRange;
   if (segRange) {
     job.prioritizeRange(segRange.startSec, segRange.endSec);
+  } else if (!opts.lazyLookahead) {
+    job.wakeAll();
   }
-  const isJoiningActiveJob = !createdNewJob && job.isFirstBatchSettled();
+  const isJoiningActiveJob =
+    !createdNewJob &&
+    job.isFirstBatchSettled() &&
+    Boolean(segRange || opts.lazyLookahead);
   if (isJoiningActiveJob) {
     const rangeReadyNow =
       !segRange || job.hasRangeCoverage(segRange.startSec, segRange.endSec);
