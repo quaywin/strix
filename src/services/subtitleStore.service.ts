@@ -25,6 +25,7 @@ import {
   decodeSubtitleBuffer,
   extractDurationFromVtt,
   inferLanguageFromUrl,
+  isMachineTranslatedSubtitleUrl,
   isWyzieSubtitleUrl,
   mergeHlsVttSegments,
   normalizeSubtitleTracks,
@@ -408,7 +409,7 @@ export class SubtitleStore {
       );
     }
     const coalesceKey =
-      isLlmSubtitleUrl(url) && isPartial && segmentRange
+      isLlmSubtitleUrl(url) && segmentRange
         ? `${url}#seg:${segmentRange.startSec}:${segmentRange.endSec ?? ""}`
         : url;
     try {
@@ -998,9 +999,17 @@ export class SubtitleStore {
       if (q.cueCount === 0 && backups.length === 0) {
         throw new Error("Subtitle response yielded invalid or empty WebVTT");
       }
+      const isDirectMtToUpgrade =
+        Boolean(CONFIG.GEMINI_API_KEY) &&
+        allowQualityUpgrade &&
+        allowLlmUpgrade &&
+        isMachineTranslatedSubtitleUrl(url) &&
+        canonicalizeLanguageCode(langHint) === "vi";
       if (
         isLlmSubtitleUrl(url) ||
-        (q.isAcceptable && q.cueCount >= (backups.length > 0 ? 5 : 1))
+        (!isDirectMtToUpgrade &&
+          q.isAcceptable &&
+          q.cueCount >= (backups.length > 0 ? 5 : 1))
       ) {
         this.unupgradedQualityCache.delete(url);
         if (!this.partialLlmUrls.get(url)) {

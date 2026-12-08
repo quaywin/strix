@@ -1438,15 +1438,18 @@ export class VideoScraperService {
         targetPayload.subCandidates,
       );
 
-      // Synthesize a clean Vietnamese AI track from English when no Vietnamese track exists anywhere.
+      // Synthesize a clean Vietnamese AI track from English when no human Vietnamese
+      // track exists (do not let Wyzie `/translate` Google Translate block Gemini AI).
       const wantsVi =
         CONFIG.SUBTITLE_LANGUAGES === "*" ||
         CONFIG.SUBTITLE_LANGUAGES.includes("vi");
       if (CONFIG.GEMINI_API_KEY && wantsVi) {
-        const hasVi = targetPayload.subCandidates.some(
-          (c) => canonicalizeLanguageCode(c.language || c.label) === "vi",
+        const hasHumanVi = targetPayload.subCandidates.some(
+          (c) =>
+            canonicalizeLanguageCode(c.language || c.label) === "vi" &&
+            !isMachineTranslatedSubtitleUrl(c.url),
         );
-        if (!hasVi) {
+        if (!hasHumanVi) {
           const enCandidates = targetPayload.subCandidates.filter(
             (c) => canonicalizeLanguageCode(c.language || c.label) === "en",
           );
@@ -1455,6 +1458,13 @@ export class VideoScraperService {
           );
           const bestEn = enCandidates[0];
           if (bestEn) {
+            const withoutMtVi = targetPayload.subCandidates.filter(
+              (c) =>
+                !(
+                  canonicalizeLanguageCode(c.language || c.label) === "vi" &&
+                  isMachineTranslatedSubtitleUrl(c.url)
+                ),
+            );
             targetPayload.subCandidates = [
               {
                 url: buildLlmSubtitleUrl(bestEn.url, "vi"),
@@ -1463,7 +1473,7 @@ export class VideoScraperService {
                 format: "vtt",
                 isDefault: true,
               },
-              ...targetPayload.subCandidates,
+              ...withoutMtVi,
             ];
           }
         }

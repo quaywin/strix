@@ -6706,4 +6706,164 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
       await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  it("overrides Wyzie /translate machine subtitles with Vietnamese (AI) and unblocks Load-1 seg-0 during prefetch", async () => {
+    clearTmdbMediaHintCache();
+    const prevGeminiKey = CONFIG.GEMINI_API_KEY;
+    const prevTmdbKey = CONFIG.TMDB_API_KEY;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevSubdlKey = CONFIG.SUBDL_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const realFetch = globalThis.fetch;
+    const origCollect = scraperEngine.collectVideo;
+    const origWyzie = subtitleService.probeWyzieSubtitles;
+    const origSubdl = subtitleService.probeSubdlSubtitles;
+    const origVdrk = subtitleService.probeVdrkSubtitleCache;
+    const origPrefetch = subtitleService.prefetchDefaultSubtitles;
+
+    const pageUrl = "https://player.cinezo.live/embed/tv/215943001/4/2";
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\n/v1.m3u8\n");
+        }
+        if (p === "/v1.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n/seg.ts\n#EXT-X-ENDLIST\n");
+        }
+        if (p === "/seg.ts") {
+          return new Response(new Uint8Array([0x47, 0x40, 0x00, 0x10]).buffer);
+        }
+        if (p === "/en.vtt") {
+          return new Response(
+            "WEBVTT\n\n" +
+              Array.from({ length: 85 }, (_, i) => {
+                const s = i * 2;
+                const fmt = (sec: number) => {
+                  const whole = Math.floor(sec);
+                  const ms = Math.round((sec - whole) * 1000);
+                  return `00:${String(Math.floor(whole / 60)).padStart(2, "0")}:${String(whole % 60).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
+                };
+                return `${fmt(s)} --> ${fmt(s + 1.5)}\nEnglish dialogue cue ${i + 1}`;
+              }).join("\n\n") +
+              "\n",
+          );
+        }
+        if (p === "/translate") {
+          return new Response(
+            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nDịch máy của Wyzie\n",
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const wyzieMtUrl = `http://localhost:${srv.port}/translate?id=215943001&season=4&episode=2&tk=abc`;
+    const enUrl = `http://localhost:${srv.port}/en.vtt`;
+
+    try {
+      CONFIG.GEMINI_API_KEY = "test-mt-override-key";
+      CONFIG.TMDB_API_KEY = "";
+      CONFIG.WYZIE_API_KEY = "wyzie-key";
+      CONFIG.SUBDL_API_KEY = "";
+      CONFIG.SUBTITLE_AUTO_SYNC = false;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input.toString();
+        if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+          const body = JSON.parse(String(init?.body || "{}")) as {
+            contents?: Array<{ parts?: Array<{ text?: string }> }>;
+          };
+          const prompt = body.contents?.[0]?.parts?.[0]?.text || "";
+          if (prompt.includes("sổ tay ngắn gọn")) {
+            return new Response(
+              JSON.stringify({
+                candidates: [{ content: { parts: [{ text: JSON.stringify({ tone: "Kịch tính", characters: [], terms: [] }) }] } }],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          const isPhase2 = prompt.includes("Sổ tay nhân vật");
+          if (isPhase2) {
+            // Simulate slow background Phase 2: seg-0 [0..60s] must NOT wait for Phase 2 or 7s timeout!
+            await new Promise((r) => setTimeout(r, 600));
+          }
+          const jsonStart = prompt.indexOf("{");
+          const inputMap = JSON.parse(prompt.slice(jsonStart)) as Record<string, string>;
+          const outMap: Record<string, string> = {};
+          for (const k of Object.keys(inputMap)) {
+            outMap[k] = `Bản dịch Gemini số ${Number(k) + 1}`;
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify(outMap) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return realFetch(input, init);
+      }) as typeof fetch;
+
+      scraperEngine.collectVideo = async () => ({
+        url: `http://localhost:${srv.port}/master.m3u8`,
+        method: "GET",
+        resource_type: "xhr",
+        post_data: null,
+        type: "hls",
+        headers: { referer: pageUrl },
+        pageUrl,
+        discoveredTmdbId: "215943001",
+      });
+      subtitleService.probeWyzieSubtitles = async () => [
+        { url: enUrl, language: "en", format: "vtt" },
+        { url: wyzieMtUrl, language: "vi", format: "srt" },
+      ];
+      subtitleService.probeSubdlSubtitles = async () => [];
+      subtitleService.probeVdrkSubtitleCache = async () => [];
+
+      const res = await app.handle(
+        new Request(`http://localhost/scrape-video?url=${encodeURIComponent(pageUrl)}&json=1`),
+      );
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        subtitles: Array<{ label: string; language: string; rawUrl?: string; url: string; default?: boolean }>;
+      };
+      const viTracks = data.subtitles.filter((s) => s.language === "vi");
+      expect(viTracks.length).toBe(1);
+      expect(viTracks[0]!.label).toBe("Vietnamese (AI)");
+      expect(viTracks[0]!.default).toBe(true);
+      const aiUrl = viTracks[0]!.rawUrl ?? viTracks[0]!.url;
+      expect(isLlmSubtitleUrl(aiUrl)).toBe(true);
+
+      // Concurrent Load-1 request for seg-0 while prefetch is active finishes well under 400ms (never 7s)
+      const t0 = Date.now();
+      const seg0Res = await app.handle(
+        new Request(
+          `http://localhost/proxy-sub/seg-0.vtt?url=${encodeURIComponent(aiUrl)}&referer=${encodeURIComponent(pageUrl)}&lang=vi&start=0&end=60`,
+        ),
+      );
+      const seg0Ms = Date.now() - t0;
+      expect(seg0Res.status).toBe(200);
+      const seg0Text = await seg0Res.text();
+      expect(seg0Text).toContain("Bản dịch Gemini số 1");
+      expect(seg0Ms).toBeLessThan(400);
+    } finally {
+      globalThis.fetch = realFetch;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeWyzieSubtitles = origWyzie;
+      subtitleService.probeSubdlSubtitles = origSubdl;
+      subtitleService.probeVdrkSubtitleCache = origVdrk;
+      subtitleService.prefetchDefaultSubtitles = origPrefetch;
+      CONFIG.GEMINI_API_KEY = prevGeminiKey;
+      CONFIG.TMDB_API_KEY = prevTmdbKey;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBDL_API_KEY = prevSubdlKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      videoScraperService.invalidateCache(pageUrl);
+      scraperService.invalidateCache(pageUrl);
+      clearTmdbMediaHintCache();
+      srv.stop(true);
+    }
+  });
 });

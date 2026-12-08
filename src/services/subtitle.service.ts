@@ -1,5 +1,6 @@
 import { CONFIG, getSubtitleLanguagePriority } from "../config";
 import { extractAudioSpeechClusters } from "../utils/audioVad";
+import { isLlmSubtitleUrl } from "../utils/llmSubtitle";
 import {
   isMachineTranslatedSubtitleUrl,
   type RawSubtitleCandidate,
@@ -311,6 +312,10 @@ export class SubtitleService {
     }
     return Promise.all(
       targets.map(async (candidate) => {
+        // For Gemini AI tracks, warm seg-0 [0..60s] so first-load playback never stalls behind a 7s full-episode lock.
+        const warmRange = isLlmSubtitleUrl(candidate.url)
+          ? { startSec: 0, endSec: 60 }
+          : undefined;
         await this.getSubtitle(
           candidate.url,
           referer,
@@ -318,6 +323,7 @@ export class SubtitleService {
           undefined,
           candidate.language,
           false,
+          warmRange,
         ).catch(() => "");
         if (
           CONFIG.GEMINI_API_KEY &&
