@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import zlib from "node:zlib";
 import { app } from "../index";
 import { CONFIG, TIMEOUTS } from "../src/config";
@@ -10,6 +13,14 @@ import {
   isOverMaxResolution,
   proxyChunkUrl,
 } from "../src/utils/m3u8";
+import {
+  buildLlmSubtitleUrl,
+  clearTmdbMediaHintCache,
+  fetchTmdbMediaHint,
+  isLlmSubtitleUrl,
+  splitIntoSceneBatches,
+  translateVttWithGemini,
+} from "../src/utils/llmSubtitle";
 import {
   applyVttTimestampMap,
   assessSubtitleContentQuality,
@@ -5765,6 +5776,20 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
     expect(leakQuality.isAcceptable).toBe(false);
     expect(leakQuality.issues).toContain("untranslated_leak");
 
+    // Severe MT failure where <35% of lines are Vietnamese and >=35% are multi-word English sentences
+    // (observed in Wyzie /translate batch failures) is classified as wrong_language.
+    const severeEnLeakLines = [
+      ...naturalViLines.slice(0, 7),
+      ...Array.from(
+        { length: 18 },
+        (_, i) =>
+          `We need to talk about what happened at the castle before they catch us line ${i + 1}.`,
+      ),
+    ];
+    const severeQuality = assessSubtitleContentQuality(buildVtt(severeEnLeakLines), "vi");
+    expect(severeQuality.isAcceptable).toBe(false);
+    expect(severeQuality.issues).toContain("wrong_language");
+
     const shortFeatureVtt = buildVtt(naturalViLines.slice(0, 12), 5, 10);
     const tooFewQuality = assessSubtitleContentQuality(shortFeatureVtt, "vi", {
       videoDurationSec: 2700,
@@ -5849,9 +5874,11 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
     const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
     const prevSubdlKey = CONFIG.SUBDL_API_KEY;
     const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevGeminiKey = CONFIG.GEMINI_API_KEY;
     CONFIG.SUBTITLE_AUTO_SYNC = false;
     CONFIG.SUBDL_API_KEY = "test-subdl-key";
     CONFIG.WYZIE_API_KEY = "";
+    CONFIG.GEMINI_API_KEY = "";
 
     try {
       // 1) Wrong-language track upgrades automatically from its registered backup track.
@@ -5951,10 +5978,35 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
       );
       expect(subdlCalls).toBe(1);
       expect(secondHit).toContain("Anh xem xong tài liệu");
+
+      // 5) Hopelessly wrong-language "vi" track with no better replacement gets clearly annotated
+      //    and yields default selection to a healthy track (e.g. clean English) when normalized.
+      const brokenViOnlyUrl = `http://localhost:${srv.port}/primary-wrong-lang.vtt?as-vi=1`;
+      const cleanEnUrl = `http://localhost:${srv.port}/primary-wrong-lang.vtt?as-en=1`;
+      svc.probeSubdlSubtitles = async () => [];
+      await svc.prefetchDefaultSubtitles(
+        [{ url: brokenViOnlyUrl, language: "vi", format: "vtt" }],
+        "https://vidnest.fun/movie/777126",
+      );
+      const normalized = svc.normalizeCandidates(
+        [
+          { url: brokenViOnlyUrl, language: "vi", format: "vtt" },
+          { url: cleanEnUrl, language: "en", format: "vtt" },
+        ],
+        `http://localhost:${srv.port}`,
+      );
+      const viNorm = normalized.find((t) => t.language === "vi");
+      const enNorm = normalized.find((t) => t.language === "en");
+      expect(viNorm).toBeDefined();
+      expect(enNorm).toBeDefined();
+      expect(viNorm!.label).toContain("Lỗi ngôn ngữ");
+      expect(viNorm!.default).toBe(false);
+      expect(enNorm!.default).toBe(true);
     } finally {
       CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
       CONFIG.SUBDL_API_KEY = prevSubdlKey;
       CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.GEMINI_API_KEY = prevGeminiKey;
       srv.stop(true);
     }
   });
@@ -6049,6 +6101,609 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
       videoScraperService.invalidateCache(pageUrl);
       scraperService.invalidateCache(pageUrl);
       srv.stop(true);
+    }
+  });
+
+  it("translates English subtitles via Gemini with 503 fallback, disk caching, L4 upgrade, and synthetic Vietnamese (AI) track creation", async () => {
+    const tmpCacheDir = await mkdtemp(path.join(tmpdir(), "strix-llm-sub-"));
+    const prevGeminiKey = CONFIG.GEMINI_API_KEY;
+    const prevModel = CONFIG.SUBTITLE_LLM_MODEL;
+    const prevFallbackModel = CONFIG.SUBTITLE_LLM_FALLBACK_MODEL;
+    const prevCacheDir = CONFIG.SUBTITLE_LLM_CACHE_DIR;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevWyzieKey = CONFIG.WYZIE_API_KEY;
+    const prevSubdlKey = CONFIG.SUBDL_API_KEY;
+    const realFetch = globalThis.fetch;
+
+    CONFIG.GEMINI_API_KEY = "test-gemini-key";
+    CONFIG.SUBTITLE_LLM_MODEL = "gemini-3.5-flash-lite";
+    CONFIG.SUBTITLE_LLM_FALLBACK_MODEL = "gemini-2.5-flash";
+    CONFIG.SUBTITLE_LLM_CACHE_DIR = tmpCacheDir;
+    CONFIG.SUBTITLE_AUTO_SYNC = false;
+    CONFIG.WYZIE_API_KEY = "";
+    CONFIG.SUBDL_API_KEY = "";
+
+    const sampleEnVtt =
+      "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:90000\n\n" +
+      "00:00:05.000 --> 00:00:07.500\n<i>♪ ♪</i>\n\n" +
+      Array.from(
+        { length: 22 },
+        (_, i) =>
+          `00:00:${String(10 + i * 2).padStart(2, "0")}.000 --> 00:00:${String(11 + i * 2).padStart(2, "0")}.500\n` +
+          (i === 0 ? "<i>- Previously on The Traitors...</i>" : `- Are you coming tonight, brother line ${i + 1}?`),
+      ).join("\n\n") +
+      "\n\n00:01:20.000 --> 00:01:22.000\nLet us meet in the castle.\n";
+
+    let geminiCalls = 0;
+    const modelsHit: string[] = [];
+    const seenSystems: string[] = [];
+    const seenPrompts: string[] = [];
+    const seenPayloads: Array<Record<string, string>> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+        geminiCalls++;
+        modelsHit.push(u);
+        // Simulate transient 503 overload on 3.5-flash-lite attempts -> fallback model recovers cleanly
+        if (u.includes("gemini-3.5-flash-lite")) {
+          return new Response(JSON.stringify({ error: { code: 503, message: "High demand" } }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const parsedBody = JSON.parse(String(init?.body || "{}")) as {
+          systemInstruction?: { parts?: Array<{ text?: string }> };
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const sysText = parsedBody.systemInstruction?.parts?.[0]?.text || "";
+        const rawPrompt = parsedBody.contents?.[0]?.parts?.[0]?.text || "{}";
+        seenSystems.push(sysText);
+        seenPrompts.push(rawPrompt);
+        const jsonStart = rawPrompt.indexOf("{");
+        const inputMap = JSON.parse(rawPrompt.slice(jsonStart)) as Record<string, string>;
+        seenPayloads.push(inputMap);
+        const outMap: Record<string, string> = {};
+        for (const [k] of Object.entries(inputMap)) {
+          outMap[k] =
+            k === "1"
+              ? "<i>- Tối nay anh có qua không\n\nVà A --> B? "
+              : `- Tối nay anh có qua không, dòng ${Number(k) + 1}?`;
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(outMap) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/999111/master.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/999111/v1.m3u8\n");
+        }
+        if (p === "/999111/v1.m3u8") {
+          return new Response("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\n/999111/seg0.ts\n#EXT-X-ENDLIST\n");
+        }
+        if (p === "/999111/en.vtt") {
+          return new Response(sampleEnVtt, { headers: { "Content-Type": "text/vtt" } });
+        }
+        if (p === "/999111/broken-vi.vtt") {
+          return new Response(sampleEnVtt, { headers: { "Content-Type": "text/vtt" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const pageUrlNoVi = "https://vidnest.fun/movie/999111";
+    const origCollect = scraperEngine.collectVideo.bind(scraperEngine);
+    const origWyzie = subtitleService.probeWyzieSubtitles.bind(subtitleService);
+    const origSubdl = subtitleService.probeSubdlSubtitles.bind(subtitleService);
+    const origVdrk = subtitleService.probeVdrkSubtitleCache.bind(subtitleService);
+    const origPrefetch = subtitleService.prefetchDefaultSubtitles.bind(subtitleService);
+
+    try {
+      // 1) Direct translator: preserves non-verbal cues & <i> tags, detects scene breaks, passes mediaHint, recovers from 503, caches to disk
+      const r1 = await translateVttWithGemini(sampleEnVtt, {
+        targetLang: "vi",
+        mediaHint: "The Traitors S04E02",
+      });
+      expect(r1).not.toBeNull();
+      expect(r1!.isPartial).toBe(false);
+      expect(r1!.fromDiskCache).toBe(false);
+      expect(r1!.vtt).toContain("X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:90000");
+      expect(r1!.vtt).toContain("<i>♪ ♪</i>");
+      expect(r1!.vtt).toContain("Tối nay anh có qua không");
+      expect(r1!.vtt).toContain("<i>- Tối nay anh có qua không\nVà A → B?</i>");
+      expect(assessSubtitleContentQuality(r1!.vtt, "vi").cueCount).toBe(24);
+      expect(modelsHit.some((u) => u.includes("gemini-2.5-flash"))).toBe(true);
+      expect(seenSystems.some((s) => s.includes("The Traitors S04E02"))).toBe(true);
+      expect(seenPrompts.some((p) => p.includes("chuyển cảnh") && p.includes("23"))).toBe(true);
+      expect(seenPayloads.some((m) => Object.values(m).some((v) => v.includes("<i>- Previously")))).toBe(true);
+
+      const callsAfterFirst = geminiCalls;
+      const r2 = await translateVttWithGemini(sampleEnVtt, { targetLang: "vi" });
+      expect(r2).not.toBeNull();
+      expect(r2!.fromDiskCache).toBe(true);
+      expect(geminiCalls).toBe(callsAfterFirst);
+
+      // 2) SubtitleService L4 upgrade: broken "vi" track upgrades via Gemini translating registered "en" track
+      const svc = new SubtitleService();
+      const l4Page = "https://vidnest.fun/movie/999112";
+      const brokenViUrl = `http://localhost:${srv.port}/999111/broken-vi.vtt`;
+      const enSourceUrl = `http://localhost:${srv.port}/999111/en.vtt`;
+      svc.registerPageCandidates(l4Page, [
+        { url: brokenViUrl, language: "vi", format: "vtt" },
+        { url: enSourceUrl, language: "en", format: "vtt" },
+      ]);
+      const l4Out = await svc.getSubtitle(brokenViUrl, l4Page, undefined, undefined, "vi", true);
+      expect(l4Out).toContain("Tối nay anh có qua không");
+
+      // 3) When /scrape-video finds ONLY English subtitles and Gemini key is configured, it synthesizes "Vietnamese (AI)"
+      scraperEngine.collectVideo = async () => ({
+        url: `http://localhost:${srv.port}/999111/master.m3u8`,
+        method: "GET",
+        resource_type: "xhr",
+        post_data: null,
+        type: "hls",
+        headers: { referer: pageUrlNoVi },
+        pageUrl: pageUrlNoVi,
+        subtitles: [{ url: enSourceUrl, language: "en", format: "vtt", isDefault: true }],
+      });
+      subtitleService.probeWyzieSubtitles = async () => [];
+      subtitleService.probeSubdlSubtitles = async () => [];
+      subtitleService.probeVdrkSubtitleCache = async () => [];
+      subtitleService.prefetchDefaultSubtitles = async () => {};
+
+      const scrapeRes = await app.handle(
+        new Request(`http://localhost/scrape-video?url=${encodeURIComponent(pageUrlNoVi)}&json=1`),
+      );
+      expect(scrapeRes.status).toBe(200);
+      const scrapeJson = (await scrapeRes.json()) as {
+        subtitles: Array<{ language: string; label: string; rawUrl?: string; url: string; default?: boolean }>;
+      };
+      const aiTrack = scrapeJson.subtitles.find((s) => s.language === "vi");
+      expect(aiTrack).toBeDefined();
+      expect(aiTrack!.label).toBe("Vietnamese (AI)");
+      expect(aiTrack!.default).toBe(true);
+      expect(isLlmSubtitleUrl(aiTrack!.rawUrl ?? aiTrack!.url)).toBe(true);
+
+      // Verify HLS master playlist marks the AI subtitle track with segmented=1
+      const m3u8Res = await app.handle(
+        new Request(`http://localhost/scrape-video/master.m3u8?url=${encodeURIComponent(pageUrlNoVi)}`),
+      );
+      expect(m3u8Res.status).toBe(200);
+      const m3u8Text = await m3u8Res.text();
+      expect(m3u8Text).toContain("segmented=1");
+    } finally {
+      globalThis.fetch = realFetch;
+      scraperEngine.collectVideo = origCollect;
+      subtitleService.probeWyzieSubtitles = origWyzie;
+      subtitleService.probeSubdlSubtitles = origSubdl;
+      subtitleService.probeVdrkSubtitleCache = origVdrk;
+      subtitleService.prefetchDefaultSubtitles = origPrefetch;
+      videoScraperService.invalidateCache(pageUrlNoVi);
+      scraperService.invalidateCache(pageUrlNoVi);
+      CONFIG.GEMINI_API_KEY = prevGeminiKey;
+      CONFIG.SUBTITLE_LLM_MODEL = prevModel;
+      CONFIG.SUBTITLE_LLM_FALLBACK_MODEL = prevFallbackModel;
+      CONFIG.SUBTITLE_LLM_CACHE_DIR = prevCacheDir;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.WYZIE_API_KEY = prevWyzieKey;
+      CONFIG.SUBDL_API_KEY = prevSubdlKey;
+      srv.stop(true);
+      await rm(tmpCacheDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("aligns batches to scene pauses, injects 1-pass global glossary, rotates 429 keys, inherits AI track sync, and guards quiet seg-0", async () => {
+    // 1) Scene-boundary chunking breaks right at a >=2.5s scene silence around cue #40
+    const mockCues = Array.from({ length: 240 }, (_, i) => {
+      const start = i < 40 ? i * 2 : 100 + (i - 40) * 2; // +20s silence gap between cue 39 and cue 40
+      return {
+        startSec: start,
+        endSec: start + 1.5,
+        textStartLine: i,
+        textEndLine: i + 1,
+        rawText: `Line ${i}`,
+        modelText: `Line ${i}`,
+        plainText: i === 39 ? "End scene." : `Line ${i}.`,
+        skip: false,
+      };
+    });
+    const idxAll = mockCues.map((_, i) => i);
+    const sceneBatches = splitIntoSceneBatches(mockCues, idxAll);
+    expect(sceneBatches[0]!.length).toBe(40);
+    // Remaining 200 cues (> max 175) splits cleanly into ~150 + ~50 = 3 batches total.
+    expect(sceneBatches.length).toBe(3);
+
+    // 2) Global glossary + multi-key 429 rotation
+    const tmpDir = await mkdtemp(path.join(tmpdir(), "strix-v3-llm-"));
+    const prevGeminiKey = CONFIG.GEMINI_API_KEY;
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const realFetch = globalThis.fetch;
+
+    const longVtt =
+      "WEBVTT\n\n" +
+      Array.from({ length: 80 }, (_, i) => {
+        const s = (i < 42 ? i * 2 : 100 + (i - 42) * 2);
+        const fmt = (sec: number) => {
+          const whole = Math.floor(sec);
+          const ms = Math.round((sec - whole) * 1000);
+          const h = String(Math.floor(whole / 3600)).padStart(2, "0");
+          const m = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
+          const ss = String(whole % 60).padStart(2, "0");
+          return `${h}:${m}:${ss}.${String(ms).padStart(3, "0")}`;
+        };
+        return `${fmt(s)} --> ${fmt(s + 1.5)}\nLine dialogue with Alan line ${i}`;
+      }).join("\n\n") +
+      "\n";
+
+    const seenKeys: string[] = [];
+    const phase2Prompts: string[] = [];
+    let glossaryCalled = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+        const hdrs = new Headers(init?.headers);
+        const usedKey = hdrs.get("x-goog-api-key") || "";
+        seenKeys.push(usedKey);
+        if (usedKey === "bad-429-key") {
+          return new Response(JSON.stringify({ error: { code: 429, message: "Rate limit" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const prompt = body.contents?.[0]?.parts?.[0]?.text || "";
+        if (prompt.includes("sổ tay ngắn gọn")) {
+          glossaryCalled = true;
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          tone: "Hài hước thân mật",
+                          characters: ["Alan: tôi/cậu"],
+                          terms: ["Castle: Lâu đài"],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (prompt.includes("Sổ tay nhân vật")) {
+          phase2Prompts.push(prompt);
+        }
+        const jsonStart = prompt.indexOf("{");
+        const inputMap = JSON.parse(prompt.slice(jsonStart)) as Record<string, string>;
+        const outMap: Record<string, string> = {};
+        for (const k of Object.keys(inputMap)) {
+          outMap[k] = `Anh vừa nói câu số ${Number(k) + 1} đấy.`;
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(outMap) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const v3Res = await translateVttWithGemini(longVtt, {
+        apiKey: "bad-429-key,good-backup-key",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 10_000,
+      });
+      expect(v3Res).not.toBeNull();
+      expect(glossaryCalled).toBe(true);
+      expect(seenKeys).toContain("bad-429-key");
+      expect(seenKeys).toContain("good-backup-key");
+      expect(phase2Prompts.some((p) => p.includes("Hài hước thân mật") && p.includes("Castle: Lâu đài"))).toBe(true);
+
+      // 3) Sync inheritance: AI subtitle inherits offset calibrated on its source Wyzie EN track
+      const srvSync = Bun.serve({
+        port: 0,
+        fetch(req) {
+          const p = new URL(req.url).pathname;
+          if (p === "/ref.vtt") {
+            return new Response(
+              "WEBVTT\n\n" +
+                Array.from({ length: 30 }, (_, i) => {
+                  const s = 10 + i * 20;
+                  const fmt = (sec: number) =>
+                    `00:${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}.000`;
+                  return `${fmt(s)} --> ${fmt(s + 2)}\nRef line ${i}`;
+                }).join("\n\n") +
+                "\n",
+            );
+          }
+          if (p === "/quiet-intro.vtt") {
+            return new Response("WEBVTT\n\n00:01:15.000 --> 00:01:17.000\nLate speech line\n");
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      });
+      try {
+        const svc = new SubtitleService();
+        CONFIG.SUBTITLE_AUTO_SYNC = true;
+        CONFIG.GEMINI_API_KEY = "good-backup-key";
+        const wyzieEnUrl = "https://sub.wyzie.io/c/en-shifted-4s/en.srt?id=555777&lang=en";
+        const refUrl = `http://localhost:${srvSync.port}/ref.vtt`;
+        const shiftedEnSrt = Array.from({ length: 30 }, (_, i) => {
+          const s = 14 + i * 20; // +4s offset vs ref
+          const fmt = (sec: number) =>
+            `00:${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")},000`;
+          return `${i + 1}\n${fmt(s)} --> ${fmt(s + 2)}\nEnglish line ${i}`;
+        }).join("\n\n");
+        svc.subCache.set(wyzieEnUrl, `WEBVTT\n\n${shiftedEnSrt.replace(/,/g, ".")}\n`, 60_000);
+        const aiUrl = buildLlmSubtitleUrl(wyzieEnUrl, "vi");
+        const scope = "https://vidnest.fun/movie/555777";
+
+        await svc.calibrateWyzieSubtitles(
+          [
+            { url: refUrl, language: "en", format: "vtt" },
+            { url: wyzieEnUrl, language: "en", format: "srt" },
+          ],
+          scope,
+          { audioSyncMode: "off" },
+        );
+        expect(svc.hasSubtitleSync(aiUrl, scope)).toBe(true);
+        const syncedAi = await svc.getSubtitle(aiUrl, scope, undefined, undefined, "vi", true);
+        expect(syncedAi).toContain("00:00:10.000 --> 00:00:12.000");
+
+        // 4) seg-0 empty quiet intro guard prevents track deactivation on segmented playlists
+        const quietUrl = `http://localhost:${srvSync.port}/quiet-intro.vtt`;
+        const seg0Res = await app.handle(
+          new Request(
+            `http://localhost/proxy-sub/seg-0.vtt?url=${encodeURIComponent(quietUrl)}&start=0&end=60`,
+          ),
+        );
+        expect(seg0Res.status).toBe(200);
+        const seg0Body = await seg0Res.text();
+        expect(seg0Body).toContain("-->");
+        expect(seg0Body).toContain("\u200B");
+      } finally {
+        srvSync.stop(true);
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+      CONFIG.GEMINI_API_KEY = prevGeminiKey;
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("retries glossary on primary model across keys, guards 98% disk cache, enriches TMDB mediaHint, and serves non-stale segmented snapshots", async () => {
+    clearTmdbMediaHintCache();
+    const tmpDir = await mkdtemp(path.join(tmpdir(), "strix-v4-llm-"));
+    const prevGeminiKey = CONFIG.GEMINI_API_KEY;
+    const prevTmdbKey = CONFIG.TMDB_API_KEY;
+    const prevModel = CONFIG.SUBTITLE_LLM_MODEL;
+    const prevFallbackModel = CONFIG.SUBTITLE_LLM_FALLBACK_MODEL;
+    const realFetch = globalThis.fetch;
+
+    const makeFmt = (sec: number) => {
+      const whole = Math.floor(sec);
+      const ms = Math.round((sec - whole) * 1000);
+      const h = String(Math.floor(whole / 3600)).padStart(2, "0");
+      const m = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
+      const ss = String(whole % 60).padStart(2, "0");
+      return `${h}:${m}:${ss}.${String(ms).padStart(3, "0")}`;
+    };
+
+    // 90 cues spaced by 2s (0..180s): seg-0 [0..60] falls inside Batch 0 (~45 cues), seg-2 [120..180] in Phase 2.
+    const vtt90 =
+      "WEBVTT\n\n" +
+      Array.from({ length: 90 }, (_, i) => {
+        const s = i * 2;
+        return `${makeFmt(s)} --> ${makeFmt(s + 1.5)}\nOriginal dialogue line ${i}`;
+      }).join("\n\n") +
+      "\n";
+
+    try {
+      CONFIG.TMDB_API_KEY = "tmdb-test-v3-key";
+      CONFIG.SUBTITLE_LLM_MODEL = "gemini-3.5-flash-lite";
+      CONFIG.SUBTITLE_LLM_FALLBACK_MODEL = "gemini-2.5-flash";
+
+      const glossaryModelsTried: string[] = [];
+      const seenSystemPrompts: string[] = [];
+      let omitFractionMode = true;
+      let phase2DelayMs = 0;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input.toString();
+        if (u.startsWith("https://api.themoviedb.org/3/tv/215943")) {
+          expect(u).toContain("api_key=tmdb-test-v3-key");
+          return new Response(
+            JSON.stringify({
+              name: "The Traitors",
+              first_air_date: "2023-01-12",
+              genres: [{ name: "Reality" }, { name: "Mystery" }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+          const hdrs = new Headers(init?.headers);
+          const usedKey = hdrs.get("x-goog-api-key") || "";
+          const modelMatch = /models\/([^:]+):generateContent/.exec(u);
+          const model = modelMatch?.[1] || "";
+          const body = JSON.parse(String(init?.body || "{}")) as {
+            systemInstruction?: { parts?: Array<{ text?: string }> };
+            contents?: Array<{ parts?: Array<{ text?: string }> }>;
+          };
+          const prompt = body.contents?.[0]?.parts?.[0]?.text || "";
+          if (body.systemInstruction?.parts?.[0]?.text) {
+            seenSystemPrompts.push(body.systemInstruction.parts[0].text);
+          }
+
+          if (prompt.includes("sổ tay ngắn gọn")) {
+            glossaryModelsTried.push(`${model}:${usedKey}`);
+            if (usedKey === "bad-429-key") {
+              return new Response(JSON.stringify({ error: { code: 429 } }), {
+                status: 429,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            tone: "Kịch tính",
+                            characters: ["Host: tôi/các bạn"],
+                            terms: ["Traitors: Kẻ Phản Bội"],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+
+          if (usedKey === "bad-429-key") {
+            return new Response(JSON.stringify({ error: { code: 429 } }), {
+              status: 429,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+
+          const jsonStart = prompt.indexOf("{");
+          const inputMap = JSON.parse(prompt.slice(jsonStart)) as Record<string, string>;
+          const keys = Object.keys(inputMap);
+          const isPhase2OrLater = prompt.includes("Sổ tay nhân vật");
+          if (isPhase2OrLater && phase2DelayMs > 0) {
+            await new Promise((r) => setTimeout(r, phase2DelayMs));
+          }
+
+          const outMap: Record<string, string> = {};
+          keys.forEach((k, idx) => {
+            // In omitFractionMode, drop ~10% of cues even during recovery so ratio ends at ~90% (<98%)
+            if (omitFractionMode && Number(k) % 10 === 9) return;
+            if (!omitFractionMode && isPhase2OrLater && keys.length > 40 && idx < 3) {
+              // Simulate transient omission on large batch so Phase 3 small recovery rescues it cleanly
+              return;
+            }
+            outMap[k] = `Câu thoại Việt hóa số ${Number(k) + 1}.`;
+          });
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify(outMap) }] } }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return realFetch(input, init);
+      }) as typeof fetch;
+
+      // 1) Under 98% threshold (~90% translated) must NOT write persistent disk cache
+      const underThreshold = await translateVttWithGemini(vtt90, {
+        apiKey: "good-key",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 10_000,
+      });
+      expect(underThreshold).not.toBeNull();
+      expect(underThreshold!.isPartial).toBe(true);
+      expect(await readdir(tmpDir)).toEqual([]);
+
+      // 2) Glossary rotates 429 key staying on primaryModel + Phase 3 rescues 100% -> disk=true
+      //    + segmentRange early-wakeup for seg-0 & non-stale join for seg-2
+      clearTmdbMediaHintCache();
+      omitFractionMode = false;
+      phase2DelayMs = 220;
+      const vtt90Segmented =
+        vtt90 + "\n00:03:02.000 --> 00:03:04.000\nBonus unique closing line\n";
+
+      let resolveFullReady!: () => void;
+      const fullReadyDone = new Promise<void>((r) => {
+        resolveFullReady = r;
+      });
+      const pSeg0 = translateVttWithGemini(vtt90Segmented, {
+        apiKey: "bad-429-key,good-backup-key",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 8_000,
+        segmentRange: { startSec: 0, endSec: 60 },
+        onFullReady: () => resolveFullReady(),
+      });
+      // Give job microtask a tick to create inFlightJobs, then join with seg-2 [120..184]
+      await new Promise((r) => setTimeout(r, 40));
+      const pSeg2 = translateVttWithGemini(vtt90Segmented, {
+        apiKey: "bad-429-key,good-backup-key",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 2_500,
+        segmentRange: { startSec: 120, endSec: 184 },
+      });
+
+      const [resSeg0, resSeg2] = await Promise.all([pSeg0, pSeg2]);
+      expect(resSeg0).not.toBeNull();
+      expect(resSeg0!.segmentComplete).toBe(true);
+      expect(resSeg0!.vtt).toContain("Câu thoại Việt hóa số 1.");
+      expect(resSeg2).not.toBeNull();
+      expect(resSeg2!.vtt).toContain("Câu thoại Việt hóa số 91.");
+      expect(glossaryModelsTried).toContain("gemini-3.5-flash-lite:bad-429-key");
+      expect(glossaryModelsTried).toContain("gemini-3.5-flash-lite:good-backup-key");
+
+      // Wait for Phase 3 small recovery + disk cache write at 100% completion
+      await fullReadyDone;
+      const cachedFiles = await readdir(tmpDir);
+      expect(cachedFiles.some((f) => f.endsWith(".vtt"))).toBe(true);
+
+      // 3) TMDB enrichment injects exact show name, year & genres into SubtitleService mediaHint
+      const tmdbHint = await fetchTmdbMediaHint({ kind: "tv", tmdbId: "215943" });
+      expect(tmdbHint).toBe("The Traitors (2023) [Reality, Mystery]");
+
+      const svcTmdb = new SubtitleService();
+      CONFIG.GEMINI_API_KEY = "good-backup-key";
+      const page215943 = "https://vidnest.fun/tv/215943/4/2";
+      const srcEnUrl = "https://sub.wyzie.io/c/215943-en.srt?id=215943&lang=en";
+      svcTmdb.subCache.set(srcEnUrl, vtt90.slice(0, 800), 60_000);
+      svcTmdb.registerPageCandidates(page215943, [
+        { url: srcEnUrl, language: "en", format: "vtt" },
+      ]);
+      const aiUrl = buildLlmSubtitleUrl(srcEnUrl, "vi");
+      const outTmdb = await svcTmdb.getSubtitle(aiUrl, page215943, undefined, undefined, "vi", true);
+      expect(outTmdb).toContain("Câu thoại Việt hóa số 1.");
+      expect(
+        seenSystemPrompts.some(
+          (p) => p.includes("The Traitors (2023) [Reality, Mystery]") && p.includes("S04E02"),
+        ),
+      ).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+      CONFIG.GEMINI_API_KEY = prevGeminiKey;
+      CONFIG.TMDB_API_KEY = prevTmdbKey;
+      CONFIG.SUBTITLE_LLM_MODEL = prevModel;
+      CONFIG.SUBTITLE_LLM_FALLBACK_MODEL = prevFallbackModel;
+      clearTmdbMediaHintCache();
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 });

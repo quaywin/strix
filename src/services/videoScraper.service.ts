@@ -18,6 +18,7 @@ import {
   buildRemuxHlsFromMediaUrl,
   type RemuxProxyMeta,
 } from "../utils/mediaRemux";
+import { buildLlmSubtitleUrl, isLlmSubtitleUrl } from "../utils/llmSubtitle";
 import { isSubdlSubtitleUrl } from "../utils/subdl";
 import {
   canonicalizeLanguageCode,
@@ -502,6 +503,18 @@ export class VideoScraperService {
     return subtitleService.isRescuedExternal(url);
   }
 
+  isPartialSubtitle(url: string): boolean {
+    return subtitleService.isPartialSubtitle(url);
+  }
+
+  isSubtitleSegmentComplete(
+    url: string,
+    startSec: number,
+    endSec?: number,
+  ): boolean {
+    return subtitleService.isSubtitleSegmentComplete(url, startSec, endSec);
+  }
+
   private buildCalibrationContext(
     payload: CachedVideoPayload,
     identityUrlOverride?: string,
@@ -523,8 +536,17 @@ export class VideoScraperService {
     userAgent?: string,
     signal?: AbortSignal,
     explicitLang?: string,
+    segmentRange?: { startSec: number; endSec?: number },
   ): Promise<string> {
-    return subtitleService.getSubtitle(url, referer, userAgent, signal, explicitLang);
+    return subtitleService.getSubtitle(
+      url,
+      referer,
+      userAgent,
+      signal,
+      explicitLang,
+      true,
+      segmentRange,
+    );
   }
 
   getProxiedPlaylist(
@@ -776,7 +798,11 @@ export class VideoScraperService {
       }
       for (const t of playlistSubs) {
         const q = t.proxyUrl.indexOf("?");
-        const query = t.proxyUrl.slice(q + 1).replace(/\./g, "%2E");
+        const extraSeg =
+          isLlmSubtitleUrl(t.url) && !t.proxyUrl.includes("segmented=")
+            ? "&segmented=1"
+            : "";
+        const query = `${t.proxyUrl.slice(q + 1)}${extraSeg}`.replace(/\./g, "%2E");
         t.proxyUrl = `${t.proxyUrl
           .slice(0, q)
           .replace("/proxy-sub", "/proxy-sub/subs.m3u8")}?${query}`;
@@ -813,6 +839,9 @@ export class VideoScraperService {
             const trackLang = trackLangByUrl.get(targetUrl);
             if (trackLang) {
               params.set("lang", trackLang);
+            }
+            if (isLlmSubtitleUrl(targetUrl)) {
+              params.set("segmented", "1");
             }
             const q = `${params.toString()}${durationParam}${ptsParam}`.replace(/\./g, "%2E");
             return `${requestOrigin}/proxy-sub/subs.m3u8?${q}`;
@@ -1404,6 +1433,42 @@ export class VideoScraperService {
       targetPayload.subCandidates = dedupeCapturedSubtitles(
         targetPayload.subCandidates,
       );
+      subtitleService.registerPageCandidates(
+        pageUrl,
+        targetPayload.subCandidates,
+      );
+
+      // Synthesize a clean Vietnamese AI track from English when no Vietnamese track exists anywhere.
+      const wantsVi =
+        CONFIG.SUBTITLE_LANGUAGES === "*" ||
+        CONFIG.SUBTITLE_LANGUAGES.includes("vi");
+      if (CONFIG.GEMINI_API_KEY && wantsVi) {
+        const hasVi = targetPayload.subCandidates.some(
+          (c) => canonicalizeLanguageCode(c.language || c.label) === "vi",
+        );
+        if (!hasVi) {
+          const enCandidates = targetPayload.subCandidates.filter(
+            (c) => canonicalizeLanguageCode(c.language || c.label) === "en",
+          );
+          enCandidates.sort(
+            (a, b) => Number(Boolean(a.isRendition)) - Number(Boolean(b.isRendition)),
+          );
+          const bestEn = enCandidates[0];
+          if (bestEn) {
+            targetPayload.subCandidates = [
+              {
+                url: buildLlmSubtitleUrl(bestEn.url, "vi"),
+                label: "Vietnamese (AI)",
+                language: "vi",
+                format: "vtt",
+                isDefault: true,
+              },
+              ...targetPayload.subCandidates,
+            ];
+          }
+        }
+      }
+
       return {
         promise: subtitleService.prefetchDefaultSubtitles(
           targetPayload.subCandidates,

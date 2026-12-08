@@ -9,6 +9,13 @@ import {
   withTimeoutSignal,
 } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
+import {
+  fetchTmdbMediaHint,
+  formatSubtitleMediaHint,
+  isLlmSubtitleUrl,
+  parseLlmSubtitleUrl,
+  translateVttWithGemini,
+} from "../utils/llmSubtitle";
 import { resolveUrlWithBaseParams } from "../utils/m3u8";
 import { Semaphore } from "../utils/semaphore";
 import { extractSubtitleFromZip, isSubdlSubtitleUrl } from "../utils/subdl";
@@ -95,6 +102,20 @@ export class SubtitleStore {
     score: number;
     lang?: string;
   }>(CONFIG.SUBTITLE_CACHE_TTL_MS);
+  private readonly qualityCache = new TtlCache<SubtitleContentQuality>(
+    CONFIG.SUBTITLE_CACHE_TTL_MS,
+  );
+  private readonly englishSourceByPage = new TtlCache<RawSubtitleCandidate[]>(
+    CONFIG.VOD_CACHE_TTL_MS,
+  );
+  private readonly mediaHintByPage = new TtlCache<string>(
+    CONFIG.VOD_CACHE_TTL_MS,
+  );
+  private readonly releaseByUrl = new TtlCache<string>(
+    CONFIG.SUBTITLE_CACHE_TTL_MS,
+  );
+  private readonly partialLlmUrls = new TtlCache<boolean>(180_000);
+  private readonly partialSegmentState = new TtlCache<boolean>(30_000);
   private inFlightSubtitles = new Map<string, InFlightEntry<string>>();
   private inFlightProviderFallbacks = new Map<string, InFlightEntry<string | null>>();
   private hooks: SubtitleStoreHooks = {};
@@ -119,13 +140,129 @@ export class SubtitleStore {
     return this.unupgradedQualityCache.get(url) !== undefined;
   }
 
+  async prewarmLlmUpgrade(
+    url: string,
+    referer: string,
+    langHint?: string,
+  ): Promise<void> {
+    const lang = canonicalizeLanguageCode(langHint || this.inferLangHintFromUrl(url));
+    if (!CONFIG.GEMINI_API_KEY || !lang || lang === "en") return;
+    await this.tryTranslateViaGeminiL4(
+      url,
+      lang,
+      referer,
+      undefined,
+      this.subCache.get(url),
+    );
+  }
+
+  isPartialSubtitle(url: string): boolean {
+    return this.partialLlmUrls.get(url) === true;
+  }
+
+  isSubtitleSegmentComplete(
+    url: string,
+    startSec: number,
+    endSec?: number,
+  ): boolean {
+    if (!this.partialLlmUrls.get(url)) return true;
+    const key = `${url}|${startSec}|${endSec ?? ""}`;
+    const state = this.partialSegmentState.get(key);
+    return state === true;
+  }
+
+  registerCandidateReleaseHints(
+    entries: Array<{ url: string; release?: string }>,
+  ): void {
+    for (const e of entries) {
+      if (e.url && e.release && e.release.trim()) {
+        this.releaseByUrl.set(e.url, e.release.trim(), CONFIG.SUBTITLE_CACHE_TTL_MS);
+      }
+    }
+  }
+
+  registerPageCandidates(pageUrl: string, candidates: RawSubtitleCandidate[]): void {
+    if (!pageUrl || candidates.length === 0) return;
+    this.registerCandidateMetadata(candidates);
+    const enCandidates = candidates.filter((c) => {
+      if (!c.url) return false;
+      const code = canonicalizeLanguageCode(c.language || c.label);
+      if (code === "en") return true;
+      if (!code && inferLanguageFromUrl(c.url)?.code === "en") return true;
+      return false;
+    });
+    if (enCandidates.length > 0) {
+      // Prefer direct downloadable captions (.vtt/.srt) over fragmented .m3u8 renditions.
+      enCandidates.sort((a, b) => Number(Boolean(a.isRendition)) - Number(Boolean(b.isRendition)));
+      this.englishSourceByPage.set(pageUrl, enCandidates);
+    }
+    const rel =
+      candidates
+        .map((c) => c.release || this.releaseByUrl.get(c.url))
+        .find((r) => Boolean(r && r.trim())) ||
+      candidates.find((c) => c.label && c.label.length > 10)?.label;
+    const mappedId = this.identityUrlByPage.get(pageUrl);
+    const embedId =
+      parseEmbedVideoIdentity(pageUrl) ??
+      (mappedId ? parseEmbedVideoIdentity(mappedId) : null);
+    const hint = formatSubtitleMediaHint(rel, embedId);
+    if (hint) {
+      this.mediaHintByPage.set(pageUrl, hint);
+    }
+    if (CONFIG.TMDB_API_KEY && embedId?.tmdbId) {
+      void fetchTmdbMediaHint(embedId, CONFIG.TMDB_API_KEY).then((tmdbTitle) => {
+        if (!tmdbTitle) return;
+        const enriched = formatSubtitleMediaHint(tmdbTitle, embedId);
+        if (enriched) {
+          this.mediaHintByPage.set(pageUrl, enriched);
+        }
+      }).catch(() => {});
+    }
+  }
+
+  private async resolveMediaHintAsync(
+    referer?: string,
+    srcUrl?: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const mappedId = referer ? this.identityUrlByPage.get(referer) : undefined;
+    const embedId =
+      (referer ? parseEmbedVideoIdentity(referer) : null) ??
+      (mappedId ? parseEmbedVideoIdentity(mappedId) : null);
+    if (CONFIG.TMDB_API_KEY && embedId?.tmdbId) {
+      const tmdbTitle = await fetchTmdbMediaHint(
+        embedId,
+        CONFIG.TMDB_API_KEY,
+        signal,
+      ).catch(() => null);
+      if (tmdbTitle) {
+        const enriched = formatSubtitleMediaHint(tmdbTitle, embedId);
+        if (enriched) {
+          if (referer) this.mediaHintByPage.set(referer, enriched);
+          return enriched;
+        }
+      }
+    }
+    if (referer) {
+      const cached = this.mediaHintByPage.get(referer);
+      if (cached) return cached;
+    }
+    const rel = srcUrl ? this.releaseByUrl.get(srcUrl) : undefined;
+    return formatSubtitleMediaHint(rel, embedId);
+  }
+
   private scoreFetchedVtt(
     vttText: string,
     expectedLang?: string,
     referer?: string,
+    urlKey?: string,
   ): SubtitleContentQuality {
     const videoDurationSec = referer ? this.pageDurationByPage.get(referer) : undefined;
-    return assessSubtitleContentQuality(vttText, expectedLang, { videoDurationSec });
+    const q = assessSubtitleContentQuality(vttText, expectedLang, { videoDurationSec });
+    if (urlKey) {
+      this.qualityCache.set(urlKey, q, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    }
+    return q;
   }
 
   getSubtitleDuration(subUrl: string): number | undefined {
@@ -171,12 +308,17 @@ export class SubtitleStore {
     preferredLanguages?: readonly string[],
   ): SubtitleTrack[] {
     try {
-      this.registerCandidateMetadata(candidates);
+      if (pageUrl) {
+        this.registerPageCandidates(pageUrl, candidates);
+      } else {
+        this.registerCandidateMetadata(candidates);
+      }
       const normalized = normalizeSubtitleTracks(
         candidates,
         requestOrigin,
         pageUrl,
         preferredLanguages ?? getSubtitleLanguagePriority(),
+        (trackUrl) => this.qualityCache.get(trackUrl),
       );
       for (const t of normalized) {
         if (t.url && t.language && t.language !== "und" && !this.langHintMap.get(t.url)) {
@@ -201,6 +343,7 @@ export class SubtitleStore {
     pendingUpgrade: { score: number; lang?: string },
     fallbackVtt: string,
     abortGraceMs: number,
+    allowLlmUpgrade: boolean,
   ): Promise<string> {
     const langHint =
       explicitLang || pendingUpgrade.lang || this.inferLangHintFromUrl(url);
@@ -208,17 +351,15 @@ export class SubtitleStore {
       this.inFlightProviderFallbacks,
       url,
       async (fbSignal) => {
-        const upgradeSignal = withTimeoutSignal(
-          TIMEOUTS.SUBTITLE.QUALITY_UPGRADE_BUDGET_MS,
-          fbSignal,
-        );
         try {
           const res = await this.tryFallbackToExternalProviders(
             url,
             referer,
-            upgradeSignal,
+            fbSignal,
             langHint,
             pendingUpgrade.score,
+            fallbackVtt,
+            allowLlmUpgrade,
           );
           this.unupgradedQualityCache.delete(url);
           return res;
@@ -243,12 +384,15 @@ export class SubtitleStore {
     signal?: AbortSignal,
     allowProviderFallback: boolean = false,
     explicitLang?: string,
+    allowLlmUpgrade: boolean = allowProviderFallback,
+    segmentRange?: { startSec: number; endSec?: number },
   ): Promise<string> {
     const abortGraceMs = Math.min(CONFIG.VOD_SCRAPE_ABORT_GRACE_MS, 5000);
     const pendingUpgrade = allowProviderFallback
       ? this.unupgradedQualityCache.get(url)
       : undefined;
-    const cached = this.subCache.get(url);
+    const isPartial = this.partialLlmUrls.get(url) === true;
+    const cached = isPartial ? undefined : this.subCache.get(url);
     if (cached && !pendingUpgrade) return cached;
 
     if (cached && pendingUpgrade) {
@@ -260,16 +404,23 @@ export class SubtitleStore {
         pendingUpgrade,
         cached,
         abortGraceMs,
+        allowLlmUpgrade,
       );
     }
+    const coalesceKey =
+      isLlmSubtitleUrl(url) && isPartial && segmentRange
+        ? `${url}#seg:${segmentRange.startSec}:${segmentRange.endSec ?? ""}`
+        : url;
     try {
       const vtt = await runCoalesced(
         this.inFlightSubtitles,
-        url,
+        coalesceKey,
         (fetchSignal) =>
           this.fetchAndCacheSubtitle(url, referer, userAgent, fetchSignal, {
             expectedLang: explicitLang,
             allowQualityUpgrade: allowProviderFallback,
+            allowLlmUpgrade,
+            segmentRange,
           }),
         signal,
         undefined,
@@ -287,6 +438,7 @@ export class SubtitleStore {
           postPending,
           vtt,
           abortGraceMs,
+          allowLlmUpgrade,
         );
       }
       return vtt;
@@ -297,7 +449,15 @@ export class SubtitleStore {
           this.inFlightProviderFallbacks,
           url,
           (fbSignal) =>
-            this.tryFallbackToExternalProviders(url, referer, fbSignal, langHint),
+            this.tryFallbackToExternalProviders(
+              url,
+              referer,
+              fbSignal,
+              langHint,
+              undefined,
+              undefined,
+              allowLlmUpgrade,
+            ),
           signal,
           undefined,
           { abortGraceMs },
@@ -314,7 +474,57 @@ export class SubtitleStore {
     userAgent?: string,
     signal?: AbortSignal,
     langHint?: string,
+    segmentRange?: { startSec: number; endSec?: number },
   ): Promise<string> {
+    if (isLlmSubtitleUrl(url)) {
+      const parsed = parseLlmSubtitleUrl(url);
+      if (!parsed) {
+        throw new Error("Invalid Gemini subtitle URL");
+      }
+      const enVtt =
+        this.subCache.get(parsed.srcUrl) ??
+        (await this.fetchSingleSubtitle(
+          parsed.srcUrl,
+          referer,
+          userAgent,
+          signal,
+          "en",
+        ));
+      const mediaHint = await this.resolveMediaHintAsync(referer, parsed.srcUrl, signal);
+      const llmRes = await translateVttWithGemini(enVtt, {
+        targetLang: parsed.targetLang,
+        mediaHint,
+        segmentRange,
+        signal,
+        onFullReady: (fullVtt) => {
+          this.partialLlmUrls.delete(url);
+          this.subCache.set(url, fullVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+          this.qualityCache.set(
+            url,
+            this.scoreFetchedVtt(fullVtt, parsed.targetLang, referer),
+            CONFIG.SUBTITLE_CACHE_TTL_MS,
+          );
+          this.hooks.onSyncStateInvalidated?.(url);
+        },
+      });
+      if (!llmRes) {
+        throw new Error("Gemini subtitle translation failed");
+      }
+      if (llmRes.isPartial) {
+        this.partialLlmUrls.set(url, true, 180_000);
+        if (segmentRange) {
+          this.partialSegmentState.set(
+            `${url}|${segmentRange.startSec}|${segmentRange.endSec ?? ""}`,
+            llmRes.segmentComplete === true,
+            30_000,
+          );
+        }
+      } else {
+        this.partialLlmUrls.delete(url);
+      }
+      return llmRes.vtt;
+    }
+
     const isPublicExternal = isPublicExternalSubtitleUrl(url);
     const headers: Record<string, string> = {
       "user-agent": isPublicExternal
@@ -481,14 +691,116 @@ export class SubtitleStore {
     return null;
   }
 
+  private async resolveEnglishVttForPage(
+    referer?: string,
+    userAgent?: string,
+    signal?: AbortSignal,
+    excludeUrl?: string,
+  ): Promise<{ vtt: string; url: string } | null> {
+    if (!referer) return null;
+    const candidates = this.englishSourceByPage.get(referer);
+    if (!candidates || candidates.length === 0) return null;
+
+    for (const c of candidates) {
+      if (!c.url || c.url === excludeUrl || signal?.aborted) continue;
+      const cached = this.subCache.get(c.url);
+      if (cached && countVttCues(cached, 5) >= 5) return { vtt: cached, url: c.url };
+      try {
+        const fetched = await this.fetchSingleSubtitle(
+          c.url,
+          referer,
+          userAgent,
+          signal,
+          "en",
+        );
+        if (countVttCues(fetched, 5) >= 5) {
+          this.subCache.set(c.url, fetched, CONFIG.SUBTITLE_CACHE_TTL_MS);
+          return { vtt: fetched, url: c.url };
+        }
+      } catch {
+        if (signal?.aborted) return null;
+      }
+    }
+    return null;
+  }
+
+  private async tryTranslateViaGeminiL4(
+    url: string,
+    language: string,
+    referer: string | undefined,
+    signal: AbortSignal | undefined,
+    fallbackExistingVtt?: string,
+  ): Promise<string | null> {
+    if (!CONFIG.GEMINI_API_KEY || language === "en" || signal?.aborted) {
+      return null;
+    }
+    const enSource = await this.resolveEnglishVttForPage(
+      referer,
+      undefined,
+      signal,
+      url,
+    );
+    if (!enSource || signal?.aborted) return null;
+
+    const mediaHint = await this.resolveMediaHintAsync(referer, enSource.url, signal);
+    const llmRes = await translateVttWithGemini(enSource.vtt, {
+      targetLang: language,
+      fallbackVtt: fallbackExistingVtt,
+      mediaHint,
+      signal,
+      onFullReady: (fullVtt) => {
+        this.partialLlmUrls.delete(url);
+        this.hooks.onSyncStateInvalidated?.(url);
+        this.subCache.set(url, fullVtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+        this.qualityCache.set(
+          url,
+          this.scoreFetchedVtt(fullVtt, language, referer),
+          CONFIG.SUBTITLE_CACHE_TTL_MS,
+        );
+      },
+    });
+    if (!llmRes) return null;
+
+    this.deadSubtitleUrlCache.delete(url);
+    this.unupgradedQualityCache.delete(url);
+    if (llmRes.isPartial) {
+      this.partialLlmUrls.set(url, true, 180_000);
+      this.subCache.set(url, llmRes.vtt, 15_000);
+      logger.info(
+        `ProxySub quality-upgrade -> Gemini (${llmRes.translatedCues}/${llmRes.totalCues} opening cues ready; finishing rest in background) (${language})`,
+        "SubtitleService",
+      );
+    } else {
+      this.partialLlmUrls.delete(url);
+      this.hooks.onSyncStateInvalidated?.(url);
+      this.subCache.set(url, llmRes.vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+      this.qualityCache.set(
+        url,
+        this.scoreFetchedVtt(llmRes.vtt, language, referer),
+        CONFIG.SUBTITLE_CACHE_TTL_MS,
+      );
+      logger.info(
+        `ProxySub quality-upgrade -> Gemini succeeded (${llmRes.translatedCues} cues, cache=${llmRes.fromDiskCache}) (${language})`,
+        "SubtitleService",
+      );
+    }
+    return llmRes.vtt;
+  }
+
   private async tryFallbackToExternalProviders(
     url: string,
     referer?: string,
     signal?: AbortSignal,
     langHint?: string,
     upgradeFloorScore?: number,
+    fallbackExistingVtt?: string,
+    allowLlmUpgrade: boolean = true,
   ): Promise<string | null> {
-    if (signal?.aborted || isSubdlSubtitleUrl(url)) {
+    if (
+      signal?.aborted ||
+      isSubdlSubtitleUrl(url) ||
+      isLlmSubtitleUrl(url)
+    ) {
       return null;
     }
     const meta = this.resolveWyzieRefreshMeta(url);
@@ -501,22 +813,12 @@ export class SubtitleStore {
       meta?.language ||
       canonicalizeLanguageCode(langHint) ||
       canonicalizeLanguageCode(inferLanguageFromUrl(url)?.code);
-    if (!tmdbId || !language) return null;
+    if (!language) return null;
 
-    const identity: SubtitleIdentity = {
-      ...(embedId?.kind
-        ? { kind: embedId.kind }
-        : meta?.identity.season || meta?.identity.episode || embedId?.season || embedId?.episode
-          ? { kind: "tv" as const }
-          : { kind: "movie" as const }),
-      tmdbId,
-      ...(meta?.identity.season ?? embedId?.season
-        ? { season: meta?.identity.season ?? embedId?.season }
-        : {}),
-      ...(meta?.identity.episode ?? embedId?.episode
-        ? { episode: meta?.identity.episode ?? embedId?.episode }
-        : {}),
-    };
+    const providerSignal =
+      upgradeFloorScore !== undefined
+        ? withTimeoutSignal(TIMEOUTS.SUBTITLE.QUALITY_UPGRADE_BUDGET_MS, signal)
+        : signal;
 
     const providers: Array<{
       name: "Wyzie" | "Subdl";
@@ -540,63 +842,80 @@ export class SubtitleStore {
     let bestProvider: "Wyzie" | "Subdl" = "Wyzie";
     let bestScore = upgradeFloorScore ?? -1;
 
-    for (const provider of providers) {
-      if (!provider.enabled || !provider.probe || signal?.aborted) continue;
-      let candidates: RawSubtitleCandidate[];
-      try {
-        candidates = await provider.probe(
-          identity,
-          language,
-          signal,
-          meta?.targetFps,
-        );
-      } catch {
-        continue;
-      }
-      if (candidates.length === 0 || signal?.aborted) continue;
+    if (tmdbId) {
+      const identity: SubtitleIdentity = {
+        ...(embedId?.kind
+          ? { kind: embedId.kind }
+          : meta?.identity.season || meta?.identity.episode || embedId?.season || embedId?.episode
+            ? { kind: "tv" as const }
+            : { kind: "movie" as const }),
+        tmdbId,
+        ...(meta?.identity.season ?? embedId?.season
+          ? { season: meta?.identity.season ?? embedId?.season }
+          : {}),
+        ...(meta?.identity.episode ?? embedId?.episode
+          ? { episode: meta?.identity.episode ?? embedId?.episode }
+          : {}),
+      };
 
-      for (const candidate of candidates) {
-        const tryUrls = Array.from(
-          new Set([candidate.url, ...(candidate.backupUrls || [])].filter(Boolean)),
-        );
-        for (const fallbackUrl of tryUrls) {
-          if (signal?.aborted) return null;
-          if (fallbackUrl === url) continue;
-          try {
-            const vtt = await this.fetchSingleSubtitle(
-              fallbackUrl,
-              undefined,
-              undefined,
-              signal,
-              langHint || language,
-            );
-            const quality = this.scoreFetchedVtt(vtt, langHint || language, referer);
-            if (quality.cueCount === 0) continue;
+      for (const provider of providers) {
+        if (!provider.enabled || !provider.probe || providerSignal?.aborted) continue;
+        let candidates: RawSubtitleCandidate[];
+        try {
+          candidates = await provider.probe(
+            identity,
+            language,
+            providerSignal,
+            meta?.targetFps,
+          );
+        } catch {
+          continue;
+        }
+        if (candidates.length === 0 || providerSignal?.aborted) continue;
 
-            if (quality.isAcceptable && quality.score > bestScore) {
-              this.hooks.onSyncStateInvalidated?.(url);
-              this.deadSubtitleUrlCache.delete(url);
-              this.rescuedExternalUrls.set(
-                url,
-                language,
-                CONFIG.SUBTITLE_CACHE_TTL_MS,
+        for (const candidate of candidates) {
+          const tryUrls = Array.from(
+            new Set([candidate.url, ...(candidate.backupUrls || [])].filter(Boolean)),
+          );
+          for (const fallbackUrl of tryUrls) {
+            if (providerSignal?.aborted) break;
+            if (fallbackUrl === url) continue;
+            try {
+              const vtt = await this.fetchSingleSubtitle(
+                fallbackUrl,
+                undefined,
+                undefined,
+                providerSignal,
+                langHint || language,
               );
-              this.subCache.set(url, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
-              this.subCache.set(fallbackUrl, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
-              logger.info(
-                `ProxySub ${upgradeFloorScore !== undefined ? "quality-upgrade" : "fallback"} -> ${provider.name} succeeded (score=${quality.score}) for TMDB ${tmdbId} (${language})`,
-                "SubtitleService",
-              );
-              return vtt;
+              const quality = this.scoreFetchedVtt(vtt, langHint || language, referer, url);
+              if (quality.cueCount === 0) continue;
+
+              if (quality.isAcceptable && quality.score > bestScore) {
+                this.hooks.onSyncStateInvalidated?.(url);
+                this.deadSubtitleUrlCache.delete(url);
+                this.rescuedExternalUrls.set(
+                  url,
+                  language,
+                  CONFIG.SUBTITLE_CACHE_TTL_MS,
+                );
+                this.subCache.set(url, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+                this.subCache.set(fallbackUrl, vtt, CONFIG.SUBTITLE_CACHE_TTL_MS);
+                logger.info(
+                  `ProxySub ${upgradeFloorScore !== undefined ? "quality-upgrade" : "fallback"} -> ${provider.name} succeeded (score=${quality.score}) for TMDB ${tmdbId} (${language})`,
+                  "SubtitleService",
+                );
+                return vtt;
+              }
+              if (quality.score > bestScore) {
+                bestVtt = vtt;
+                bestUrl = fallbackUrl;
+                bestProvider = provider.name;
+                bestScore = quality.score;
+              }
+            } catch (err) {
+              if (signal?.aborted) throw err;
             }
-            if (quality.score > bestScore) {
-              bestVtt = vtt;
-              bestUrl = fallbackUrl;
-              bestProvider = provider.name;
-              bestScore = quality.score;
-            }
-          } catch (err) {
-            if (signal?.aborted) throw err;
           }
         }
       }
@@ -616,6 +935,19 @@ export class SubtitleStore {
       );
       return bestVtt;
     }
+
+    // L4 Fallback: Translate clean English source track using Gemini when no acceptable track was found.
+    if (allowLlmUpgrade) {
+      const geminiVtt = await this.tryTranslateViaGeminiL4(
+        url,
+        language,
+        referer,
+        signal,
+        bestVtt ?? fallbackExistingVtt,
+      );
+      if (geminiVtt !== null) return geminiVtt;
+    }
+
     return null;
   }
 
@@ -624,11 +956,17 @@ export class SubtitleStore {
     referer?: string,
     userAgent?: string,
     signal?: AbortSignal,
-    opts?: { expectedLang?: string; allowQualityUpgrade?: boolean },
+    opts?: {
+      expectedLang?: string;
+      allowQualityUpgrade?: boolean;
+      allowLlmUpgrade?: boolean;
+      segmentRange?: { startSec: number; endSec?: number };
+    },
   ): Promise<string> {
     const langHint = opts?.expectedLang || this.inferLangHintFromUrl(url);
     const backups = this.backupUrlsMap.get(url) || [];
     const allowQualityUpgrade = Boolean(opts?.allowQualityUpgrade);
+    const allowLlmUpgrade = opts?.allowLlmUpgrade ?? allowQualityUpgrade;
 
     let bestVtt: string | null = null;
     let bestScore = -1;
@@ -642,6 +980,7 @@ export class SubtitleStore {
         bestVtt = vtt;
         bestScore = q.score;
         bestQuality = q;
+        this.qualityCache.set(url, q, CONFIG.SUBTITLE_CACHE_TTL_MS);
       }
       return q;
     };
@@ -653,14 +992,22 @@ export class SubtitleStore {
         userAgent,
         signal,
         langHint,
+        opts?.segmentRange,
       );
       const q = recordCandidate(vttText);
       if (q.cueCount === 0 && backups.length === 0) {
         throw new Error("Subtitle response yielded invalid or empty WebVTT");
       }
-      if (q.isAcceptable && q.cueCount >= (backups.length > 0 ? 5 : 1)) {
+      if (
+        isLlmSubtitleUrl(url) ||
+        (q.isAcceptable && q.cueCount >= (backups.length > 0 ? 5 : 1))
+      ) {
         this.unupgradedQualityCache.delete(url);
-        this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
+        if (!this.partialLlmUrls.get(url)) {
+          this.subCache.set(url, vttText, CONFIG.SUBTITLE_CACHE_TTL_MS);
+        } else if (!isLlmSubtitleUrl(url)) {
+          this.subCache.set(url, vttText, 15_000);
+        }
         return vttText;
       }
       if (q.issues.length > 0) {
@@ -747,20 +1094,22 @@ export class SubtitleStore {
     }
 
     // Primary and backups all came back poor quality -> attempt external provider upgrade
-    // (e.g. vdrk/native wrong-language or stiff machine-translated pronouns -> Subdl/Wyzie).
+    // (e.g. vdrk/native wrong-language or stiff machine-translated pronouns -> Subdl/Wyzie/Gemini).
     if (
+      !isLlmSubtitleUrl(url) &&
       bestVtt !== null &&
       bestQuality !== null &&
       !(bestQuality as SubtitleContentQuality).isAcceptable
     ) {
-      const trySignal = getUpgradeSignal();
-      if (allowQualityUpgrade && !trySignal?.aborted) {
+      if (allowQualityUpgrade && !signal?.aborted) {
         const upgraded = await this.tryFallbackToExternalProviders(
           url,
           referer,
-          trySignal,
+          signal,
           langHint,
           bestScore,
+          bestVtt,
+          allowLlmUpgrade,
         ).catch(() => null);
         this.unupgradedQualityCache.delete(url);
         if (upgraded !== null) {

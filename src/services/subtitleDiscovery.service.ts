@@ -122,6 +122,7 @@ export class SubtitleDiscoveryService {
           });
         }
         this.store.registerCandidateMetadata(candidates);
+        this.store.registerCandidateReleaseHints(wyzieRes.subtitles);
         logger.info(
           `Wyzie fallback: ${candidates.length} direct link(s) (${wyzieRes.subtitles.map((s) => s.language).join(",")})`,
           "SubtitleService",
@@ -202,6 +203,7 @@ export class SubtitleDiscoveryService {
 
         this.subdlProbeCache.set(probeKey, candidates);
         this.store.registerCandidateMetadata(candidates);
+        this.store.registerCandidateReleaseHints(res.subtitles);
         logger.info(
           `Subdl fallback: ${candidates.length} direct link(s) (${res.subtitles.map((s) => s.language).join(",")})`,
           "SubtitleService",

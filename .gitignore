@@ -24,3 +24,4 @@ auth.json
 
 # Downloaded runtime ML models (e.g. silero_vad.onnx)
 models/
+.cache/

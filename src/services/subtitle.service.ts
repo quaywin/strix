@@ -1,6 +1,10 @@
 import { CONFIG, getSubtitleLanguagePriority } from "../config";
 import { extractAudioSpeechClusters } from "../utils/audioVad";
-import type { RawSubtitleCandidate, SubtitleTrack } from "../utils/subtitles";
+import {
+  isMachineTranslatedSubtitleUrl,
+  type RawSubtitleCandidate,
+  type SubtitleTrack,
+} from "../utils/subtitles";
 import { TtlCache } from "../utils/ttlCache";
 import {
   SubtitleDiscoveryService,
@@ -55,6 +59,13 @@ export class SubtitleService {
     this.store.registerPageIdentity(pageUrl, identityUrl);
   }
 
+  registerPageCandidates(
+    pageUrl: string,
+    candidates: RawSubtitleCandidate[],
+  ): void {
+    this.store.registerPageCandidates(pageUrl, candidates);
+  }
+
   registerCalibrationContext(
     pageUrl: string,
     ctx: SubtitleCalibrationContext,
@@ -73,6 +84,18 @@ export class SubtitleService {
 
   isRescuedExternal(url: string): boolean {
     return this.store.isRescuedExternal(url);
+  }
+
+  isPartialSubtitle(url: string): boolean {
+    return this.store.isPartialSubtitle(url);
+  }
+
+  isSubtitleSegmentComplete(
+    url: string,
+    startSec: number,
+    endSec?: number,
+  ): boolean {
+    return this.store.isSubtitleSegmentComplete(url, startSec, endSec);
   }
 
   /** Exposed for cache inspection and test eviction hooks. */
@@ -162,9 +185,12 @@ export class SubtitleService {
     signal?: AbortSignal,
     explicitLang?: string,
     allowProviderFallback: boolean = true,
+    segmentRange?: { startSec: number; endSec?: number },
   ): Promise<string> {
     const calStartMs = Date.now();
-    const cached = this.store.subCache.get(url);
+    const cached = this.store.isPartialSubtitle(url)
+      ? undefined
+      : this.store.subCache.get(url);
     if (cached && !(allowProviderFallback && this.store.hasPendingQualityUpgrade(url))) {
       await this.sync.waitForCalibration(url, signal, referer);
       if (allowProviderFallback) {
@@ -192,6 +218,8 @@ export class SubtitleService {
         signal,
         allowProviderFallback,
         explicitLang,
+        allowProviderFallback,
+        segmentRange,
       ),
       this.sync.waitForCalibration(url, signal, referer),
     ]);
@@ -278,17 +306,30 @@ export class SubtitleService {
     // still find warmed subtitles in memory (bounded by fetchSingleSubtitle's timeout).
     // Only warm discovered tracks here (`allowProviderFallback=false`); dead tracks
     // are rescued lazily when actually requested through `/proxy-sub`.
+    if (referer) {
+      this.store.registerPageCandidates(referer, candidates);
+    }
     return Promise.all(
-      targets.map((candidate) =>
-        this.getSubtitle(
+      targets.map(async (candidate) => {
+        await this.getSubtitle(
           candidate.url,
           referer,
           undefined,
           undefined,
           candidate.language,
           false,
-        ).catch(() => ""),
-      ),
+        ).catch(() => "");
+        if (
+          CONFIG.GEMINI_API_KEY &&
+          referer &&
+          this.store.hasPendingQualityUpgrade(candidate.url) &&
+          isMachineTranslatedSubtitleUrl(candidate.url)
+        ) {
+          void this.store
+            .prewarmLlmUpgrade(candidate.url, referer, candidate.language)
+            .catch(() => {});
+        }
+      }),
     ).then(() => undefined);
   }
 

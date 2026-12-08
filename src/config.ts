@@ -40,7 +40,7 @@ function parseAudioSyncMode(): "verify" | "fallback" | "off" {
   if (raw === "off" || raw === "false" || raw === "0") return "off";
   if (raw === "fallback") return "fallback";
   if (raw === "verify" || raw === "true" || raw === "1") return "verify";
-  return IS_TEST_ENV ? "off" : "verify";
+  return IS_TEST_ENV ? "off" : "fallback";
 }
 
 function parseMaxResolution(): { width: number; height: number } {
@@ -125,6 +125,21 @@ export const CONFIG = {
   // Subdl fallback (L3): secondary fallback when neither vdrk nor Wyzie
   // return subtitles for a required language. Empty key disables L3.
   SUBDL_API_KEY: process.env.SUBDL_API_KEY || "",
+  // Optional TMDB API key (v3 api_key or v4 Bearer token) used to enrich
+  // Gemini subtitle translation prompts with exact show/movie titles & genres.
+  TMDB_API_KEY: process.env.TMDB_API_KEY || "",
+  // Gemini L4 fallback translator: accepts one key or comma-separated keys for automatic
+  // rotation when a key hits 429 rate limits; empty string disables L4.
+  GEMINI_API_KEY:
+    process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEYS || "",
+  SUBTITLE_LLM_MODEL:
+    process.env.SUBTITLE_LLM_MODEL || "gemini-3.5-flash-lite",
+  SUBTITLE_LLM_FALLBACK_MODEL:
+    process.env.SUBTITLE_LLM_FALLBACK_MODEL || "gemini-2.5-flash",
+  SUBTITLE_LLM_CACHE_DIR:
+    IS_TEST_ENV && !process.env.SUBTITLE_LLM_CACHE_DIR
+      ? ""
+      : process.env.SUBTITLE_LLM_CACHE_DIR || "./.cache/subtitles",
   // Auto-calibrate Wyzie subtitle tracks against an embedded HLS subtitle
   // rendition from the same master (cue-onset alignment → linear scale+offset,
   // then rewritten cue timings at serve time). Wyzie SRTs are synced to an
@@ -218,6 +233,11 @@ export const TIMEOUTS = {
     UPSTREAM_FIRST_SEG_MS: 2_500,
     CALIBRATION_WAIT_CAP_MS: 2_500,
     QUALITY_UPGRADE_BUDGET_MS: 4_000,
+    LLM_BATCH_MS: 28_000,
+    LLM_GLOSSARY_MS: 6_000,
+    LLM_WAIT_MS: 7_000,
+    LLM_SEGMENT_WAIT_MS: 2_500,
+    TMDB_META_MS: 2_000,
   },
   AUDIO_VAD: {
     MODEL_DOWNLOAD_MS: 15_000,
@@ -265,4 +285,21 @@ export function getSubtitleLanguagePriority(
   }
 
   return priority;
+}
+
+/**
+ * Parses comma-separated Gemini API keys (`CONFIG.GEMINI_API_KEY` or an override),
+ * preserving priority order with deduplication for automatic 429/403 key rotation.
+ */
+export function getGeminiApiKeys(rawKey: string = CONFIG.GEMINI_API_KEY): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const part of (rawKey || "").split(",")) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      keys.push(trimmed);
+    }
+  }
+  return keys;
 }

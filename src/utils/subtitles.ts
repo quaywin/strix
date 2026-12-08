@@ -7,6 +7,7 @@ export interface RawSubtitleCandidate {
   label?: string;
   language?: string;
   kind?: string;
+  release?: string;
   format?: "vtt" | "srt" | "m3u8";
   isRendition?: boolean;
   isDefault?: boolean;
@@ -668,7 +669,7 @@ export function inferSubtitleMetadata(
         }
       }
     }
-    if (!detectedLabel) {
+    if (!detectedLabel || /\(AI\)/i.test(candidate.label)) {
       detectedLabel = candidate.label.trim();
     }
   }
@@ -1125,6 +1126,7 @@ export function normalizeSubtitleTracks(
   requestOrigin: string,
   pageUrl?: string,
   preferredLanguages: readonly string[] = ["vi", "en"],
+  getCachedQuality?: (url: string) => SubtitleContentQuality | undefined,
 ): SubtitleTrack[] {
   const seenUrls = new Set<string>();
   const uniqueCandidates: RawSubtitleCandidate[] = [];
@@ -1139,33 +1141,54 @@ export function normalizeSubtitleTracks(
     }
   }
 
-  const tracks = uniqueCandidates.map((c, i) =>
-    inferSubtitleMetadata(c, i, requestOrigin, pageUrl),
-  );
+  const tracks = uniqueCandidates.map((c, i) => {
+    const track = inferSubtitleMetadata(c, i, requestOrigin, pageUrl);
+    const quality = getCachedQuality?.(c.url);
+    if (quality && !quality.isAcceptable) {
+      if (quality.issues.includes("wrong_language") && !/\(EN|Sai ngôn ngữ\)/i.test(track.label)) {
+        track.label = `${track.label} (EN/Lỗi ngôn ngữ)`;
+      } else if (quality.issues.includes("untranslated_leak") && !/\(Thiếu|Dịch lỗi\)/i.test(track.label)) {
+        track.label = `${track.label} (Thiếu/Lẫn EN)`;
+      }
+    }
+    return track;
+  });
 
   if (tracks.length === 0) return [];
 
+  const isWrongLang = (track: SubtitleTrack): boolean =>
+    Boolean(getCachedQuality?.(track.url)?.issues.includes("wrong_language"));
+
   // Always prefer the configured priority order (e.g. "vi,en" / SUBTITLE_DEFAULT_LANGUAGE)
   // over upstream `default` flags, which commonly mark English as default even when a
-  // higher-priority track (like Vietnamese) is present.
+  // higher-priority track (like Vietnamese) is present. Skip wrong-language tracks if a valid track exists.
   let chosenDefault: SubtitleTrack | undefined;
-  for (const lang of preferredLanguages) {
-    const targetCode = canonicalizeLanguageCode(lang);
-    if (!targetCode) continue;
-    const matches = tracks.filter(
-      (t) => canonicalizeLanguageCode(t.language) === targetCode,
-    );
-    if (matches.length > 0) {
-      chosenDefault =
-        matches.find(
-          (t) => t.default && !isMachineTranslatedSubtitleUrl(t.url),
-        ) ||
-        matches.find((t) => !isMachineTranslatedSubtitleUrl(t.url)) ||
-        matches.find((t) => t.default) ||
-        matches[0];
-      break;
+  const pickFromPool = (pool: SubtitleTrack[]): SubtitleTrack | undefined => {
+    for (const lang of preferredLanguages) {
+      const targetCode = canonicalizeLanguageCode(lang);
+      if (!targetCode) continue;
+      const matches = pool.filter(
+        (t) => canonicalizeLanguageCode(t.language) === targetCode,
+      );
+      if (matches.length > 0) {
+        return (
+          matches.find(
+            (t) => t.default && !isMachineTranslatedSubtitleUrl(t.url),
+          ) ||
+          matches.find((t) => !isMachineTranslatedSubtitleUrl(t.url)) ||
+          matches.find((t) => t.default) ||
+          matches[0]
+        );
+      }
     }
-  }
+    return undefined;
+  };
+  const validTracks = tracks.filter((t) => !isWrongLang(t));
+  chosenDefault =
+    pickFromPool(validTracks) ||
+    validTracks.find((t) => t.default) ||
+    validTracks[0] ||
+    pickFromPool(tracks);
   if (!chosenDefault) {
     chosenDefault = tracks.find((t) => t.default) || tracks[0];
   }
@@ -1381,7 +1404,10 @@ export function assessSubtitleContentQuality(
       const latinShare = totalLatinAscii / totalLetters;
       const enLeakRatio = englishLeakCues / textCount;
 
-      if (viLineRatio < 0.2 && latinShare >= 0.5) {
+      if (
+        (viLineRatio < 0.2 && latinShare >= 0.5) ||
+        (viLineRatio < 0.35 && enLeakRatio >= 0.35)
+      ) {
         issues.push("wrong_language");
         score -= 75;
       } else if (viLineRatio < 0.48 || enLeakRatio >= 0.12) {

@@ -3,6 +3,7 @@ import { logger } from "../logger";
 import { extractAudioSpeechClusters } from "../utils/audioVad";
 import { raceWithTimeout, smartFetch, withTimeoutSignal } from "../utils/http";
 import { runCoalesced, type InFlightEntry } from "../utils/inFlight";
+import { isLlmSubtitleUrl, parseLlmSubtitleUrl } from "../utils/llmSubtitle";
 import {
   canonicalizeLanguageCode,
   decodeSubtitleBuffer,
@@ -91,15 +92,23 @@ export class SubtitleSyncService {
     this.verifiedSyncedCache.deletePrefix("", matchesUrl);
   }
 
+  private resolveSyncTargetUrl(url: string): string {
+    if (isLlmSubtitleUrl(url)) {
+      return parseLlmSubtitleUrl(url)?.srcUrl || url;
+    }
+    return url;
+  }
+
   private getScopedSyncTransform(
     url: string,
     scope?: string,
   ): SubtitleSyncTransform | undefined {
+    const targetUrl = this.resolveSyncTargetUrl(url);
     if (scope) {
-      const scoped = this.subtitleSyncCache.get(this.syncKey(url, scope));
+      const scoped = this.subtitleSyncCache.get(this.syncKey(targetUrl, scope));
       if (scoped) return scoped;
     }
-    return this.subtitleSyncCache.get(url);
+    return this.subtitleSyncCache.get(targetUrl);
   }
 
   private setScopedSyncTransform(
@@ -136,15 +145,17 @@ export class SubtitleSyncService {
   }
 
   hasSubtitleSync(url: string, scope?: string): boolean {
-    if (scope && this.isExactSyncSettled(url, scope)) return true;
-    return this.isExactSyncSettled(url);
+    const targetUrl = this.resolveSyncTargetUrl(url);
+    if (scope && this.isExactSyncSettled(targetUrl, scope)) return true;
+    return this.isExactSyncSettled(targetUrl);
   }
 
   isCalibrationPending(url: string, scope?: string): boolean {
-    if (scope && this.inFlightCalibrations.has(this.syncKey(url, scope))) {
+    const targetUrl = this.resolveSyncTargetUrl(url);
+    if (scope && this.inFlightCalibrations.has(this.syncKey(targetUrl, scope))) {
       return true;
     }
-    return this.inFlightCalibrations.has(url);
+    return this.inFlightCalibrations.has(targetUrl);
   }
 
   async waitForCalibration(
@@ -153,12 +164,13 @@ export class SubtitleSyncService {
     scope?: string,
     maxWaitMsOverride?: number,
   ): Promise<void> {
-    if (scope && this.isExactSyncSettled(url, scope)) return;
+    const targetUrl = this.resolveSyncTargetUrl(url);
+    if (scope && this.isExactSyncSettled(targetUrl, scope)) return;
     const pending =
-      (scope ? this.inFlightCalibrations.get(this.syncKey(url, scope)) : undefined) ??
-      this.inFlightCalibrations.get(url);
+      (scope ? this.inFlightCalibrations.get(this.syncKey(targetUrl, scope)) : undefined) ??
+      this.inFlightCalibrations.get(targetUrl);
     if (!pending) return;
-    if (!scope && this.isExactSyncSettled(url)) return;
+    if (!scope && this.isExactSyncSettled(targetUrl)) return;
     if (signal?.aborted) return;
 
     const maxWaitMs =
@@ -603,7 +615,7 @@ export class SubtitleSyncService {
           t.url,
           prewarmed?.get(t.url) ??
             this.store
-              .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language)
+              .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language, false)
               .catch(() => null),
         ]),
       );
@@ -681,7 +693,7 @@ export class SubtitleSyncService {
         unsettledExternal.map((t) => [
           t.url,
           this.store
-            .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language)
+            .getRawSubtitle(t.url, embedUrl, undefined, undefined, true, t.language, false)
             .catch(() => null),
         ]),
       );

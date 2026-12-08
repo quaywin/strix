@@ -729,27 +729,34 @@ export class ProxyService {
     lang?: string;
   }): Promise<{ vttOut: string; cacheMaxAge: number }> {
     const { subUrl, referer, userAgent, start, end, resolvedMpegts, signal, lang } = opts;
+    const startSec = start !== undefined ? Number(start) : NaN;
+    const endSec = end !== undefined ? Number(end) : undefined;
+    const validRange =
+      Number.isFinite(startSec) && startSec >= 0
+        ? {
+            startSec,
+            ...(endSec !== undefined && Number.isFinite(endSec) ? { endSec } : {}),
+          }
+        : undefined;
+
     const vtt = await videoScraperService.getSubtitle(
       subUrl,
       referer,
       userAgent,
       signal,
       lang,
+      validRange,
     );
 
     let vttOut: string;
-    if (start !== undefined) {
-      const startSec = Number(start);
-      const endSec = end !== undefined ? Number(end) : undefined;
-      if (Number.isFinite(startSec) && startSec >= 0) {
-        vttOut = sliceVttSegment(
-          vtt,
-          startSec,
-          endSec !== undefined && Number.isFinite(endSec) ? endSec : undefined,
-          { ensureTimestampMap: true, mpegts: resolvedMpegts },
-        );
-      } else {
-        vttOut = applyVttTimestampMap(vtt, resolvedMpegts);
+    if (validRange) {
+      vttOut = sliceVttSegment(vtt, validRange.startSec, validRange.endSec, {
+        ensureTimestampMap: true,
+        mpegts: resolvedMpegts,
+      });
+      // Prevent players like VLCKit/iSTB from deactivating WebVTT tracks when opening seg-0 has no dialogue.
+      if (validRange.startSec === 0 && !vttOut.includes("-->")) {
+        vttOut = `${vttOut.trimEnd()}\n\n00:00:00.100 --> 00:00:01.000\n\u200B\n`;
       }
     } else {
       vttOut = applyVttTimestampMap(vtt, resolvedMpegts);
@@ -760,9 +767,19 @@ export class ProxyService {
       isSubdlSubtitleUrl(subUrl) ||
       videoScraperService.isRescuedExternal(subUrl) ||
       videoScraperService.isCalibrationPending(subUrl, referer);
-    const cacheMaxAge =
-      videoScraperService.hasSubtitleSync(subUrl, referer) ||
-      !needsShortCacheUntilSynced
+    const isSegStillPartial =
+      videoScraperService.isPartialSubtitle(subUrl) &&
+      (validRange
+        ? !videoScraperService.isSubtitleSegmentComplete(
+            subUrl,
+            validRange.startSec,
+            validRange.endSec,
+          )
+        : true);
+    const cacheMaxAge = isSegStillPartial
+      ? 2
+      : videoScraperService.hasSubtitleSync(subUrl, referer) ||
+          !needsShortCacheUntilSynced
         ? 21600
         : 120;
 
