@@ -13,7 +13,8 @@ import { withTimeoutSignal } from "./http";
 import { Semaphore } from "./semaphore";
 import { canonicalizeLanguageCode, parseCueTimingLine } from "./subtitles";
 
-const LLM_SUB_BASE = "https://generativelanguage.googleapis.com/strix-sub";
+const LLM_SUB_BASE = "https://llm.strix.invalid/sub";
+const LEGACY_LLM_SUB_BASE = "https://generativelanguage.googleapis.com/strix-sub";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const OPENING_BATCH_TARGET = 26;
 const OPENING_BATCH_MIN = 20;
@@ -334,7 +335,7 @@ export function formatSubtitleMediaHint(
   return parts.length > 0 ? parts.join(" | ") : undefined;
 }
 
-/** Builds an internal virtual URL for on-demand Gemini subtitle translation. */
+/** Builds an internal virtual URL for on-demand LLM subtitle translation. */
 export function buildLlmSubtitleUrl(
   srcUrl: string,
   targetLang: string = "vi",
@@ -346,9 +347,14 @@ export function buildLlmSubtitleUrl(
   return `${LLM_SUB_BASE}?${params.toString()}`;
 }
 
-/** True when a subtitle URL points to Strix's on-demand Gemini translator. */
+/** True when a subtitle URL points to Strix's on-demand LLM translator. */
 export function isLlmSubtitleUrl(url: string): boolean {
-  return url.startsWith(`${LLM_SUB_BASE}?`) || url === LLM_SUB_BASE;
+  return (
+    url.startsWith(`${LLM_SUB_BASE}?`) ||
+    url === LLM_SUB_BASE ||
+    url.startsWith(`${LEGACY_LLM_SUB_BASE}?`) ||
+    url === LEGACY_LLM_SUB_BASE
+  );
 }
 
 /** Extracts source English URL and target language from an LLM subtitle URL. */
@@ -1402,6 +1408,11 @@ export async function translateVttWithGemini(
 
       try {
         const startMs = Date.now();
+        const primaryTarget = targets[0]!;
+        logger.info(
+          `Starting LLM subtitle translation (${translatableIndices.length} cues, ${batches.length} batches) via ${providerLabel(primaryTarget)}:${primaryTarget.model}`,
+          "SubtitleService",
+        );
         // Hydrate any previously saved partial checkpoint so paused/restarted episodes resume instantly.
         const partialSaved = await readPartialDiskCache(cacheDir, cacheKey);
         if (partialSaved) {
@@ -1715,7 +1726,7 @@ export async function translateVttWithGemini(
           await writePartialDiskCache(cacheDir, cacheKey, translatableIndices, translated);
         }
         logger.info(
-          `Gemini translated ${translatedCount}/${translatableIndices.length} cues (${batches.length} scene batches, glossary=${Boolean(glossaryNote)}, disk=${persistedToDisk}) in ${Date.now() - startMs}ms`,
+          `LLM (${providerLabel(primaryTarget)}:${primaryTarget.model}) translated ${translatedCount}/${translatableIndices.length} cues (${batches.length} scene batches, glossary=${Boolean(glossaryNote)}, disk=${persistedToDisk}) in ${Date.now() - startMs}ms`,
           "SubtitleService",
         );
         return { vtt: fullVtt, translatedCues: translatedCount, persistedToDisk };

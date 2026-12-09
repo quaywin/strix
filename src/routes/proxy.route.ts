@@ -15,6 +15,7 @@ import { decodeDashProxyMeta } from "../utils/dashToHls";
 import { getRequestOrigin } from "../utils/http";
 import { resolveUrlWithBaseParams } from "../utils/m3u8";
 import { decodeRemuxProxyMeta } from "../utils/mediaRemux";
+import { isLlmSubtitleUrl, parseLlmSubtitleUrl } from "../utils/llmSubtitle";
 import { rejectInvalidUrl } from "./helpers";
 
 export {
@@ -51,7 +52,10 @@ export const proxySubHandler = async (
     });
   }
   const safeSubUrl = sanitizeUrlForLog(subUrl);
-  const invalidSubRes = rejectInvalidUrl(subUrl);
+  const urlToValidate = isLlmSubtitleUrl(subUrl)
+    ? parseLlmSubtitleUrl(subUrl)?.srcUrl || ""
+    : subUrl;
+  const invalidSubRes = rejectInvalidUrl(urlToValidate);
   if (invalidSubRes) {
     logger.warn(`ProxySub 400 invalid url (ua=${reqUa}) for: ${safeSubUrl}`, "ProxySub");
     return invalidSubRes;
