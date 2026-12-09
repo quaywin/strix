@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { CONFIG } from "../src/config";
 import { Semaphore } from "../src/utils/semaphore";
 
 describe("Semaphore", () => {
@@ -128,6 +129,7 @@ describe("Browser popup neutralization", () => {
     const { chromium } = await import("patchright");
     const ctx = await chromium.launchPersistentContext("", {
       headless: true,
+      ...(CONFIG.CHROME_PATH ? { executablePath: CONFIG.CHROME_PATH } : {}),
       args: ["--no-sandbox", "--disable-gpu"],
     });
 

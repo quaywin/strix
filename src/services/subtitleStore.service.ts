@@ -1,4 +1,9 @@
-import { CONFIG, getSubtitleLanguagePriority, TIMEOUTS } from "../config";
+import {
+  CONFIG,
+  getSubtitleLanguagePriority,
+  hasSubtitleLlmConfigured,
+  TIMEOUTS,
+} from "../config";
 import { logger } from "../logger";
 import { parseEmbedVideoIdentity } from "../utils/embedSubtitles";
 import {
@@ -147,7 +152,7 @@ export class SubtitleStore {
     langHint?: string,
   ): Promise<void> {
     const lang = canonicalizeLanguageCode(langHint || this.inferLangHintFromUrl(url));
-    if (!CONFIG.GEMINI_API_KEY || !lang || lang === "en") return;
+    if (!hasSubtitleLlmConfigured() || !lang || lang === "en") return;
     await this.tryTranslateViaGeminiL4(
       url,
       lang,
@@ -484,12 +489,14 @@ export class SubtitleStore {
       }
       const enVtt =
         this.subCache.get(parsed.srcUrl) ??
-        (await this.fetchSingleSubtitle(
+        (await this.getRawSubtitle(
           parsed.srcUrl,
           referer,
           userAgent,
           signal,
+          false,
           "en",
+          false,
         ));
       const mediaHint = await this.resolveMediaHintAsync(referer, parsed.srcUrl, signal);
       const llmRes = await translateVttWithGemini(enVtt, {
@@ -733,7 +740,7 @@ export class SubtitleStore {
     signal: AbortSignal | undefined,
     fallbackExistingVtt?: string,
   ): Promise<string | null> {
-    if (!CONFIG.GEMINI_API_KEY || language === "en" || signal?.aborted) {
+    if (!hasSubtitleLlmConfigured() || language === "en" || signal?.aborted) {
       return null;
     }
     const enSource = await this.resolveEnglishVttForPage(
@@ -1003,7 +1010,7 @@ export class SubtitleStore {
         throw new Error("Subtitle response yielded invalid or empty WebVTT");
       }
       const isDirectMtToUpgrade =
-        Boolean(CONFIG.GEMINI_API_KEY) &&
+        hasSubtitleLlmConfigured() &&
         allowQualityUpgrade &&
         allowLlmUpgrade &&
         isMachineTranslatedSubtitleUrl(url) &&

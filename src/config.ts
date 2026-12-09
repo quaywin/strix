@@ -129,13 +129,28 @@ export const CONFIG = {
   // Gemini subtitle translation prompts with exact show/movie titles & genres.
   TMDB_API_KEY: process.env.TMDB_API_KEY || "",
   // Gemini L4 fallback translator: accepts one key or comma-separated keys for automatic
-  // rotation when a key hits 429 rate limits; empty string disables L4.
+  // rotation when a key hits 429 rate limits; empty string disables Gemini Direct.
   GEMINI_API_KEY:
     process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEYS || "",
   SUBTITLE_LLM_MODEL:
     process.env.SUBTITLE_LLM_MODEL || "gemini-3.5-flash-lite",
   SUBTITLE_LLM_FALLBACK_MODEL:
     process.env.SUBTITLE_LLM_FALLBACK_MODEL || "gemini-2.5-flash",
+  // Optional OpenAI-compatible L4 subtitle translator (takes priority over Gemini Direct
+  // when both base URL and API key are configured; falls back to Gemini Direct if present).
+  // Kept empty by default under IS_TEST_ENV unless explicitly overridden in tests.
+  SUBTITLE_OPENAI_BASE_URL: IS_TEST_ENV
+    ? ""
+    : process.env.SUBTITLE_OPENAI_BASE_URL || process.env.OPENAI_BASE_URL || "",
+  SUBTITLE_OPENAI_API_KEY: IS_TEST_ENV
+    ? ""
+    : process.env.SUBTITLE_OPENAI_API_KEY || process.env.OPENAI_API_KEY || "",
+  SUBTITLE_OPENAI_MODEL:
+    process.env.SUBTITLE_OPENAI_MODEL || "gemini-3.8-flash-tiered",
+  SUBTITLE_OPENAI_FALLBACK_MODELS:
+    process.env.SUBTITLE_OPENAI_FALLBACK_MODELS ||
+    process.env.SUBTITLE_OPENAI_FALLBACK_MODEL ||
+    "gemini-3-flash,gemini-3.5-flash-lite",
   SUBTITLE_LLM_CACHE_DIR:
     IS_TEST_ENV && !process.env.SUBTITLE_LLM_CACHE_DIR
       ? ""
@@ -233,12 +248,12 @@ export const TIMEOUTS = {
     UPSTREAM_FIRST_SEG_MS: 2_500,
     CALIBRATION_WAIT_CAP_MS: 2_500,
     QUALITY_UPGRADE_BUDGET_MS: 4_000,
-    LLM_BATCH_MS: 28_000,
-    LLM_OPENING_BATCH_MS: 10_000,
-    LLM_URGENT_BATCH_MS: 12_000,
+    LLM_BATCH_MS: 24_000,
+    LLM_OPENING_BATCH_MS: 12_000,
+    LLM_URGENT_BATCH_MS: 16_000,
     LLM_GLOSSARY_MS: 10_000,
     LLM_WAIT_MS: 16_000,
-    LLM_SEGMENT_WAIT_MS: 22_000,
+    LLM_SEGMENT_WAIT_MS: 26_000,
     LLM_LAZY_IDLE_MS: 15 * 60 * 1000,
     TMDB_META_MS: 2_000,
   },
@@ -290,19 +305,56 @@ export function getSubtitleLanguagePriority(
   return priority;
 }
 
+function parseCommaSeparatedList(rawValue: string | undefined): string[] {
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const part of (rawValue || "").split(",")) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      items.push(trimmed);
+    }
+  }
+  return items;
+}
+
 /**
  * Parses comma-separated Gemini API keys (`CONFIG.GEMINI_API_KEY` or an override),
  * preserving priority order with deduplication for automatic 429/403 key rotation.
  */
 export function getGeminiApiKeys(rawKey: string = CONFIG.GEMINI_API_KEY): string[] {
-  const seen = new Set<string>();
-  const keys: string[] = [];
-  for (const part of (rawKey || "").split(",")) {
-    const trimmed = part.trim();
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      keys.push(trimmed);
-    }
-  }
-  return keys;
+  return parseCommaSeparatedList(rawKey);
+}
+
+/**
+ * Parses comma-separated OpenAI-compatible API keys for L4 subtitle translation.
+ */
+export function getOpenAiApiKeys(
+  rawKey: string = CONFIG.SUBTITLE_OPENAI_API_KEY,
+): string[] {
+  return parseCommaSeparatedList(rawKey);
+}
+
+/**
+ * Normalizes an OpenAI-compatible base URL into a `/chat/completions` endpoint URL.
+ * Accepts an origin (`https://proxy.example.com`), `/v1` base, or full `/chat/completions`.
+ */
+export function normalizeOpenAiCompletionsUrl(rawBaseUrl?: string): string {
+  const trimmed = (rawBaseUrl || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  if (/\/chat\/completions$/i.test(trimmed)) return trimmed;
+  if (/\/v\d+$/i.test(trimmed)) return `${trimmed}/chat/completions`;
+  return `${trimmed}/v1/chat/completions`;
+}
+
+/**
+ * Returns true when at least one L4 subtitle translation provider (OpenAI-compatible
+ * endpoint + key, or Gemini Direct API key) is configured on `CONFIG`.
+ */
+export function hasSubtitleLlmConfigured(): boolean {
+  const hasOpenAi =
+    Boolean(normalizeOpenAiCompletionsUrl(CONFIG.SUBTITLE_OPENAI_BASE_URL)) &&
+    getOpenAiApiKeys(CONFIG.SUBTITLE_OPENAI_API_KEY).length > 0;
+  if (hasOpenAi) return true;
+  return getGeminiApiKeys(CONFIG.GEMINI_API_KEY).length > 0;
 }

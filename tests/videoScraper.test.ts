@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { app } from "../index";
-import { CONFIG, TIMEOUTS } from "../src/config";
+import {
+  CONFIG,
+  hasSubtitleLlmConfigured,
+  normalizeOpenAiCompletionsUrl,
+  TIMEOUTS,
+} from "../src/config";
 import {
   buildMasterPlaylistWithSubtitles,
   extractDurationFromMediaPlaylist,
@@ -7251,6 +7256,560 @@ describe("Subtitle content quality assessment and automatic upgrade", () => {
       globalThis.fetch = realFetch;
       clearTmdbMediaHintCache();
       await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("translateVttWithGemini puts 503/timed-out models on cooldown and retries failed batches instead of marking them completed", async () => {
+    const tmpDir = await mkdtemp(path.join(tmpdir(), "strix-llm-cooldown-"));
+    const realFetch = globalThis.fetch;
+    const prevBatchTimeout = TIMEOUTS.SUBTITLE.LLM_BATCH_MS;
+    const prevUrgentTimeout = TIMEOUTS.SUBTITLE.LLM_URGENT_BATCH_MS;
+    const prevOpenTimeout = TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS;
+    const prevLazyIdle = TIMEOUTS.SUBTITLE.LLM_LAZY_IDLE_MS;
+
+    clearTmdbMediaHintCache();
+
+    // Build 260 cues spanning 0..390s so Batch 0 covers opening [0..~54s],
+    // Batch 1 (lookahead) covers [~54..180s], and later batches sit beyond the initial lookahead horizon.
+    const cueLines: string[] = ["WEBVTT", ""];
+    for (let i = 0; i < 260; i++) {
+      const startSec = i * 1.5;
+      const endSec = startSec + 1.1;
+      const fmt = (s: number) => {
+        const hh = String(Math.floor(s / 3600)).padStart(2, "0");
+        const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+        const ss = (s % 60).toFixed(3).padStart(6, "0");
+        return `${hh}:${mm}:${ss}`;
+      };
+      cueLines.push(String(i + 1), `${fmt(startSec)} --> ${fmt(endSec)}`, `Line ${i + 1}`, "");
+    }
+    const vttText = cueLines.join("\n");
+
+    const modelCalls: Array<{ model: string; keys: string[] }> = [];
+    let targetBatchKey: number | null = null;
+    let batch1Attempts = 0;
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://generativelanguage.googleapis.com/")) {
+        const modelMatch = url.match(/models\/([^:]+):generateContent/);
+        const model = decodeURIComponent(modelMatch?.[1] ?? "unknown");
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const promptText = body.contents?.[0]?.parts?.[0]?.text ?? "";
+        const marker = "Dịch JSON sau sang tiếng Việt:\n";
+        const idx = promptText.indexOf(marker);
+        const payload = idx >= 0 ? (JSON.parse(promptText.slice(idx + marker.length)) as Record<string, string>) : {};
+        const payloadKeys = Object.keys(payload);
+        if (idx >= 0) {
+          modelCalls.push({ model, keys: payloadKeys });
+        }
+
+        // Skip glossary calls cleanly with 503 on overloaded models
+        if (idx < 0) {
+          return new Response(JSON.stringify({ error: { code: 503 } }), { status: 503 });
+        }
+
+        const firstKeyNum = Number(payloadKeys[0] ?? 0);
+        if (firstKeyNum >= 25) {
+          targetBatchKey ??= firstKeyNum;
+        }
+        const isBatch1 = targetBatchKey !== null && firstKeyNum === targetBatchKey;
+        if (isBatch1) {
+          batch1Attempts++;
+          // First complete translateBatchWithFallback pass (4 attempts: 3 models + 1 recovery) fails with 503
+          if (batch1Attempts <= 4) {
+            return new Response(JSON.stringify({ error: { code: 503 } }), { status: 503 });
+          }
+        }
+
+        // Otherwise 3.5-flash-lite & 2.5-flash are overloaded (503), only gemini-3-flash-preview succeeds
+        if (model === "gemini-3.5-flash-lite" || model === "gemini-2.5-flash") {
+          return new Response(JSON.stringify({ error: { code: 503 } }), { status: 503 });
+        }
+
+        const out: Record<string, string> = {};
+        for (const k of payloadKeys) {
+          out[k] = `Việt ${payload[k]}`;
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      (TIMEOUTS.SUBTITLE as { LLM_BATCH_MS: number }).LLM_BATCH_MS = 200;
+      (TIMEOUTS.SUBTITLE as { LLM_URGENT_BATCH_MS: number }).LLM_URGENT_BATCH_MS = 200;
+      (TIMEOUTS.SUBTITLE as { LLM_OPENING_BATCH_MS: number }).LLM_OPENING_BATCH_MS = 200;
+      (TIMEOUTS.SUBTITLE as { LLM_LAZY_IDLE_MS: number }).LLM_LAZY_IDLE_MS = 2_500;
+
+      // 1) Request seg-0 [0..30s]: Batch 0 fails over 3.5 -> 2.5 -> 3-flash-preview, putting 3.5 & 2.5 on cooldown.
+      const seg0 = await translateVttWithGemini(vttText, {
+        apiKey: "cooldown-test-key",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 1_500,
+        segmentRange: { startSec: 0, endSec: 30 },
+        lazyLookahead: true,
+      });
+      expect(seg0).not.toBeNull();
+      expect(seg0!.vtt).toContain("Việt Line 1");
+
+      // Wait deterministically for lookahead Batch 1 to finish its first 4-attempt 503 pass (0 cues)
+      const waitDeadline = Date.now() + 3_000;
+      while (batch1Attempts < 4 && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      expect(batch1Attempts).toBe(4);
+
+      // Verify cooldown routed Batch 1 straight to gemini-3-flash-preview first!
+      const firstBatch1AttemptIdx = modelCalls.findIndex(
+        (c) => targetBatchKey !== null && Number(c.keys[0] ?? 0) === targetBatchKey,
+      );
+      expect(firstBatch1AttemptIdx).toBeGreaterThan(-1);
+      expect(modelCalls[firstBatch1AttemptIdx]!.model).toBe("gemini-3-flash-preview");
+
+      // 2) Request seg-1 [60..120s]: because Batch 1 failed with 0 cues, it MUST NOT be marked completed;
+      //    it must retry Batch 1 cleanly and return real Vietnamese translation for Line 50+ (around 75s).
+      const seg1 = await translateVttWithGemini(vttText, {
+        apiKey: "cooldown-test-key",
+        cacheDir: tmpDir,
+        targetLang: "vi",
+        waitBudgetMs: 3_000,
+        segmentRange: { startSec: 60, endSec: 120 },
+        lazyLookahead: true,
+      });
+      expect(seg1).not.toBeNull();
+      expect(seg1!.segmentComplete).toBe(true);
+      expect(seg1!.vtt).toContain("Việt Line 50");
+      expect(seg1!.vtt).toContain("Việt Line 75");
+    } finally {
+      (TIMEOUTS.SUBTITLE as { LLM_BATCH_MS: number }).LLM_BATCH_MS = prevBatchTimeout;
+      (TIMEOUTS.SUBTITLE as { LLM_URGENT_BATCH_MS: number }).LLM_URGENT_BATCH_MS = prevUrgentTimeout;
+      (TIMEOUTS.SUBTITLE as { LLM_OPENING_BATCH_MS: number }).LLM_OPENING_BATCH_MS = prevOpenTimeout;
+      (TIMEOUTS.SUBTITLE as { LLM_LAZY_IDLE_MS: number }).LLM_LAZY_IDLE_MS = prevLazyIdle;
+      globalThis.fetch = realFetch;
+      clearTmdbMediaHintCache();
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("supports OpenAI-compatible proxy translation with model failover, Gemini thought-part fallback, and URL normalization", async () => {
+    expect(normalizeOpenAiCompletionsUrl("https://aiproxy.quaywin.com/")).toBe(
+      "https://aiproxy.quaywin.com/v1/chat/completions",
+    );
+    expect(normalizeOpenAiCompletionsUrl("https://aiproxy.quaywin.com/v1")).toBe(
+      "https://aiproxy.quaywin.com/v1/chat/completions",
+    );
+    expect(
+      normalizeOpenAiCompletionsUrl("https://aiproxy.quaywin.com/v1/chat/completions"),
+    ).toBe("https://aiproxy.quaywin.com/v1/chat/completions");
+
+    const prevOpenAiUrl = CONFIG.SUBTITLE_OPENAI_BASE_URL;
+    const prevOpenAiKey = CONFIG.SUBTITLE_OPENAI_API_KEY;
+    const prevGeminiKey = CONFIG.GEMINI_API_KEY;
+    const realFetch = globalThis.fetch;
+
+    try {
+      (CONFIG as { SUBTITLE_OPENAI_BASE_URL: string }).SUBTITLE_OPENAI_BASE_URL =
+        "https://aiproxy.quaywin.com";
+      (CONFIG as { SUBTITLE_OPENAI_API_KEY: string }).SUBTITLE_OPENAI_API_KEY = "subasa";
+      (CONFIG as { GEMINI_API_KEY: string }).GEMINI_API_KEY = "";
+      expect(hasSubtitleLlmConfigured()).toBe(true);
+
+      const sampleVtt =
+        "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nPreviously on The Traitors...\n\n00:00:04.000 --> 00:00:06.000\nReady to play?\n";
+
+      const seenRequests: Array<{
+        url: string;
+        model?: string;
+        auth?: string;
+        reasoningEffort?: string;
+      }> = [];
+
+      // Case 1: Primary OpenAI model emits truncated invalid JSON -> fails over cleanly to second OpenAI model
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input.toString();
+        if (u === "https://aiproxy.quaywin.com/v1/chat/completions") {
+          const hdrs = new Headers(init?.headers);
+          const body = JSON.parse(String(init?.body || "{}")) as {
+            model?: string;
+            reasoning_effort?: string;
+          };
+          seenRequests.push({
+            url: u,
+            model: body.model,
+            auth: hdrs.get("authorization") || "",
+            reasoningEffort: body.reasoning_effort,
+          });
+          if (body.model === "gemini-3.5-flash-lite") {
+            // Simulate malformed/truncated JSON output
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: "{\"0\": \"Unterminated" } }],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      "```json\n{\"0\": \"Trước đó trong The Traitors...\", \"1\": \"Sẵn sàng chơi chưa?\"}\n```",
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return realFetch(input, init);
+      }) as typeof fetch;
+
+      clearTmdbMediaHintCache();
+      const openAiRes = await translateVttWithGemini(sampleVtt, {
+        cacheDir: "",
+        targetLang: "vi",
+        openaiBaseUrl: "https://aiproxy.quaywin.com/",
+        openaiApiKey: "subasa",
+        openaiModel: "gemini-3.5-flash-lite",
+        openaiFallbackModels: ["gemini-3.8-flash-tiered"],
+      });
+      expect(openAiRes).not.toBeNull();
+      expect(openAiRes!.vtt).toContain("Trước đó trong The Traitors...");
+      expect(openAiRes!.vtt).toContain("Sẵn sàng chơi chưa?");
+      expect(seenRequests.map((r) => r.model)).toEqual([
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash-tiered",
+      ]);
+      expect(seenRequests[0]!.auth).toBe("Bearer subasa");
+      expect(seenRequests[0]!.reasoningEffort).toBe("minimal");
+      expect(seenRequests[1]!.reasoningEffort).toBe("minimal");
+
+      // Non-Gemini OpenAI models should not receive Gemini-specific `reasoning_effort`
+      clearTmdbMediaHintCache();
+      seenRequests.length = 0;
+      const nonGeminiRes = await translateVttWithGemini(sampleVtt, {
+        cacheDir: "",
+        targetLang: "vi",
+        openaiBaseUrl: "https://aiproxy.quaywin.com/v1",
+        openaiApiKey: "subasa",
+        openaiModel: "gpt-4o-mini",
+        openaiFallbackModels: [],
+      });
+      expect(nonGeminiRes).not.toBeNull();
+      expect(seenRequests[0]!.model).toBe("gpt-4o-mini");
+      expect(seenRequests[0]!.reasoningEffort).toBeUndefined();
+
+      // Case 2: OpenAI proxy returns 503 -> falls back cleanly to Gemini Direct and ignores `thought: true` part
+      clearTmdbMediaHintCache();
+      let hitGeminiFallback = false;
+      globalThis.fetch = (async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input.toString();
+        if (u.startsWith("https://aiproxy.quaywin.com/")) {
+          return new Response(JSON.stringify({ error: "proxy down" }), { status: 503 });
+        }
+        if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+          hitGeminiFallback = true;
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      { thought: true, text: "" },
+                      {
+                        text: JSON.stringify({
+                          "0": "Bản dự phòng Gemini 0",
+                          "1": "Bản dự phòng Gemini 1",
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return realFetch(input);
+      }) as typeof fetch;
+
+      const geminiBackupRes = await translateVttWithGemini(sampleVtt, {
+        cacheDir: "",
+        targetLang: "vi",
+        openaiBaseUrl: "https://aiproxy.quaywin.com/v1",
+        openaiApiKey: "subasa",
+        openaiModel: "gemini-3-flash",
+        openaiFallbackModels: [],
+        apiKey: "gemini-backup-key",
+        model: "gemini-3-flash-preview",
+        fallbackModel: "gemini-3-flash-preview",
+      });
+      expect(hitGeminiFallback).toBe(true);
+      expect(geminiBackupRes).not.toBeNull();
+      expect(geminiBackupRes!.vtt).toContain("Bản dự phòng Gemini 0");
+      expect(geminiBackupRes!.vtt).toContain("Bản dự phòng Gemini 1");
+    } finally {
+      (CONFIG as { SUBTITLE_OPENAI_BASE_URL: string }).SUBTITLE_OPENAI_BASE_URL = prevOpenAiUrl;
+      (CONFIG as { SUBTITLE_OPENAI_API_KEY: string }).SUBTITLE_OPENAI_API_KEY = prevOpenAiKey;
+      (CONFIG as { GEMINI_API_KEY: string }).GEMINI_API_KEY = prevGeminiKey;
+      globalThis.fetch = realFetch;
+      clearTmdbMediaHintCache();
+    }
+  });
+
+  it("caps Load-1 seg-0 calibration wait for AI tracks and coalesces concurrent English source fetches", async () => {
+    const svc = new SubtitleService();
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevProxyCalWait = CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS;
+    const prevCalCap = TIMEOUTS.SUBTITLE.CALIBRATION_WAIT_CAP_MS;
+    const prevGeminiKey = CONFIG.GEMINI_API_KEY;
+    const prevTmdbKey = CONFIG.TMDB_API_KEY;
+    const prevOpenAiUrl = CONFIG.SUBTITLE_OPENAI_BASE_URL;
+    const prevOpenAiKey = CONFIG.SUBTITLE_OPENAI_API_KEY;
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_AUTO_SYNC = true;
+    CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS = 2_000;
+    (TIMEOUTS.SUBTITLE as { CALIBRATION_WAIT_CAP_MS: number }).CALIBRATION_WAIT_CAP_MS = 80;
+    CONFIG.GEMINI_API_KEY = "test-cap-key";
+    (CONFIG as { TMDB_API_KEY: string }).TMDB_API_KEY = "";
+    (CONFIG as { SUBTITLE_OPENAI_BASE_URL: string }).SUBTITLE_OPENAI_BASE_URL = "";
+    (CONFIG as { SUBTITLE_OPENAI_API_KEY: string }).SUBTITLE_OPENAI_API_KEY = "";
+
+    const fmt = (sec: number) => {
+      const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+      const s = String(sec % 60).padStart(2, "0");
+      return `${h}:${m}:${s}.000`;
+    };
+    const buildVtt = (shiftSec: number) =>
+      "WEBVTT\n\n" +
+      Array.from({ length: 30 }, (_, i) => {
+        // Irregular dialogue spacing so onset cross-correlation uniquely locks onto +10s
+        const start = i * 5 + (i % 4) * 2 + (i % 7) + 5 + shiftSec;
+        return `${fmt(start)} --> ${fmt(start + 2)}\nDialogue cue ${i}`;
+      }).join("\n\n") +
+      "\n";
+
+    let enFetchCount = 0;
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/slow-ref.m3u8") {
+          await Bun.sleep(600);
+          return new Response("#EXTM3U\n#EXTINF:200.0,\n/ref.vtt\n");
+        }
+        return new Response(buildVtt(10), { headers: { "Content-Type": "text/vtt" } });
+      },
+    });
+
+    const embedUrl = "https://vidnest.fun/movie/923001";
+    const enUrl = "https://sub.wyzie.io/c/cap-seg0/en.srt?id=923001&lang=en";
+    const aiUrl = buildLlmSubtitleUrl(enUrl, "vi");
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === enUrl) {
+        enFetchCount++;
+        await Bun.sleep(20);
+        return new Response(buildVtt(0), { headers: { "Content-Type": "text/vtt" } });
+      }
+      if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const promptText = body.contents?.[0]?.parts?.[0]?.text || "";
+        const m = promptText.match(/(\{[\s\S]*\})\s*$/);
+        const payload = m ? (JSON.parse(m[1]!) as Record<string, string>) : {};
+        const out: Record<string, string> = {};
+        for (const k of Object.keys(payload)) {
+          out[k] = `Câu Việt ${k}`;
+        }
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      clearTmdbMediaHintCache();
+      const candidates: RawSubtitleCandidate[] = [
+        { url: `http://localhost:${srv.port}/slow-ref.m3u8`, language: "en", format: "m3u8", isRendition: true },
+        { url: aiUrl, language: "vi", label: "Vietnamese (AI)", format: "vtt", isDefault: true },
+        { url: enUrl, language: "en", format: "vtt" },
+      ];
+
+      void svc.calibrateWyzieSubtitles(candidates, embedUrl, { audioSyncMode: "off" });
+      const prefetchP = svc.prefetchDefaultSubtitles(candidates, embedUrl);
+
+      const t0 = performance.now();
+      const seg0Vtt = await svc.getSubtitle(aiUrl, embedUrl, undefined, undefined, "vi", true, {
+        startSec: 0,
+        endSec: 60,
+      });
+      const seg0Ms = performance.now() - t0;
+
+      // seg-0 must not stall behind the 600ms calibration / 2000ms proxy calibration wait
+      expect(seg0Ms).toBeLessThan(300);
+      expect(seg0Vtt).toContain("Câu Việt 0");
+      await prefetchP;
+      // Concurrent AI + English prefetch + calibration coalesced the English source download
+      expect(enFetchCount).toBe(1);
+
+      // Once background calibration settles, seg-1 picks up the +10s offset cleanly
+      await Bun.sleep(650);
+      expect(svc.hasSubtitleSync(aiUrl, embedUrl)).toBe(true);
+      const seg1Vtt = await svc.getSubtitle(aiUrl, embedUrl, undefined, undefined, "vi", true, {
+        startSec: 60,
+        endSec: 120,
+      });
+      expect(seg1Vtt).toContain("Câu Việt");
+      expect(seg1Vtt).toContain("00:01:");
+    } finally {
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.SUBTITLE_PROXY_CALIBRATION_WAIT_MS = prevProxyCalWait;
+      (TIMEOUTS.SUBTITLE as { CALIBRATION_WAIT_CAP_MS: number }).CALIBRATION_WAIT_CAP_MS = prevCalCap;
+      CONFIG.GEMINI_API_KEY = prevGeminiKey;
+      (CONFIG as { TMDB_API_KEY: string }).TMDB_API_KEY = prevTmdbKey;
+      (CONFIG as { SUBTITLE_OPENAI_BASE_URL: string }).SUBTITLE_OPENAI_BASE_URL = prevOpenAiUrl;
+      (CONFIG as { SUBTITLE_OPENAI_API_KEY: string }).SUBTITLE_OPENAI_API_KEY = prevOpenAiKey;
+      globalThis.fetch = realFetch;
+      clearTmdbMediaHintCache();
+      srv.stop(true);
+    }
+  });
+
+  it("does not serve stale seg-0 partial snapshot from syncedVttCache when seeking mid-movie after early calibration", async () => {
+    const svc = new SubtitleService();
+    const prevAutoSync = CONFIG.SUBTITLE_AUTO_SYNC;
+    const prevGeminiKey = CONFIG.GEMINI_API_KEY;
+    const prevTmdbKey = CONFIG.TMDB_API_KEY;
+    const prevOpenAiUrl = CONFIG.SUBTITLE_OPENAI_BASE_URL;
+    const prevOpenAiKey = CONFIG.SUBTITLE_OPENAI_API_KEY;
+    const realFetch = globalThis.fetch;
+
+    CONFIG.SUBTITLE_AUTO_SYNC = true;
+    CONFIG.GEMINI_API_KEY = "test-seek-sync-key";
+    (CONFIG as { TMDB_API_KEY: string }).TMDB_API_KEY = "";
+    (CONFIG as { SUBTITLE_OPENAI_BASE_URL: string }).SUBTITLE_OPENAI_BASE_URL = "";
+    (CONFIG as { SUBTITLE_OPENAI_API_KEY: string }).SUBTITLE_OPENAI_API_KEY = "";
+
+    const fmt = (sec: number) => {
+      const h = String(Math.floor(sec / 3600)).padStart(2, "0");
+      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+      const s = String(sec % 60).padStart(2, "0");
+      return `${h}:${m}:${s}.000`;
+    };
+    const buildLongVtt = (shiftSec: number) =>
+      "WEBVTT\n\n" +
+      Array.from({ length: 420 }, (_, i) => {
+        // Irregular dialogue pacing so +10s onset alignment beats identity cleanly
+        const start = i * 2 + (i % 5 === 0 ? 3 : 0) + (i % 11 === 0 ? 4 : 0) + 2 + shiftSec;
+        return `${fmt(start)} --> ${fmt(start + 1)}\nMidSeek English line ${i}`;
+      }).join("\n\n") +
+      "\n";
+
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p === "/en.vtt") {
+          return new Response(buildLongVtt(0), { headers: { "Content-Type": "text/vtt" } });
+        }
+        return new Response(buildLongVtt(10), { headers: { "Content-Type": "text/vtt" } });
+      },
+    });
+
+    const embedUrl = "https://vidnest.fun/movie/924001";
+    const enUrl = "https://sub.wyzie.io/c/mid-seek/en.srt?id=924001&lang=en";
+    const refUrl = `http://localhost:${srv.port}/ref.vtt`;
+    const aiUrl = buildLlmSubtitleUrl(enUrl, "vi");
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input.toString();
+      if (u === enUrl) {
+        return new Response(buildLongVtt(0), { headers: { "Content-Type": "text/vtt" } });
+      }
+      if (u.startsWith("https://generativelanguage.googleapis.com/v1beta/models/")) {
+        const body = JSON.parse(String(init?.body || "{}")) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const promptText = body.contents?.[0]?.parts?.[0]?.text || "";
+        // Stall glossary slightly so job remains partial after seg-0 and mid-seek
+        if (promptText.includes("Thoại mẫu:")) {
+          await Bun.sleep(150);
+          return new Response(
+            JSON.stringify({ candidates: [{ content: { parts: [{ text: "{\"tone\":\"drama\"}" }] } }] }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const m = promptText.match(/(\{[\s\S]*\})\s*$/);
+        const payload = m ? (JSON.parse(m[1]!) as Record<string, string>) : {};
+        const out: Record<string, string> = {};
+        for (const k of Object.keys(payload)) {
+          out[k] = `Dịch MidSeek ${k}`;
+        }
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      clearTmdbMediaHintCache();
+      const candidates: RawSubtitleCandidate[] = [
+        { url: refUrl, language: "en", format: "vtt" },
+        { url: aiUrl, language: "vi", label: "Vietnamese (AI)", format: "vtt", isDefault: true },
+        { url: enUrl, language: "en", format: "vtt" },
+      ];
+
+      // Settle +10s calibration BEFORE seg-0 AI translation runs
+      await svc.calibrateWyzieSubtitles(candidates, embedUrl, { audioSyncMode: "off" });
+      expect(svc.hasSubtitleSync(aiUrl, embedUrl)).toBe(true);
+
+      // 1) Opening seg-0 [0..60s] returns partial VTT (synced +10s)
+      const seg0Vtt = await svc.getSubtitle(aiUrl, embedUrl, undefined, undefined, "vi", true, {
+        startSec: 0,
+        endSec: 60,
+      });
+      expect(seg0Vtt).toContain("Dịch MidSeek 0");
+      expect(seg0Vtt).toContain("00:00:19.000 --> 00:00:20.000");
+
+      // 2) Seeking mid-movie [700..760s] while job is still partial must return fresh Vietnamese cues +10s,
+      //    never the stale seg-0 snapshot from syncedVttCache (where line 350 was still English)
+      const midVtt = await svc.getSubtitle(aiUrl, embedUrl, undefined, undefined, "vi", true, {
+        startSec: 700,
+        endSec: 760,
+      });
+      expect(midVtt).toContain("Dịch MidSeek 350");
+      expect(midVtt).not.toContain("MidSeek English line 350");
+      // Line 350: 350*2 + 3 + 0 + 2 = 705s + 10s sync offset = 715s (00:11:55.000)
+      expect(midVtt).toContain("00:11:55.000 --> 00:11:56.000");
+    } finally {
+      CONFIG.SUBTITLE_AUTO_SYNC = prevAutoSync;
+      CONFIG.GEMINI_API_KEY = prevGeminiKey;
+      (CONFIG as { TMDB_API_KEY: string }).TMDB_API_KEY = prevTmdbKey;
+      (CONFIG as { SUBTITLE_OPENAI_BASE_URL: string }).SUBTITLE_OPENAI_BASE_URL = prevOpenAiUrl;
+      (CONFIG as { SUBTITLE_OPENAI_API_KEY: string }).SUBTITLE_OPENAI_API_KEY = prevOpenAiKey;
+      globalThis.fetch = realFetch;
+      clearTmdbMediaHintCache();
+      srv.stop(true);
     }
   });
 });

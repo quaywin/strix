@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { CONFIG, getGeminiApiKeys, TIMEOUTS } from "../config";
+import {
+  CONFIG,
+  getGeminiApiKeys,
+  getOpenAiApiKeys,
+  normalizeOpenAiCompletionsUrl,
+  TIMEOUTS,
+} from "../config";
 import { logger } from "../logger";
 import { withTimeoutSignal } from "./http";
 import { Semaphore } from "./semaphore";
@@ -23,6 +29,7 @@ const SCENE_BREAK_GAP_SEC = 8;
 const GLOSSARY_MIN_CUES = 60;
 const CACHE_SCHEMA_VERSION = "v4";
 const MIN_DISK_CACHE_RATIO = 0.98;
+const MODEL_COOLDOWN_MS = 60_000;
 const RETRYABLE_STATUSES = new Set([429, 500, 503, 504]);
 const ROTATE_KEY_STATUSES = new Set([401, 403, 429]);
 
@@ -56,6 +63,10 @@ export interface TranslateVttOptions {
   apiKey?: string;
   model?: string;
   fallbackModel?: string;
+  openaiBaseUrl?: string;
+  openaiApiKey?: string;
+  openaiModel?: string;
+  openaiFallbackModels?: string | string[];
   cacheDir?: string;
   signal?: AbortSignal;
   waitBudgetMs?: number;
@@ -85,18 +96,129 @@ interface InFlightLlmJob {
   } | null;
 }
 
+type LlmProviderKind = "openai" | "gemini";
+
+interface LlmProviderTarget {
+  kind: LlmProviderKind;
+  model: string;
+  url: string;
+  keys: string[];
+  cooldownKey: string;
+}
+
 const inFlightJobs = new Map<string, InFlightLlmJob>();
-// Preferred active key index shared across calls so rate-limited keys rotate cleanly.
-let activeKeyIdx = 0;
+// Preferred active key index per provider kind so rate-limited keys rotate cleanly.
+const activeKeyIdxByKind: Record<LlmProviderKind, number> = {
+  openai: 0,
+  gemini: 0,
+};
 
 const tmdbHintCache = new Map<string, string | null>();
 const tmdbHintInFlight = new Map<string, Promise<string | null>>();
+// Tracks temporarily overloaded (503) or timing-out targets so healthy fallback targets run first.
+const modelCooldownUntil = new Map<string, number>();
 
-/** Clears cached TMDB media title hints (intended for tests). */
+function parseModelList(raw?: string | string[]): string[] {
+  const items = Array.isArray(raw) ? raw : (raw || "").split(",");
+  return items.map((s) => s.trim()).filter(Boolean);
+}
+
+function getCooldownKey(kind: LlmProviderKind, url: string, model: string): string {
+  return kind === "openai" ? `openai:${url}:${model}` : `gemini:${model}`;
+}
+
+function resolveProviderTargets(opts: TranslateVttOptions): LlmProviderTarget[] {
+  const targets: LlmProviderTarget[] = [];
+
+  const openaiEndpoint = normalizeOpenAiCompletionsUrl(
+    opts.openaiBaseUrl ?? CONFIG.SUBTITLE_OPENAI_BASE_URL,
+  );
+  const openaiKeys = getOpenAiApiKeys(
+    opts.openaiApiKey ?? CONFIG.SUBTITLE_OPENAI_API_KEY,
+  );
+  if (openaiEndpoint && openaiKeys.length > 0) {
+    const primaryOpenAiModel =
+      opts.openaiModel || CONFIG.SUBTITLE_OPENAI_MODEL || "gemini-3.8-flash-tiered";
+    const fallbackOpenAiModels = parseModelList(
+      opts.openaiFallbackModels ?? CONFIG.SUBTITLE_OPENAI_FALLBACK_MODELS,
+    );
+    for (const model of [primaryOpenAiModel, ...fallbackOpenAiModels]) {
+      if (!model) continue;
+      targets.push({
+        kind: "openai",
+        model,
+        url: openaiEndpoint,
+        keys: openaiKeys,
+        cooldownKey: getCooldownKey("openai", openaiEndpoint, model),
+      });
+    }
+  }
+
+  const geminiKeys = getGeminiApiKeys(opts.apiKey ?? CONFIG.GEMINI_API_KEY);
+  if (geminiKeys.length > 0) {
+    const primaryGeminiModel = opts.model || CONFIG.SUBTITLE_LLM_MODEL;
+    const fallbackGeminiModel =
+      opts.fallbackModel || CONFIG.SUBTITLE_LLM_FALLBACK_MODEL;
+    for (const model of [
+      primaryGeminiModel,
+      fallbackGeminiModel,
+      "gemini-3-flash-preview",
+    ]) {
+      if (!model) continue;
+      const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
+      targets.push({
+        kind: "gemini",
+        model,
+        url,
+        keys: geminiKeys,
+        cooldownKey: getCooldownKey("gemini", url, model),
+      });
+    }
+  }
+
+  return targets;
+}
+
+function sortTargetsByHealth(targets: LlmProviderTarget[]): LlmProviderTarget[] {
+  const now = Date.now();
+  const healthy: LlmProviderTarget[] = [];
+  const cooling: LlmProviderTarget[] = [];
+  const seen = new Set<string>();
+  for (const target of targets) {
+    if (
+      !target.model ||
+      !target.url ||
+      target.keys.length === 0 ||
+      seen.has(target.cooldownKey)
+    ) {
+      continue;
+    }
+    seen.add(target.cooldownKey);
+    const until = modelCooldownUntil.get(target.cooldownKey) ?? 0;
+    if (until > now) {
+      cooling.push(target);
+    } else {
+      healthy.push(target);
+    }
+  }
+  return [...healthy, ...cooling];
+}
+
+function markTargetCooldown(cooldownKey: string): void {
+  modelCooldownUntil.set(cooldownKey, Date.now() + MODEL_COOLDOWN_MS);
+}
+
+function providerLabel(target: LlmProviderTarget): string {
+  return target.kind === "openai" ? "OpenAI" : "Gemini";
+}
+
+/** Clears cached TMDB media title hints and cooldown/key-rotation test state. */
 export function clearTmdbMediaHintCache(): void {
   tmdbHintCache.clear();
   tmdbHintInFlight.clear();
-  activeKeyIdx = 0;
+  modelCooldownUntil.clear();
+  activeKeyIdxByKind.openai = 0;
+  activeKeyIdxByKind.gemini = 0;
 }
 
 /**
@@ -537,14 +659,128 @@ function thinkingConfigForModel(model: string): Record<string, unknown> {
     : { thinkingLevel: "minimal" };
 }
 
+function parseJsonPayloadText(rawText: string): unknown | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    return JSON.parse(unfenced);
+  } catch {
+    return null;
+  }
+}
+
+function extractGeminiCandidateText(data: {
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+  }>;
+}): string {
+  const parts = data.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return "";
+  for (const part of parts) {
+    if (!part?.thought && typeof part?.text === "string" && part.text.trim()) {
+      return part.text;
+    }
+  }
+  for (const part of parts) {
+    if (typeof part?.text === "string" && part.text.trim()) {
+      return part.text;
+    }
+  }
+  return "";
+}
+
+async function executeLlmJsonRequest(opts: {
+  target: LlmProviderTarget;
+  apiKey: string;
+  systemInstruction?: string;
+  userPrompt: string;
+  temperature: number;
+  maxTokens: number;
+  timeoutMs: number;
+  signal: AbortSignal;
+}): Promise<{ status: number; parsed: Record<string, unknown> | null }> {
+  const isOpenAi = opts.target.kind === "openai";
+  const headers: Record<string, string> = isOpenAi
+    ? {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${opts.apiKey}`,
+      }
+    : {
+        "Content-Type": "application/json",
+        "x-goog-api-key": opts.apiKey,
+      };
+
+  const isGeminiOpenAiModel = isOpenAi && /gemini/i.test(opts.target.model);
+  const body = isOpenAi
+    ? {
+        model: opts.target.model,
+        response_format: { type: "json_object" },
+        // Keep reasoning-enabled Gemini models (e.g. gemini-3.8-flash-tiered) from spending
+        // hundreds of hidden thinking tokens per subtitle batch on OpenAI-compatible proxies.
+        ...(isGeminiOpenAiModel ? { reasoning_effort: "minimal" } : {}),
+        temperature: opts.temperature,
+        max_tokens: opts.maxTokens,
+        messages: [
+          ...(opts.systemInstruction
+            ? [{ role: "system", content: opts.systemInstruction }]
+            : []),
+          { role: "user", content: opts.userPrompt },
+        ],
+      }
+    : {
+        ...(opts.systemInstruction
+          ? { systemInstruction: { parts: [{ text: opts.systemInstruction }] } }
+          : {}),
+        contents: [{ parts: [{ text: opts.userPrompt }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          temperature: opts.temperature,
+          maxOutputTokens: opts.maxTokens,
+          thinkingConfig: thinkingConfigForModel(opts.target.model),
+        },
+      };
+
+  const res = await fetch(opts.target.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal: withTimeoutSignal(opts.timeoutMs, opts.signal),
+  });
+  if (!res.ok) {
+    res.body?.cancel().catch(() => {});
+    return { status: res.status, parsed: null };
+  }
+
+  try {
+    const data = (await res.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+      }>;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const rawJson = isOpenAi
+      ? data.choices?.[0]?.message?.content || ""
+      : extractGeminiCandidateText(data);
+    const parsed = parseJsonPayloadText(rawJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { status: 502, parsed: null };
+    }
+    return { status: 200, parsed: parsed as Record<string, unknown> };
+  } catch {
+    return { status: 502, parsed: null };
+  }
+}
+
 /**
  * Performs one lightweight global pass over a compact transcript sample across the entire episode
  * to extract character names, fixed pronoun pairings, and key recurring terms.
  */
 async function buildGlobalGlossary(opts: {
-  keys: string[];
-  model: string;
-  fallbackModel: string;
+  targets: LlmProviderTarget[];
   targetLang: string;
   mediaHint?: string;
   layout: ParsedVttLayout;
@@ -552,7 +788,7 @@ async function buildGlobalGlossary(opts: {
   startKeyOffset?: number;
   signal: AbortSignal;
 }): Promise<string | null> {
-  if (opts.keys.length === 0 || opts.signal.aborted) return null;
+  if (opts.targets.length === 0 || opts.signal.aborted) return null;
 
   const lines: string[] = [];
   let charCount = 0;
@@ -577,54 +813,51 @@ async function buildGlobalGlossary(opts: {
     `{\n  "tone": "1 câu mô tả thể loại và văn phong chung",\n  "characters": ["tên nhân vật + vai vế/xưng hô khuyên dùng (tối đa 12 mục)"],\n  "terms": ["tên riêng hoặc thuật ngữ đặc biệt => cách dịch/giữ nguyên cố định (tối đa 10 mục)"]\n}\n\n` +
     `Thoại mẫu:\n${lines.join("\n")}`;
 
-  const modelsToTry = Array.from(
-    new Set([opts.model, opts.fallbackModel].filter(Boolean)),
-  );
-  for (const model of modelsToTry) {
-    let localKeyIdx = (activeKeyIdx + (opts.startKeyOffset ?? 0)) % opts.keys.length;
-    for (let kAttempt = 0; kAttempt < opts.keys.length; kAttempt++) {
+  const targetsToTry = sortTargetsByHealth(opts.targets);
+  for (const target of targetsToTry) {
+    let localKeyIdx =
+      (activeKeyIdxByKind[target.kind] + (opts.startKeyOffset ?? 0)) %
+      target.keys.length;
+    for (let kAttempt = 0; kAttempt < target.keys.length; kAttempt++) {
       if (opts.signal.aborted) return null;
       const usedIdx = localKeyIdx;
-      const apiKey = opts.keys[usedIdx]!;
+      const apiKey = target.keys[usedIdx]!;
       try {
-        const res = await fetch(
-          `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "x-goog-api-key": apiKey,
-            },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: {
-                responseMimeType: "application/json",
-                temperature: 0.1,
-                maxOutputTokens: 700,
-                thinkingConfig: thinkingConfigForModel(model),
-              },
-            }),
-            signal: withTimeoutSignal(TIMEOUTS.SUBTITLE.LLM_GLOSSARY_MS, opts.signal),
-          },
-        );
-        if (!res.ok) {
-          res.body?.cancel().catch(() => {});
-          if (ROTATE_KEY_STATUSES.has(res.status) && opts.keys.length > 1) {
-            localKeyIdx = (usedIdx + 1) % opts.keys.length;
-            activeKeyIdx = localKeyIdx;
+        const res = await executeLlmJsonRequest({
+          target,
+          apiKey,
+          userPrompt: prompt,
+          temperature: 0.1,
+          maxTokens: 700,
+          timeoutMs: TIMEOUTS.SUBTITLE.LLM_GLOSSARY_MS,
+          signal: opts.signal,
+        });
+        if (res.status !== 200 || !res.parsed) {
+          if (
+            res.status === 400 ||
+            res.status === 404 ||
+            res.status === 500 ||
+            res.status === 502 ||
+            res.status === 503 ||
+            res.status === 504 ||
+            ((res.status === 401 || res.status === 403) && target.keys.length === 1)
+          ) {
+            markTargetCooldown(target.cooldownKey);
+            break;
+          }
+          if (ROTATE_KEY_STATUSES.has(res.status) && target.keys.length > 1) {
+            localKeyIdx = (usedIdx + 1) % target.keys.length;
+            activeKeyIdxByKind[target.kind] = localKeyIdx;
             logger.warn(
-              `Gemini glossary key #${usedIdx + 1} returned HTTP ${res.status}; rotating to backup key #${localKeyIdx + 1} (${model})`,
+              `${providerLabel(target)} glossary key #${usedIdx + 1} returned HTTP ${res.status}; rotating to backup key #${localKeyIdx + 1} (${target.model})`,
               "SubtitleService",
             );
             continue;
           }
           break;
         }
-        const data = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-        const parsed = JSON.parse(rawJson) as {
+        modelCooldownUntil.delete(target.cooldownKey);
+        const parsed = res.parsed as {
           tone?: string;
           characters?: string[];
           terms?: string[];
@@ -647,6 +880,7 @@ async function buildGlobalGlossary(opts: {
         break;
       } catch {
         if (opts.signal.aborted) return null;
+        markTargetCooldown(target.cooldownKey);
         break;
       }
     }
@@ -654,9 +888,9 @@ async function buildGlobalGlossary(opts: {
   return null;
 }
 
-async function callGeminiBatchApi(opts: {
+async function callLlmBatchApi(opts: {
+  target: LlmProviderTarget;
   apiKey: string;
-  model: string;
   targetLang: string;
   mediaHint?: string;
   glossaryNote?: string | null;
@@ -688,73 +922,35 @@ async function callGeminiBatchApi(opts: {
   }
 
   const promptHeader = notes.length > 0 ? `${notes.join("\n\n")}\n\n` : "";
-  const body = {
-    systemInstruction: {
-      parts: [{ text: buildSystemInstruction(opts.targetLang, opts.mediaHint) }],
-    },
-    contents: [
-      {
-        parts: [
-          {
-            text: `${promptHeader}Dịch JSON sau sang tiếng Việt:\n${JSON.stringify(opts.payload)}`,
-          },
-        ],
-      },
-    ],
-    generationConfig: {
-      responseMimeType: "application/json",
-      temperature: 0.2,
-      maxOutputTokens: 16_384,
-      thinkingConfig: thinkingConfigForModel(opts.model),
-    },
-  };
-
-  const res = await fetch(
-    `${GEMINI_API_BASE}/${encodeURIComponent(opts.model)}:generateContent`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": opts.apiKey,
-      },
-      body: JSON.stringify(body),
-      signal: withTimeoutSignal(opts.timeoutMs, opts.signal),
-    },
-  );
-  if (!res.ok) {
-    res.body?.cancel().catch(() => {});
+  const res = await executeLlmJsonRequest({
+    target: opts.target,
+    apiKey: opts.apiKey,
+    systemInstruction: buildSystemInstruction(opts.targetLang, opts.mediaHint),
+    userPrompt: `${promptHeader}Dịch JSON sau sang tiếng Việt:\n${JSON.stringify(opts.payload)}`,
+    temperature: 0.2,
+    maxTokens: 16_384,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+  });
+  if (res.status !== 200 || !res.parsed) {
     return { status: res.status, translations: null };
   }
 
-  try {
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { status: 502, translations: null };
-    }
-    const clean: Record<string, string> = {};
-    for (const key of Object.keys(opts.payload)) {
-      const val = parsed[key];
-      if (typeof val === "string") {
-        const sanitized = sanitizeTranslatedCueForVtt(val);
-        if (sanitized.length > 0) {
-          clean[key] = sanitized;
-        }
+  const clean: Record<string, string> = {};
+  for (const key of Object.keys(opts.payload)) {
+    const val = res.parsed[key];
+    if (typeof val === "string") {
+      const sanitized = sanitizeTranslatedCueForVtt(val);
+      if (sanitized.length > 0) {
+        clean[key] = sanitized;
       }
     }
-    return { status: 200, translations: clean };
-  } catch {
-    return { status: 502, translations: null };
   }
+  return { status: 200, translations: clean };
 }
 
 async function translateBatchWithFallback(opts: {
-  keys: string[];
-  primaryModel: string;
-  fallbackModel: string;
+  targets: LlmProviderTarget[];
   targetLang: string;
   mediaHint?: string;
   glossaryNote?: string | null;
@@ -765,27 +961,27 @@ async function translateBatchWithFallback(opts: {
   batchTimeoutMs?: number;
   signal: AbortSignal;
 }): Promise<Record<string, string> | null> {
-  if (opts.keys.length === 0) return null;
+  if (opts.targets.length === 0) return null;
 
-  const attempts: Array<{ model: string; delayMs: number }> = [
-    { model: opts.primaryModel, delayMs: 0 },
-    { model: opts.primaryModel, delayMs: 600 },
-  ];
-  if (opts.fallbackModel && opts.fallbackModel !== opts.primaryModel) {
-    attempts.push({ model: opts.fallbackModel, delayMs: 250 });
-    attempts.push({ model: opts.fallbackModel, delayMs: 1_000 });
-  }
-  const tertiaryModel = "gemini-3-flash-preview";
-  if (
-    tertiaryModel !== opts.primaryModel &&
-    tertiaryModel !== opts.fallbackModel
-  ) {
-    attempts.push({ model: tertiaryModel, delayMs: 400 });
-  }
+  const orderedTargets = sortTargetsByHealth(opts.targets);
+  if (orderedTargets.length === 0) return null;
 
-  let localKeyIdx = activeKeyIdx % opts.keys.length;
-  let keysTried = 0;
+  const attempts: Array<{ target: LlmProviderTarget; delayMs: number }> =
+    orderedTargets.map((target, idx) => ({
+      target,
+      delayMs: idx === 0 ? 0 : 120,
+    }));
+
+  const keyIdxByKind: Record<LlmProviderKind, number> = {
+    openai: activeKeyIdxByKind.openai,
+    gemini: activeKeyIdxByKind.gemini,
+  };
+  const keysTriedByKind: Record<LlmProviderKind, number> = {
+    openai: 0,
+    gemini: 0,
+  };
   let lastStatus = 0;
+  let addedRecoveryRetry = false;
 
   for (let i = 0; i < attempts.length; i++) {
     const attempt = attempts[i]!;
@@ -795,12 +991,14 @@ async function translateBatchWithFallback(opts: {
       if (opts.signal.aborted) return null;
     }
 
-    const usedIdx = localKeyIdx;
-    const apiKey = opts.keys[usedIdx]!;
+    const kind = attempt.target.kind;
+    const keys = attempt.target.keys;
+    const usedIdx = keyIdxByKind[kind] % keys.length;
+    const apiKey = keys[usedIdx]!;
     try {
-      const res = await callGeminiBatchApi({
+      const res = await callLlmBatchApi({
+        target: attempt.target,
         apiKey,
-        model: attempt.model,
         targetLang: opts.targetLang,
         mediaHint: opts.mediaHint,
         glossaryNote: opts.glossaryNote,
@@ -813,26 +1011,43 @@ async function translateBatchWithFallback(opts: {
       });
       lastStatus = res.status;
       if (res.translations && Object.keys(res.translations).length > 0) {
+        modelCooldownUntil.delete(attempt.target.cooldownKey);
         return res.translations;
       }
-      if (ROTATE_KEY_STATUSES.has(res.status) && opts.keys.length > 1) {
+      if (ROTATE_KEY_STATUSES.has(res.status) && keys.length > 1) {
         // Immediately rotate away from a rate-limited / rejected key and retry cleanly.
-        keysTried++;
-        localKeyIdx = (usedIdx + 1) % opts.keys.length;
-        activeKeyIdx = localKeyIdx;
+        keysTriedByKind[kind]++;
+        const nextIdx = (usedIdx + 1) % keys.length;
+        keyIdxByKind[kind] = nextIdx;
+        activeKeyIdxByKind[kind] = nextIdx;
         logger.warn(
-          `Gemini API key #${usedIdx + 1} returned HTTP ${res.status}; rotating to backup key #${localKeyIdx + 1}`,
+          `${providerLabel(attempt.target)} API key #${usedIdx + 1} returned HTTP ${res.status}; rotating to backup key #${nextIdx + 1}`,
           "SubtitleService",
         );
-        if (keysTried < opts.keys.length) {
-          attempts.splice(i + 1, 0, { model: attempt.model, delayMs: 0 });
+        if (keysTriedByKind[kind] < keys.length) {
+          attempts.splice(i + 1, 0, { target: attempt.target, delayMs: 0 });
         }
         continue;
+      }
+      if (
+        res.status === 400 ||
+        res.status === 404 ||
+        res.status === 500 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504 ||
+        ((res.status === 401 || res.status === 403) && keys.length === 1)
+      ) {
+        markTargetCooldown(attempt.target.cooldownKey);
+        logger.warn(
+          `${providerLabel(attempt.target)} model ${attempt.target.model} returned HTTP ${res.status}; failing over cleanly`,
+          "SubtitleService",
+        );
       }
       if (!RETRYABLE_STATUSES.has(res.status)) {
         while (
           i + 1 < attempts.length &&
-          attempts[i + 1]!.model === attempt.model
+          attempts[i + 1]!.target.cooldownKey === attempt.target.cooldownKey
         ) {
           i++;
         }
@@ -840,18 +1055,32 @@ async function translateBatchWithFallback(opts: {
     } catch {
       if (opts.signal.aborted) return null;
       lastStatus = 408;
-      if (opts.keys.length > 1) {
-        keysTried++;
-        localKeyIdx = (usedIdx + 1) % opts.keys.length;
-        activeKeyIdx = localKeyIdx;
+      markTargetCooldown(attempt.target.cooldownKey);
+      if (keys.length > 1) {
+        keysTriedByKind[kind]++;
+        const nextIdx = (usedIdx + 1) % keys.length;
+        keyIdxByKind[kind] = nextIdx;
+        activeKeyIdxByKind[kind] = nextIdx;
         logger.warn(
-          `Gemini API key #${usedIdx + 1} timed out (${opts.batchTimeoutMs ?? TIMEOUTS.SUBTITLE.LLM_BATCH_MS}ms); rotating to backup key #${localKeyIdx + 1}`,
+          `${providerLabel(attempt.target)} API key #${usedIdx + 1} timed out (${opts.batchTimeoutMs ?? TIMEOUTS.SUBTITLE.LLM_BATCH_MS}ms); rotating to backup key #${nextIdx + 1}`,
           "SubtitleService",
         );
-        if (keysTried < opts.keys.length) {
-          attempts.splice(i + 1, 0, { model: attempt.model, delayMs: 0 });
+        const hasOtherTargetAhead = attempts
+          .slice(i + 1)
+          .some((next) => next.target.cooldownKey !== attempt.target.cooldownKey);
+        if (!hasOtherTargetAhead && keysTriedByKind[kind] < keys.length) {
+          attempts.splice(i + 1, 0, { target: attempt.target, delayMs: 0 });
         }
       }
+    }
+    if (
+      i === attempts.length - 1 &&
+      !addedRecoveryRetry &&
+      (RETRYABLE_STATUSES.has(lastStatus) || lastStatus === 408) &&
+      orderedTargets[0]
+    ) {
+      addedRecoveryRetry = true;
+      attempts.push({ target: orderedTargets[0], delayMs: 350 });
     }
   }
   logger.warn(
@@ -863,19 +1092,18 @@ async function translateBatchWithFallback(opts: {
 
 /**
  * Translates an English WebVTT subtitle file to natural target-language dialogue
- * using Gemini with scene-boundary chunking (~45 + ~150 cues), 1-pass global glossary,
- * multi-key 429/403 rotation, and persistent disk caching.
+ * using OpenAI-compatible and/or Gemini endpoints with scene-boundary chunking (~36 + ~90 cues),
+ * 1-pass global glossary, multi-key 429/403 rotation, model cooldown failover, and persistent disk caching.
  */
 export async function translateVttWithGemini(
   sourceVtt: string,
   opts: TranslateVttOptions = {},
 ): Promise<LlmTranslationResult | null> {
-  const keys = getGeminiApiKeys(opts.apiKey ?? CONFIG.GEMINI_API_KEY);
-  if (keys.length === 0 || !sourceVtt) return null;
+  const targets = resolveProviderTargets(opts);
+  if (targets.length === 0 || !sourceVtt) return null;
 
   const targetLang = canonicalizeLanguageCode(opts.targetLang || "vi") || "vi";
-  const primaryModel = opts.model || CONFIG.SUBTITLE_LLM_MODEL;
-  const fallbackModel = opts.fallbackModel || CONFIG.SUBTITLE_LLM_FALLBACK_MODEL;
+  const primaryCacheModel = targets[0]!.model;
   const cacheDir = opts.cacheDir ?? CONFIG.SUBTITLE_LLM_CACHE_DIR;
 
   const layout = parseVttCueLayout(sourceVtt);
@@ -885,7 +1113,7 @@ export async function translateVttWithGemini(
   }
   if (translatableIndices.length === 0) return null;
 
-  const cacheKey = computeCacheHash(layout, targetLang, primaryModel);
+  const cacheKey = computeCacheHash(layout, targetLang, primaryCacheModel);
   const diskHit = await readDiskCache(cacheDir, cacheKey);
   if (diskHit) {
     opts.onFullReady?.(diskHit);
@@ -928,10 +1156,43 @@ export async function translateVttWithGemini(
     let firstBatchSettled = false;
     let eagerAll = !opts.lazyLookahead;
 
+    const MAX_PHASE2_RETRY_ATTEMPTS = 2;
     const startedBatches = new Set<number>([0]);
+    const activeBatches = new Set<number>([0]);
     const completedBatches = new Set<number>();
+    const batchRetryCounts = new Map<number, number>();
     const urgentBatches = new Set<number>();
     const priorityQueue: number[] = [];
+
+    const isBatchRetryable = (bIdx: number): boolean =>
+      !activeBatches.has(bIdx) &&
+      !completedBatches.has(bIdx) &&
+      (batchRetryCounts.get(bIdx) ?? 0) > 0 &&
+      (batchRetryCounts.get(bIdx) ?? 0) < MAX_PHASE2_RETRY_ATTEMPTS;
+
+    const isBatchRunnable = (bIdx: number): boolean =>
+      !activeBatches.has(bIdx) &&
+      (!startedBatches.has(bIdx) || isBatchRetryable(bIdx));
+
+    const finalizeBatchAttempt = (bIdx: number, cueIdxList: number[]): void => {
+      activeBatches.delete(bIdx);
+      const hasAnyTranslated = cueIdxList.some(
+        (idx) => translated[idx] !== undefined,
+      );
+      if (hasAnyTranslated) {
+        completedBatches.add(bIdx);
+        return;
+      }
+      const fails = (batchRetryCounts.get(bIdx) ?? 0) + 1;
+      batchRetryCounts.set(bIdx, fails);
+      if (fails >= MAX_PHASE2_RETRY_ATTEMPTS) {
+        completedBatches.add(bIdx);
+        return;
+      }
+      if (urgentBatches.has(bIdx) && !priorityQueue.includes(bIdx)) {
+        priorityQueue.push(bIdx);
+      }
+    };
 
     const demandListeners = new Set<() => void>();
     const notifyDemand = () => {
@@ -946,14 +1207,14 @@ export async function translateVttWithGemini(
       const baseEnd = endSec ?? startSec + 60;
       const horizonEnd = baseEnd + LOOKAHEAD_BUFFER_SEC;
       let queuedLookahead = false;
-      for (let bIdx = 1; bIdx < batches.length; bIdx++) {
+      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
         const bound = batchBounds[bIdx]!;
         const overlapsTarget =
           bound.endSec >= startSec &&
           (endSec === undefined || bound.startSec <= endSec);
         if (overlapsTarget) {
           urgentBatches.add(bIdx);
-          if (!startedBatches.has(bIdx) && !priorityQueue.includes(bIdx)) {
+          if (isBatchRunnable(bIdx) && !priorityQueue.includes(bIdx)) {
             priorityQueue.push(bIdx);
           }
           const nextIdx = bIdx + 1;
@@ -961,7 +1222,7 @@ export async function translateVttWithGemini(
             !queuedLookahead &&
             nextIdx < batches.length &&
             batchBounds[nextIdx]!.startSec <= horizonEnd &&
-            !startedBatches.has(nextIdx) &&
+            isBatchRunnable(nextIdx) &&
             !priorityQueue.includes(nextIdx)
           ) {
             priorityQueue.push(nextIdx);
@@ -973,7 +1234,7 @@ export async function translateVttWithGemini(
           !queuedLookahead &&
           bound.startSec <= horizonEnd &&
           bound.endSec >= startSec &&
-          !startedBatches.has(bIdx) &&
+          isBatchRunnable(bIdx) &&
           !priorityQueue.includes(bIdx)
         ) {
           priorityQueue.push(bIdx);
@@ -1005,7 +1266,8 @@ export async function translateVttWithGemini(
     });
 
     const bgController = new AbortController();
-    const eagerConcurrency = keys.length >= 2 ? 3 : BATCH_CONCURRENCY;
+    const eagerConcurrency =
+      (targets[0]?.keys.length ?? 1) >= 2 ? 3 : BATCH_CONCURRENCY;
 
     const buildBatchContext = (cueIdxList: number[]) => {
       const payload: Record<string, string> = {};
@@ -1038,9 +1300,7 @@ export async function translateVttWithGemini(
     ): Promise<void> => {
       const { payload, sceneBreakIds, contextLines } = buildBatchContext(cueIdxList);
       const out = await translateBatchWithFallback({
-        keys,
-        primaryModel,
-        fallbackModel,
+        targets,
         targetLang,
         mediaHint: opts.mediaHint,
         glossaryNote,
@@ -1104,7 +1364,7 @@ export async function translateVttWithGemini(
         if (
           bgController.signal.aborted ||
           eagerAll ||
-          priorityQueue.some((b) => b > 0 && !startedBatches.has(b))
+          priorityQueue.some((b) => isBatchRunnable(b))
         ) {
           return resolve("demand");
         }
@@ -1161,6 +1421,7 @@ export async function translateVttWithGemini(
           for (let bIdx = 0; bIdx < batches.length; bIdx++) {
             if (batches[bIdx]!.every((idx) => translated[idx] !== undefined)) {
               startedBatches.add(bIdx);
+              activeBatches.delete(bIdx);
               completedBatches.add(bIdx);
             }
           }
@@ -1178,80 +1439,88 @@ export async function translateVttWithGemini(
             : -1;
         if (initialSeekBatchIdx > 0 && !completedBatches.has(initialSeekBatchIdx)) {
           startedBatches.add(initialSeekBatchIdx);
+          activeBatches.add(initialSeekBatchIdx);
         }
 
         const glossaryPromise =
           remainingBatchesToRun && translatableIndices.length >= GLOSSARY_MIN_CUES
             ? buildGlobalGlossary({
-                keys,
-                model: primaryModel,
-                fallbackModel,
+                targets,
                 targetLang,
                 mediaHint: opts.mediaHint,
                 layout,
                 translatableIndices,
-                startKeyOffset: keys.length > 1 ? 1 : 0,
+                startKeyOffset: (targets[0]?.keys.length ?? 1) > 1 ? 1 : 0,
                 signal: bgController.signal,
               }).catch(() => null)
             : Promise.resolve(null);
 
         const openingTask = completedBatches.has(0)
           ? Promise.resolve().then(() => {
+              activeBatches.delete(0);
               firstBatchSettled = true;
               resolveFirstBatch();
               notifyBatchDone();
             })
-          : runSingleBatch(
-              openingBatch,
-              [],
-              null,
-              TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
-            ).then(async () => {
-              const openingMissed = openingBatch.filter(
-                (idx) => translated[idx] === undefined,
-              );
-              if (openingMissed.length > 0 && openingMissed.length < openingBatch.length) {
+          : (async () => {
+              try {
                 await runSingleBatch(
-                  openingMissed,
+                  openingBatch,
                   [],
                   null,
                   TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
                 );
-              }
-              completedBatches.add(0);
-              if (translatedCount > 0) {
-                firstBatchSucceeded = true;
-              }
-              firstBatchSettled = true;
-              resolveFirstBatch();
-              notifyBatchDone();
-              schedulePartialFlush();
-            });
-
-        const initialSeekTask =
-          initialSeekBatchIdx > 0 && !completedBatches.has(initialSeekBatchIdx)
-            ? runSingleBatch(
-                batches[initialSeekBatchIdx]!,
-                [],
-                null,
-                TIMEOUTS.SUBTITLE.LLM_URGENT_BATCH_MS,
-              ).then(async () => {
-                const seekBatch = batches[initialSeekBatchIdx]!;
-                const seekMissed = seekBatch.filter(
+                const openingMissed = openingBatch.filter(
                   (idx) => translated[idx] === undefined,
                 );
-                if (seekMissed.length > 0 && seekMissed.length < seekBatch.length) {
+                if (openingMissed.length > 0 && openingMissed.length < openingBatch.length) {
                   await runSingleBatch(
-                    seekMissed,
+                    openingMissed,
                     [],
                     null,
                     TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
                   );
                 }
-                completedBatches.add(initialSeekBatchIdx);
+                if (translatedCount > 0) {
+                  firstBatchSucceeded = true;
+                }
+              } finally {
+                finalizeBatchAttempt(0, openingBatch);
+                firstBatchSettled = true;
+                resolveFirstBatch();
                 notifyBatchDone();
                 schedulePartialFlush();
-              })
+              }
+            })();
+
+        const initialSeekTask =
+          initialSeekBatchIdx > 0 && !completedBatches.has(initialSeekBatchIdx)
+            ? (async () => {
+                const seekBatch = batches[initialSeekBatchIdx]!;
+                try {
+                  await runSingleBatch(
+                    seekBatch,
+                    [],
+                    null,
+                    TIMEOUTS.SUBTITLE.LLM_URGENT_BATCH_MS,
+                  );
+                  const seekMissed = seekBatch.filter(
+                    (idx) => translated[idx] === undefined,
+                  );
+                  if (seekMissed.length > 0 && seekMissed.length < seekBatch.length) {
+                    await runSingleBatch(
+                      seekMissed,
+                      [],
+                      null,
+                      TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
+                    );
+                  }
+                } finally {
+                  finalizeBatchAttempt(initialSeekBatchIdx, seekBatch);
+                  notifyBatchDone();
+                  schedulePartialFlush();
+                }
+              })()
             : Promise.resolve();
 
         const [, , glossaryNote] = await Promise.all([
@@ -1275,15 +1544,23 @@ export async function translateVttWithGemini(
           const nextPendingBatchIdx = (): number | null => {
             while (priorityQueue.length > 0) {
               const candidate = priorityQueue.shift()!;
-              if (candidate > 0 && !startedBatches.has(candidate)) {
+              if (candidate >= 0 && isBatchRunnable(candidate)) {
                 startedBatches.add(candidate);
+                activeBatches.add(candidate);
                 return candidate;
               }
             }
             if (eagerAll) {
               for (let b = 1; b < batches.length; b++) {
-                if (!startedBatches.has(b)) {
+                if (!startedBatches.has(b) && isBatchRunnable(b)) {
                   startedBatches.add(b);
+                  activeBatches.add(b);
+                  return b;
+                }
+              }
+              for (let b = 0; b < batches.length; b++) {
+                if (isBatchRetryable(b)) {
+                  activeBatches.add(b);
                   return b;
                 }
               }
@@ -1296,19 +1573,22 @@ export async function translateVttWithGemini(
             const attemptTimeout = urgentBatches.has(bIdx)
               ? TIMEOUTS.SUBTITLE.LLM_URGENT_BATCH_MS
               : TIMEOUTS.SUBTITLE.LLM_BATCH_MS;
-            await runSingleBatch(batchCues, anchorExamples, glossaryNote, attemptTimeout);
-            const missed = batchCues.filter((idx) => translated[idx] === undefined);
-            if (missed.length > 0 && missed.length <= 12 && missed.length < batchCues.length) {
-              await runSingleBatch(
-                missed,
-                anchorExamples,
-                glossaryNote,
-                TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
-              );
+            try {
+              await runSingleBatch(batchCues, anchorExamples, glossaryNote, attemptTimeout);
+              const missed = batchCues.filter((idx) => translated[idx] === undefined);
+              if (missed.length > 0 && missed.length <= 12 && missed.length < batchCues.length) {
+                await runSingleBatch(
+                  missed,
+                  anchorExamples,
+                  glossaryNote,
+                  TIMEOUTS.SUBTITLE.LLM_OPENING_BATCH_MS,
+                );
+              }
+            } finally {
+              finalizeBatchAttempt(bIdx, batchCues);
+              notifyBatchDone();
+              schedulePartialFlush();
             }
-            completedBatches.add(bIdx);
-            notifyBatchDone();
-            schedulePartialFlush();
           };
 
           // Coordinator + worker pool: stays 1-at-a-time for lazy background lookahead under 15 RPM,
@@ -1317,7 +1597,7 @@ export async function translateVttWithGemini(
           const activeWorkers = new Set<Promise<void>>();
           while (!bgController.signal.aborted) {
             const hasUrgentQueued = priorityQueue.some(
-              (b) => b > 0 && !startedBatches.has(b) && urgentBatches.has(b),
+              (b) => isBatchRunnable(b) && urgentBatches.has(b),
             );
             const maxWorkers = eagerAll
               ? Math.min(eagerConcurrency, batches.length - 1)
@@ -1345,7 +1625,7 @@ export async function translateVttWithGemini(
                           const onDemand = () => {
                             if (
                               priorityQueue.some(
-                                (b) => b > 0 && !startedBatches.has(b) && urgentBatches.has(b),
+                                (b) => isBatchRunnable(b) && urgentBatches.has(b),
                               )
                             ) {
                               resolve();
@@ -1361,7 +1641,10 @@ export async function translateVttWithGemini(
               }
               continue;
             }
-            if (startedBatches.size >= batches.length) {
+            if (
+              startedBatches.size >= batches.length &&
+              !batches.some((_, b) => isBatchRetryable(b))
+            ) {
               break;
             }
             const wakeReason = await waitForDemandOrIdle();

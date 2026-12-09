@@ -181,14 +181,23 @@ export class SubtitleSyncService {
     await raceWithTimeout(pending, maxWaitMs, undefined, signal);
   }
 
-  applySyncTransform(url: string, vtt: string, scope?: string): string {
+  applySyncTransform(
+    url: string,
+    vtt: string,
+    scope?: string,
+    skipCache: boolean = false,
+  ): string {
     const t = this.getScopedSyncTransform(url, scope);
     if (!t) return vtt;
     const cacheKey = this.syncKey(url, scope);
-    const cachedSynced = this.syncedVttCache.get(cacheKey);
-    if (cachedSynced) return cachedSynced;
+    if (!skipCache) {
+      const cachedSynced = this.syncedVttCache.get(cacheKey);
+      if (cachedSynced) return cachedSynced;
+    }
     const transformed = applyVttTimeTransform(vtt, t.scale, t.offset, t.segments);
-    this.syncedVttCache.set(cacheKey, transformed, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    if (!skipCache) {
+      this.syncedVttCache.set(cacheKey, transformed, CONFIG.SUBTITLE_CACHE_TTL_MS);
+    }
     return transformed;
   }
 

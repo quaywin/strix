@@ -1,4 +1,4 @@
-import { CONFIG, TIMEOUTS } from "../config";
+import { CONFIG, hasSubtitleLlmConfigured, TIMEOUTS } from "../config";
 import { logger } from "../logger";
 import { scraperEngine, type RequestData } from "../scraper/ScraperEngine";
 import { parseEmbedVideoIdentity } from "../utils/embedSubtitles";
@@ -1443,7 +1443,7 @@ export class VideoScraperService {
       const wantsVi =
         CONFIG.SUBTITLE_LANGUAGES === "*" ||
         CONFIG.SUBTITLE_LANGUAGES.includes("vi");
-      if (CONFIG.GEMINI_API_KEY && wantsVi) {
+      if (hasSubtitleLlmConfigured() && wantsVi) {
         const hasHumanVi = targetPayload.subCandidates.some(
           (c) =>
             canonicalizeLanguageCode(c.language || c.label) === "vi" &&

@@ -1,4 +1,9 @@
-import { CONFIG, getSubtitleLanguagePriority } from "../config";
+import {
+  CONFIG,
+  getSubtitleLanguagePriority,
+  hasSubtitleLlmConfigured,
+  TIMEOUTS,
+} from "../config";
 import { extractAudioSpeechClusters } from "../utils/audioVad";
 import { isLlmSubtitleUrl } from "../utils/llmSubtitle";
 import {
@@ -189,11 +194,17 @@ export class SubtitleService {
     segmentRange?: { startSec: number; endSec?: number },
   ): Promise<string> {
     const calStartMs = Date.now();
+    // Never let slow Audio-VAD stall opening Load-1 seg-0 of an AI-translated track up to 20s;
+    // subsequent segments pick up the settled sync transform once background calibration finishes.
+    const calWaitCapMs =
+      isLlmSubtitleUrl(url) && segmentRange?.startSec === 0
+        ? TIMEOUTS.SUBTITLE.CALIBRATION_WAIT_CAP_MS
+        : undefined;
     const cached = this.store.isPartialSubtitle(url)
       ? undefined
       : this.store.subCache.get(url);
     if (cached && !(allowProviderFallback && this.store.hasPendingQualityUpgrade(url))) {
-      await this.sync.waitForCalibration(url, signal, referer);
+      await this.sync.waitForCalibration(url, signal, referer, calWaitCapMs);
       if (allowProviderFallback) {
         const remainingWaitMs = Math.max(
           0,
@@ -208,7 +219,12 @@ export class SubtitleService {
         );
       }
       const latestVtt = this.store.subCache.get(url) ?? cached;
-      return this.sync.applySyncTransform(url, latestVtt, referer);
+      return this.sync.applySyncTransform(
+        url,
+        latestVtt,
+        referer,
+        this.store.isPartialSubtitle(url),
+      );
     }
 
     const [rawVtt] = await Promise.all([
@@ -222,7 +238,7 @@ export class SubtitleService {
         allowProviderFallback,
         segmentRange,
       ),
-      this.sync.waitForCalibration(url, signal, referer),
+      this.sync.waitForCalibration(url, signal, referer, calWaitCapMs),
     ]);
     if (allowProviderFallback) {
       const remainingWaitMs = Math.max(
@@ -238,7 +254,12 @@ export class SubtitleService {
       );
     }
     const latestVtt = this.store.subCache.get(url) ?? rawVtt;
-    return this.sync.applySyncTransform(url, latestVtt, referer);
+    return this.sync.applySyncTransform(
+      url,
+      latestVtt,
+      referer,
+      this.store.isPartialSubtitle(url),
+    );
   }
 
   isSubtitleCached(url: string): boolean {
@@ -326,7 +347,7 @@ export class SubtitleService {
           warmRange,
         ).catch(() => "");
         if (
-          CONFIG.GEMINI_API_KEY &&
+          hasSubtitleLlmConfigured() &&
           referer &&
           this.store.hasPendingQualityUpgrade(candidate.url) &&
           isMachineTranslatedSubtitleUrl(candidate.url)
